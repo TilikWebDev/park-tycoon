@@ -342,6 +342,10 @@ npm run dev
 
 ## Журнал
 
+- 2026-11-28 — **игра на GitHub Pages**: репозиторий https://github.com/TilikWebDev/park-tycoon (публичный), игра —
+  https://tilikwebdev.github.io/park-tycoon/. Каждый push в `main` собирает и выкладывает её
+  (`.github/workflows/pages.yml`: `npm ci` → `npm run build` → Pages). Источник Pages — «GitHub Actions».
+
 - 2026-11-28 — v0.32: **кривая игры и исследования** (пользователь: «чтобы был баланс и было интересно играть, а не
   много или мало денег всегда, как в тайкуне»). Подробно — [docs/balance.md](docs/balance.md#кривая-игры-v032-деньги-то-поджимают-то-дают-вздохнуть).
   - **Исследования** (`src/game/research.ts`): в начале доступны карусель, бургерная, напитки, туалет и декор; остальные
