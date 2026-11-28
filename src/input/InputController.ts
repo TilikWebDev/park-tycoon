@@ -6,7 +6,7 @@ import { t } from '../i18n';
 import type { Ghost, ParkView } from '../render/ParkView';
 import type { Ui } from '../ui/Ui';
 
-type Mode = 'none' | 'pan' | 'paint' | 'line' | 'tap' | 'pinch' | 'drag' | 'cellDrag';
+type Mode = 'none' | 'pan' | 'paint' | 'line' | 'tap' | 'pinch' | 'drag' | 'cellDrag' | 'look';
 
 /** A lifted path tile, or a bin / lamp / bench lifted off one: where it came from and where it is drawn now. */
 interface CellMoving {
@@ -150,6 +150,12 @@ export class InputController {
     }
     this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     this.cancelHold();
+    // From a guest's eyes: dragging looks around; taps and pinches do nothing (the map isn't on screen).
+    if (this.view.inFirstPerson) {
+      this.mode = 'look';
+      this.downAt = { x: e.clientX, y: e.clientY };
+      return;
+    }
     if (this.pointers.size === 2) {
       // A second finger turns a path line being drawn into a pinch: nothing gets built.
       if (this.mode === 'line') this.view.setGhost(null);
@@ -264,6 +270,10 @@ export class InputController {
     p.x = e.clientX;
     p.y = e.clientY;
     switch (this.mode) {
+      case 'look':
+        this.view.lookAround(e.clientX - this.downAt.x, e.clientY - this.downAt.y, true);
+        this.downAt = { x: e.clientX, y: e.clientY };
+        break;
       case 'pinch':
         this.updatePinch();
         break;
@@ -317,6 +327,14 @@ export class InputController {
     this.cancelHold();
     if (!this.pointers.has(e.pointerId)) return;
     this.pointers.delete(e.pointerId);
+    if (this.mode === 'look') {
+      // Let go: the head turns back to where the guest is going.
+      if (!this.pointers.size) {
+        this.view.lookAround(0, 0, false);
+        this.mode = 'none';
+      }
+      return;
+    }
     // Right click without dragging (desktop) or a quick two-finger tap (phones): leave building / moving.
     const rightClick = this.mode === 'pan' && this.rightDown && Math.hypot(e.clientX - this.downAt.x, e.clientY - this.downAt.y) <= DRAG_THRESHOLD;
     const tt = this.twoTap;
@@ -333,6 +351,8 @@ export class InputController {
 
   private onWheel = (e: WheelEvent) => {
     e.preventDefault();
+    // No zooming the hidden top-down camera while looking through a guest's eyes.
+    if (this.view.inFirstPerson) return;
     const before = this.view.groundPoint(e.clientX, e.clientY, this.v1);
     this.view.rig.zoomBy(Math.exp(THREE.MathUtils.clamp(e.deltaY, -100, 100) * 0.0025));
     this.view.rig.update();
@@ -358,7 +378,9 @@ export class InputController {
       this.endMove();
       this.endCellMove();
     } else if (e.code === 'Escape') {
-      if (this.moving || this.cellMoving) {
+      // Out of a guest's eyes first.
+      if (this.view.inFirstPerson) this.ui.stopFollowing();
+      else if (this.moving || this.cellMoving) {
         this.endMove();
         this.endCellMove();
       } else this.ui.setTool('pan');

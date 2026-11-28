@@ -43,10 +43,13 @@ const ui = new Ui(document.getElementById('ui')!, world, sim, view.rig, (b) => v
   location.reload();
 });
 const input = new InputController(view, world, ui);
-ui.onGuestSelection((id, follow) => {
+ui.onGuestSelection((id, follow, firstPerson) => {
   view.selectedGuest = id;
   view.followGuest = follow;
+  view.setFirstPerson(firstPerson ? id : null);
 });
+// The guest whose eyes we look through left the park: back to the normal view.
+view.onFirstPersonEnd = () => ui.endFirstPerson();
 
 let paused = false;
 let last = performance.now();

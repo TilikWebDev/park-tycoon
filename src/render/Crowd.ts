@@ -21,7 +21,7 @@ import {
 } from '../game/gate';
 import { BENCH_OFFSET, BENCH_SEAT_Y, ENTER_TIME, ENTERTAIN_RADIUS, EXIT_TIME, LOOSE_BALLOON_LIFE, type Guest, type Simulation, type Worker } from '../game/Simulation';
 import { turnOffset, type Building, type World } from '../game/World';
-import { toonMaterial, type Model } from './models';
+import { toonMaterial, walkU, type Model } from './models';
 
 const MAX = 3000;
 /** Adult body measures (world units, feet at 0). A sitting person's hips are at the seat anchor. */
@@ -32,6 +32,16 @@ const PATH_TOP = 0.05;
 /** Children: smaller body, relatively bigger head. */
 const KID_SCALE = 0.64;
 const KID_HEAD = 1.22;
+/**
+ * Everyone (guests, staff, mascots) is drawn at this size: an adult is about 0.6 of a cell tall, so rides look big
+ * next to people (was 1, ~0.7 of a cell — people looked a bit too big). The measures above are scaled by it.
+ */
+const PERSON_SCALE = 0.85;
+/** Head size of people (hair and caps with it) relative to the body: a little smaller than the old chibi heads. */
+const HEAD_SCALE = 0.85;
+
+/** Overall size of a person: children smaller, everyone scaled by PERSON_SCALE. */
+const bodyScale = (kid: boolean | undefined) => (kid ? KID_SCALE : 1) * PERSON_SCALE;
 
 type Limb = 'legL' | 'legR' | 'armL' | 'armR';
 /**
@@ -268,6 +278,8 @@ export class Crowd {
     this.count = 0;
     const raining = this.world.raining;
     for (const g of this.sim.guests) {
+      // The guest we look through (first person) isn't drawn: their hair and cap would cover the view.
+      if (g.id === this.hiddenGuest) continue;
       const p = this.guestPose(g, time);
       if (!p.visible) continue;
       // Outside in the rain with an umbrella: open it and hold it up.
@@ -297,8 +309,9 @@ export class Crowd {
   private draw(p: Pose, look: Look): void {
     if (this.count >= MAX) return;
     const n = this.count++;
-    const scale = look.kid ? KID_SCALE : 1;
-    const head = (look.kid ? KID_HEAD : 1) * (look.headScale ?? 1);
+    const scale = bodyScale(look.kid);
+    // Mascot costumes keep their big heads (headScale); people get HEAD_SCALE.
+    const head = (look.kid ? KID_HEAD : 1) * (look.headScale ?? HEAD_SCALE);
     this.q.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, p.yaw);
     this.base.compose(this.v.set(p.x, p.y, p.z), this.q, this.s.set(scale, scale, scale));
     for (const { mesh, def } of this.parts) {
@@ -338,8 +351,24 @@ export class Crowd {
   /** Point just above the guest's head as drawn now, for the emote bubble; false if the guest isn't drawn. */
   headOf(g: Guest, time: number, out: THREE.Vector3): boolean {
     const p = this.guestPose(g, time);
-    out.set(p.x, p.y + (NECK + 0.3) * (g.kid ? KID_SCALE : 1), p.z);
+    out.set(p.x, p.y + (NECK + 0.3 * HEAD_SCALE) * bodyScale(g.kid), p.z);
     return p.visible;
+  }
+
+  /** Guest not drawn (the one whose eyes the first-person camera uses), or null. */
+  hiddenGuest: number | null = null;
+
+  /**
+   * The guest's eyes as drawn now (inside the head, at eye height) for the first-person camera; returns the way the
+   * body faces (yaw), or null if the guest isn't drawn (e.g. inside the haunted house).
+   */
+  eyeOf(g: Guest, time: number, out: THREE.Vector3): number | null {
+    const p = this.guestPose(g, time);
+    if (!p.visible) return null;
+    const s = bodyScale(g.kid);
+    // Without the walking bob: it shakes a camera at the eyes.
+    out.set(p.x, p.y + (NECK + 0.13 * HEAD_SCALE) * s, p.z);
+    return p.yaw;
   }
 
   private guestPose(g: Guest, time: number): Pose {
@@ -354,7 +383,7 @@ export class Crowd {
     }
     if (g.state === 'sitting') {
       // On the bench (at the side of the cell its turn puts it), one of two seats, facing the middle of the path.
-      const scale = g.kid ? KID_SCALE : 1;
+      const scale = bodyScale(g.kid);
       const turn = this.world.itemTurn('bench', g.bench);
       const [ox, oz] = turnOffset(BENCH_OFFSET + 0.02, g.seat ? 0.13 : -0.13, turn);
       const [fx, fz] = turnOffset(1, 0, turn);
@@ -497,12 +526,22 @@ export class Crowd {
       walkEnd.y = PATH_TOP;
       const a = model.seats[g.slot % model.seats.length];
       const seat = a.getWorldPosition(this.route[3]);
-      seat.y -= HIP * (g.kid ? KID_SCALE : 1);
+      seat.y -= HIP * bodyScale(g.kid);
       a.getWorldQuaternion(this.q);
       this.fwd.set(0, 0, 1).applyQuaternion(this.q);
       seatYaw = Math.atan2(this.fwd.x, this.fwd.z);
       sitting = !!model.sitting;
       route.push(walkEnd, seat);
+    } else if (model.walk?.length) {
+      // Walk-through: in up to the start of the walk (out from its end, see viaExit / exitWalkEnd).
+      const walkEnd = walkObj ? walkObj.getWorldPosition(this.route[2]) : this.route[2].copy(gate);
+      walkEnd.y = PATH_TOP;
+      route.push(walkEnd);
+      if (g.state === 'inside') {
+        this.walkThrough(g, b, model, p, time);
+        return;
+      }
+      seatYaw = Math.atan2(walkEnd.x - gate.x, walkEnd.z - gate.z);
     } else if (model.hidden) {
       const walkEnd = walkObj ? walkObj.getWorldPosition(this.route[2]) : this.route[2].copy(gate);
       walkEnd.y = PATH_TOP;
@@ -560,6 +599,65 @@ export class Crowd {
       p.yaw = seatYaw;
       this.setLimbs(p, -Math.PI / 2, -Math.PI / 2, -0.5, g.balloon ? -1.2 : -0.5);
       p.bob = 0;
+    }
+  }
+
+  private readonly walkPts: THREE.Vector3[] = [];
+
+  /**
+   * Inside a walk-through (the haunted house): waiting at the start while the group gathers, then walking slowly in
+   * single file along the walk (`walkU`), flinching at the scares — arms up, a hop back — and waiting at the end.
+   */
+  private walkThrough(g: Guest, b: Building, model: Model, p: Pose, time: number): void {
+    const walk = model.walk!;
+    const pts = this.walkPts;
+    while (pts.length < walk.length) pts.push(new THREE.Vector3());
+    for (let i = 0; i < walk.length; i++) {
+      walk[i].getWorldPosition(pts[i]);
+      pts[i].y = PATH_TOP;
+    }
+    const cap = b.def.capacity;
+    const progress = this.sim.rideProgress(b);
+    const running = b.phase === 'running' && progress !== null;
+    const u = running ? walkU(progress, g.slot, cap) : b.phase === 'unloading' ? 1 : 0;
+    // Point at u along the walk.
+    let total = 0;
+    for (let i = 1; i < walk.length; i++) total += pts[i].distanceTo(pts[i - 1]);
+    let d = u * total;
+    let i = 1;
+    for (; i < walk.length - 1; i++) {
+      const seg = pts[i].distanceTo(pts[i - 1]);
+      if (d <= seg) break;
+      d -= seg;
+    }
+    const from = pts[i - 1];
+    const to = pts[i];
+    const seg = from.distanceTo(to) || 1;
+    const t = Math.min(1, d / seg);
+    const ux = (to.x - from.x) / seg;
+    const uz = (to.z - from.z) / seg;
+    p.x = from.x + (to.x - from.x) * t;
+    p.y = PATH_TOP;
+    p.z = from.z + (to.z - from.z) * t;
+    p.yaw = Math.atan2(ux, uz);
+    // Waiting at the start or the end: a little crowd instead of everyone on one spot.
+    const walking = u > 0 && u < 1;
+    if (!walking) {
+      const side = ((g.slot % 3) - 1) * 0.16;
+      const back = Math.floor(g.slot / 3) * 0.17 * (u === 0 ? -1 : 1);
+      p.x += -uz * side + ux * back;
+      p.z += ux * side + uz * back;
+    }
+    this.yaws.set(g.id, p.yaw);
+    // A slow, careful walk (half the usual step).
+    if (walking) this.walking(p, g, time * 0.55);
+    // A scare next to the guest: both arms flung up, a hop and a lean back.
+    const scared = running && (model.scares ?? []).some((a) => u > a - 0.03 && u < a + 0.07);
+    if (scared) {
+      const shake = Math.sin(time * 30 + g.id) * 0.15;
+      this.setLimbs(p, 0.35, -0.35, -2.7 + shake, -2.7 - shake);
+      p.bob = 0.06 + Math.abs(Math.sin(time * 14 + g.id)) * 0.05;
+      p.yaw += Math.sin(time * 20 + g.id) * 0.25;
     }
   }
 

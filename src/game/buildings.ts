@@ -45,8 +45,9 @@ export interface BuildingDef {
   /**
    * The model is built for a w×h area and drawn scaled by `scale`, centered in the footprint. Rides are drawn bigger
    * than their original design so they look right next to people; entrance arches and fences stay people-sized.
+   * `ox` / `oz` nudge the scaled model inside the footprint (cells), e.g. to line a station up with the entrance cell.
    */
-  model: { w: number; h: number; scale: number };
+  model: { w: number; h: number; scale: number; ox?: number; oz?: number };
   /** Build cost, coins. */
   cost: number;
   /** Default ticket/item price, coins; also what guests consider a fair price. Each building can change its own. */
@@ -116,8 +117,8 @@ const DEFS: Def[] = [
   { id: 'carousel', exit: [3, 1], ratings: { excitement: 1.8, intensity: 0.9, nausea: 0.4 }, upkeep: 25, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 3, h: 3, cost: 800, price: 5, capacity: 6, duration: 8, satisfies: { fun: 45 }, joy: 8, color: 0xe0457b, icon: '🎠' },
   { id: 'ferris', stepLoad: true, exit: [4, 5], ratings: { excitement: 2.6, intensity: 0.6, nausea: 0.3 }, upkeep: 35, staff: 1, entrance: [2, 5], model: { w: 3, h: 3, scale: 1.6 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 5, h: 5, cost: 1400, price: 6, capacity: 8, duration: 10, satisfies: { fun: 70 }, joy: 14, color: 0xf2c94c, icon: '🎡' },
   { id: 'bumper', exit: [2, 4], ratings: { excitement: 3.9, intensity: 4.2, nausea: 1.6 }, upkeep: 40, staff: 1, entrance: [2, -1], model: { w: 3, h: 2.6, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 5, h: 4, cost: 1500, price: 8, capacity: 6, duration: 9, satisfies: { fun: 55 }, joy: 10, color: 0x3b82d6, icon: '🏎️' },
-  { id: 'ghost', exit: [3, 1], ratings: { excitement: 4.6, intensity: 3.3, nausea: 1.1 }, upkeep: 45, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 3, h: 3, cost: 1800, price: 9, capacity: 6, duration: 8, satisfies: { fun: 60 }, joy: 12, color: 0x5b4a8a, icon: '👻' },
-  { id: 'coaster', exit: [-1, 3], ratings: { excitement: 6.6, intensity: 6.9, nausea: 4.2 }, upkeep: 90, staff: 1, entrance: [-1, 1], model: { w: 5, h: 3, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'coaster', w: 8, h: 5, cost: 4500, price: 13, capacity: 6, duration: 14, satisfies: { fun: 90 }, joy: 20, color: 0xd63c2f, icon: '🎢' },
+  { id: 'ghost', exit: [3, 1], ratings: { excitement: 4.6, intensity: 3.3, nausea: 1.1 }, upkeep: 45, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 3, h: 3, cost: 1800, price: 9, capacity: 8, duration: 13, satisfies: { fun: 60 }, joy: 12, color: 0x5b4a8a, icon: '👻' },
+  { id: 'coaster', exit: [-1, 3], ratings: { excitement: 6.6, intensity: 6.9, nausea: 4.2 }, upkeep: 90, staff: 1, entrance: [-1, 1], model: { w: 5, h: 3, scale: 1.5, oz: -0.22 }, category: 'ride', menu: 'rides', sub: 'coaster', w: 8, h: 5, cost: 4500, price: 13, capacity: 6, duration: 14, satisfies: { fun: 90 }, joy: 20, color: 0xd63c2f, icon: '🎢' },
   { id: 'burger', upkeep: 15, goods: 2, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'food', w: 1, h: 1, cost: 300, price: 5, capacity: 2, duration: 3, satisfies: { hunger: 60 }, salty: 15, joy: 3, color: 0xe67e22, icon: '🍔' },
   { id: 'foodcourt', upkeep: 40, goods: 3, staff: 2, entrance: [1, 2], category: 'shop', menu: 'food', sub: 'food', w: 3, h: 2, cost: 1500, price: 7, capacity: 8, duration: 8, satisfies: { hunger: 85, thirst: 60 }, joy: 6, color: 0xf0a04b, icon: '🍽️' },
   { id: 'drinks', upkeep: 10, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'drinks', w: 1, h: 1, cost: 250, price: 3, capacity: 2, duration: 2, satisfies: { thirst: 65 }, joy: 2, color: 0x2fa7d6, icon: '🥤' },

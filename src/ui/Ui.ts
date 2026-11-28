@@ -118,7 +118,10 @@ export class Ui {
   /** Guest shown in the guest window, and whether the camera follows them. */
   private guestId: number | null = null;
   private following = false;
-  private guestListener: (id: number | null, follow: boolean) => void = () => {};
+  /** The view is from the selected guest's eyes. */
+  private firstPerson = false;
+  private readonly eyesBtn = el('button', 'help-btn');
+  private guestListener: (id: number | null, follow: boolean, firstPerson: boolean) => void = () => {};
   private readonly parkCells = new Map<string, HTMLElement>();
   private readonly rating: HTMLElement;
   private readonly staffCells = new Map<string, HTMLElement>();
@@ -268,8 +271,13 @@ export class Ui {
         this.following = !this.following;
         this.syncGuestView();
       });
+      // First person: the view from the guest's eyes, wherever they walk or ride.
+      this.eyesBtn.addEventListener('click', () => {
+        this.firstPerson = !this.firstPerson;
+        this.syncGuestView();
+      });
       const actions = el('div', 'help-actions');
-      actions.append(this.followBtn);
+      actions.append(this.followBtn, this.eyesBtn);
       this.guestPanel.append(head, this.guestBody, actions);
     }
 
@@ -418,7 +426,7 @@ export class Ui {
   // ---------- guest window: what a guest is doing, needs, thoughts, visits ----------
 
   /** The view marks the selected guest and can follow them with the camera. */
-  onGuestSelection(fn: (id: number | null, follow: boolean) => void): void {
+  onGuestSelection(fn: (id: number | null, follow: boolean, firstPerson: boolean) => void): void {
     this.guestListener = fn;
   }
 
@@ -426,6 +434,7 @@ export class Ui {
     this.closeWindows();
     this.guestId = g.id;
     this.following = false;
+    this.firstPerson = false;
     this.guestPanel.hidden = false;
     this.syncGuestView();
     this.refreshGuest();
@@ -435,14 +444,26 @@ export class Ui {
     if (this.guestId === null) return;
     this.guestId = null;
     this.following = false;
+    this.firstPerson = false;
     this.guestPanel.hidden = true;
     this.syncGuestView();
   }
 
-  /** The player moved the camera by hand: the camera stops following the guest (the guest window stays open). */
+  /**
+   * The player moved the camera by hand: the camera stops following the guest and leaves the first-person view
+   * (the guest window stays open).
+   */
   stopFollowing(): void {
-    if (!this.following) return;
+    if (!this.following && !this.firstPerson) return;
     this.following = false;
+    this.firstPerson = false;
+    this.syncGuestView();
+  }
+
+  /** The view left first person on its own (the guest left the park). */
+  endFirstPerson(): void {
+    if (!this.firstPerson) return;
+    this.firstPerson = false;
     this.syncGuestView();
   }
 
@@ -450,7 +471,10 @@ export class Ui {
     this.followBtn.innerHTML = '';
     this.followBtn.append(el('span', 'icon', this.following ? '⏹' : '🎥'), el('span', '', t(this.following ? 'guest.unfollow' : 'guest.follow')));
     this.followBtn.classList.toggle('active', this.following);
-    this.guestListener(this.guestId, this.following);
+    this.eyesBtn.innerHTML = '';
+    this.eyesBtn.append(el('span', 'icon', this.firstPerson ? '⏹' : '👁️'), el('span', '', t(this.firstPerson ? 'guest.eyesOff' : 'guest.eyes')));
+    this.eyesBtn.classList.toggle('active', this.firstPerson);
+    this.guestListener(this.guestId, this.following, this.firstPerson);
   }
 
   private buildingName(id: number): string {
@@ -994,27 +1018,25 @@ export class Ui {
     return c;
   }
 
-  /**
-   * Whether the build menu lists a building: researched ones, and the one being researched once its name is known
-   * (last stage). Everything else is a surprise, as in the tycoons.
-   */
+  /** Whether the build menu lists a building: all of them (not yet researched ones greyed, see `card`). */
   private listed(d: BuildingDef): boolean {
-    if (d.hidden) return false;
-    const r = this.world.research;
-    return isUnlocked(r, d.id) || (researchRevealed(r) && currentResearch(r)?.id === d.id);
+    return !d.hidden;
   }
 
   private card(d: BuildingDef): HTMLButtonElement {
     const c = el('button', 'card');
     c.classList.toggle('active', this.tool === d.id);
-    if (!isUnlocked(this.world.research, d.id)) {
-      // Being finished by research: shown greyed so the player can save up for it, but can't be built yet.
+    const r = this.world.research;
+    if (!isUnlocked(r, d.id)) {
+      // Not researched yet: greyed, can't be built; a tap opens the research window. The one being researched says
+      // "soon" only at the last stage (before that what is being researched stays a surprise there too).
+      const soon = researchRevealed(r) && currentResearch(r)?.id === d.id;
       c.classList.add('locked');
       c.append(el('span', 'icon', d.icon), el('span', 'name', t(`b.${d.id}`)));
       const meta = el('span', 'meta');
-      meta.append(el('span', 'cost', this.price(d.cost)), el('span', 'size', t('fin.research.next')));
+      meta.append(el('span', 'cost', this.price(d.cost)), el('span', 'size', t(soon ? 'fin.research.next' : 'fin.research.locked')));
       c.append(meta);
-      c.addEventListener('click', () => this.toast(`🔬 ${t('fin.research.nextToast')}`));
+      c.addEventListener('click', () => this.toggleResearch());
       return c;
     }
     c.append(el('span', 'icon', d.icon), el('span', 'name', t(`b.${d.id}`)));
@@ -1087,14 +1109,14 @@ export class Ui {
 
   // ---------- periodic refresh ----------
 
-  /** Research item whose greyed card the build menu shows (null — none), to redraw the menu when it changes. */
+  /** Research item whose greyed card says "soon" (null — none), to redraw the menu when it changes. */
   private shownResearch: string | null = null;
 
   private refresh(): void {
     // Newly researched buildings: a toast each, and the open build menu shows them unlocked.
     const done = this.world.researched.splice(0);
     for (const id of done) this.toast(`🔬 ${t('toast.researched').replace('{b}', t(`b.${id}`))}`);
-    // The open build menu also changes when the item being researched gets its name (a greyed card shows up).
+    // The open build menu also changes when the item being researched gets its name (its card says "soon").
     const shown = researchRevealed(this.world.research) ? currentResearch(this.world.research)!.id : null;
     if ((done.length || shown !== this.shownResearch) && this.openMenu) this.renderMenu(this.openMenu);
     this.shownResearch = shown;

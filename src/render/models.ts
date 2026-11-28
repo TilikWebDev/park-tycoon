@@ -12,7 +12,10 @@ import type { BuildingDef } from '../game/buildings';
  * - `walkEnd`: end of the paved walkway inside, from the gate towards the platform/door.
  * - `seats`: one anchor per guest place. The guest walks path cell → gate → walkEnd → seat, stays there during the
  *   session (following the moving anchor), then walks back the same way.
- * - `hidden`: guests disappear at the end of the walkway (toilets, dark rides).
+ * - `hidden`: guests disappear at the end of the walkway (toilets).
+ * - `walk`: a walk-through (the haunted house): the guests walk in single file along these points during the session
+ *   (see `walkU`), wait at the first one while loading and at the last one while unloading, leave through the exit.
+ *   `scares`: where along the walk (0..1) something jumps out; guests passing it get a fright.
  * - `sitting`: pose on the seat.
  * - `staff`: where workers stand (+z = where they face): ride operators by the gate, vendors behind counters.
  */
@@ -25,8 +28,12 @@ export interface Model {
   update?: (time: number, progress: number | null, turn: number) => void;
   /** One anchor per guest place (ride seats, tables). Anchor +z = where the guest faces. Absent → guests stand at the gate. */
   seats?: THREE.Object3D[];
-  /** Guests are not drawn while inside (toilets, dark rides). */
+  /** Guests are not drawn while inside (toilets). */
   hidden?: boolean;
+  /** Walk-through: the path inside, start to end (see the contract above). */
+  walk?: THREE.Object3D[];
+  /** Places along `walk` (0..1) where a scare jumps out. */
+  scares?: number[];
   /** Guests sit (legs forward) on the seats. */
   sitting?: boolean;
   gate?: THREE.Object3D;
@@ -38,6 +45,18 @@ export interface Model {
 }
 
 type Parts = Omit<Model, 'object'>;
+
+/** Walk-through: gap between guests in the file, as a share of the walk. */
+const WALK_GAP = 0.055;
+
+/**
+ * Where guest `slot` is along a walk-through (0 = start, 1 = end) at `progress` (0..1) of the session: the first
+ * guest leads, the others follow WALK_GAP apart; everyone is at the end when the session ends.
+ */
+export function walkU(progress: number, slot: number, capacity: number): number {
+  const lead = progress * (1 + WALK_GAP * (capacity - 1));
+  return Math.min(1, Math.max(0, lead - WALK_GAP * slot));
+}
 type Builder = (g: THREE.Group, def: BuildingDef) => Parts | void;
 
 // ---------- materials ----------
@@ -554,7 +573,9 @@ const builders: Record<string, Builder> = {
     // Station: wooden platform, steps up from the walkway, striped roof with scallops on rounded posts.
     rbox(g, 1.5, 0.34, 0.42, wood(0xd9b98a), 1.35, 0, 0.98, 0.04);
     for (let i = 0; i < 3; i++) rbox(g, 0.12, 0.11 * (i + 1), 0.4, wood(0xc9a474), 0.24 + i * 0.12, 0, 0.98, 0.02);
-    const walkEnd = anchor(g, 0.2, 0, 1.0);
+    // On the line of the steps (z 0.98): with the model nudged (`oz` in buildings.ts) that is the middle of the
+    // entrance cell, so the walkway from the arch runs straight to the steps.
+    const walkEnd = anchor(g, 0.2, 0, 0.98);
     for (const [x, z] of [[0.65, 0.4], [2.05, 0.4], [0.65, 1.15], [2.05, 1.15]]) capsule(g, 0.035, 1.08, WHITE, x, 0, z);
     for (let i = 0; i < 8; i++) rbox(g, 0.205, 0.07, 0.94, i % 2 ? WHITE : def.color, 0.63 + i * 0.205, 1.04, 0.78, 0.025);
     for (let i = 0; i < 16; i++) {
@@ -701,114 +722,186 @@ const builders: Record<string, Builder> = {
     return { seats, sitting: true, update: (_t, p) => place(p) };
   },
 
-  ghost(g) {
-    // A cozy-spooky two-storey mansion. Model area 2×2: the entrance gate is in the middle of the front (z = 2),
-    // the exit on the east side (x = 2, z = 1) — the front door and a side door face them.
-    const walls = 0x8f7cb8;
-    const walls2 = 0x9d8bc6;
-    const roof = 0x4b3b6e;
-    const trim = 0xf3e6d0;
-    const door = 0x4a3150;
-    const windowLight = toonMaterial(0xffe08a, { emissive: 0xffc44d, emissiveIntensity: 1 });
+  ghost(g, def) {
+    // A haunted ruin you walk through. Model area 2×2: the entrance gate is in the middle of the front (z = 2), the
+    // exit on the east side (x = 2, z = 1). No roof and walls lower than a person, so from above you see the guests
+    // inside. A U-shaped corridor runs around a crypt in the middle: in by the front door, west, along the back,
+    // down the east side and out of the side door. Four scares hide on the way (see `scares` and update()).
+    const STONE = 0x8f7cb8;
+    const CRYPT = 0x7a68a3;
+    const CAP = 0x5b4a82;
+    const FLOOR = 0x4a3d5c;
+    const ROOF = 0x4b3b6e;
+    const BONE = 0xf3ecdc;
+    const H = 0.42;
 
-    // Stone foundation, ground floor, a slightly crooked upper floor.
-    rbox(g, 1.58, 0.12, 1.42, 0xb3aec2, 0.95, 0, 1.0, 0.04);
-    rbox(g, 1.46, 0.62, 1.3, wood(walls), 0.95, 0.11, 1.0, 0.05);
-    rbox(g, 1.52, 0.06, 1.36, trim, 0.95, 0.72, 1.0, 0.025);
-    const upper = rbox(g, 1.3, 0.5, 1.14, wood(walls2), 0.92, 0.76, 0.98, 0.05);
-    upper.rotation.z = 0.025;
-
-    // Gabled roof facing the front (ridge front-to-back), with a round glowing attic window in the gable.
-    const gable = new THREE.Shape([new THREE.Vector2(-0.78, 0), new THREE.Vector2(0.78, 0), new THREE.Vector2(0, 0.72)]);
-    const roofGeo = new THREE.ExtrudeGeometry(gable, { depth: 1.3, bevelEnabled: true, bevelSize: 0.04, bevelThickness: 0.04, bevelSegments: 3 });
-    const roofMesh = add(g, new THREE.Mesh(roofGeo, mat(roof)));
-    roofMesh.position.set(0.92, 1.25, 0.33);
-    const attic = puck(g, 0.13, 0.04, windowLight, 0.92, 1.5, 1.66, 0.015);
-    attic.rotation.x = Math.PI / 2;
-    ring(g, 0.135, 0.022, trim, 0.92, 1.5, 1.7).rotation.x = 0;
-
-    // Round turret at the front-right corner with a pointed roof, a gold ball and two lit slits.
-    puck(g, 0.27, 1.72, wood(0x7f6aac), 1.66, 0, 0.5, 0.05);
-    ring(g, 0.28, 0.025, trim, 1.66, 1.0, 0.5);
-    cone(g, 0.36, 0.7, roof, 1.66, 1.72, 0.5, 24);
-    ball(g, 0.055, GOLD, 1.66, 2.45, 0.5);
-    for (const y of [0.55, 1.2]) rbox(g, 0.1, 0.2, 0.05, windowLight, 1.66, y, 0.77, 0.03);
-
-    // Crooked brick chimney.
-    const chimney = rbox(g, 0.18, 0.5, 0.18, 0x9a6a62, 0.5, 1.35, 0.7, 0.04);
-    chimney.rotation.z = 0.12;
-    rbox(g, 0.22, 0.06, 0.22, 0x7a5050, 0.47, 1.83, 0.7, 0.025).rotation.z = 0.12;
-
-    // Windows with cream frames and dark shutters, slightly ajar.
-    const win = (x: number, y: number, z: number, w = 0.2, h = 0.26) => {
-      rbox(g, w + 0.06, h + 0.06, 0.03, trim, x, y - 0.03, z, 0.015);
-      rbox(g, w, h, 0.035, windowLight, x, y, z + 0.005, 0.012);
-      for (const sx of [-1, 1]) {
-        const sh = rbox(g, 0.07, h + 0.02, 0.025, door, x + sx * (w / 2 + 0.06), y - 0.01, z + 0.01, 0.01);
-        sh.rotation.y = sx * 0.35;
-      }
+    // Dark plank floor.
+    rbox(g, 1.98, 0.05, 1.98, FLOOR, 1, 0, 1, 0.02);
+    for (let i = 0; i < 9; i++) rbox(g, 0.012, 0.052, 1.9, 0x3c3150, 0.2 + i * 0.2, 0, 1, 0.004);
+    // Walls (axis-aligned, from (x1, z1) to (x2, z2)) with a darker capping on top.
+    const wall = (x1: number, z1: number, x2: number, z2: number, h = H, c = STONE) => {
+      const w = Math.max(0.07, Math.abs(x2 - x1));
+      const d = Math.max(0.07, Math.abs(z2 - z1));
+      rbox(g, w, h, d, wood(c), (x1 + x2) / 2, 0.04, (z1 + z2) / 2, 0.025);
+      rbox(g, w + 0.03, 0.04, d + 0.03, CAP, (x1 + x2) / 2, 0.04 + h, (z1 + z2) / 2, 0.015);
     };
-    win(0.42, 0.34, 1.66);
-    win(1.36, 0.34, 1.66);
-    for (const x of [0.6, 1.24]) win(x, 0.9, 1.56, 0.18, 0.22);
-
-    // Porch: steps, two columns and a little roof over the arched front door.
-    rbox(g, 0.62, 0.06, 0.26, 0xb3aec2, 0.95, 0, 1.78, 0.025);
-    rbox(g, 0.52, 0.05, 0.18, 0xc6c1d2, 0.95, 0.06, 1.74, 0.02);
-    rbox(g, 0.34, 0.44, 0.04, door, 0.95, 0.11, 1.665, 0.02);
-    const arch = add(g, new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.17, 0.04, 20, 1, false, 0, Math.PI), mat(door)));
-    arch.rotation.set(Math.PI / 2, 0, Math.PI / 2);
-    arch.position.set(0.95, 0.55, 1.685);
-    ball(g, 0.02, GOLD, 1.06, 0.33, 1.7);
-    for (const x of [0.7, 1.2]) capsule(g, 0.03, 0.62, trim, x, 0.1, 1.82);
-    rbox(g, 0.66, 0.06, 0.3, roof, 0.95, 0.7, 1.76, 0.025);
-    const walkEnd = anchor(g, 0.95, 0, 1.8);
-
-    // Side door on the east wall for the exit.
-    rbox(g, 0.04, 0.4, 0.3, door, 1.69, 0.11, 1.05, 0.015);
-    rbox(g, 0.05, 0.05, 0.38, trim, 1.7, 0.5, 1.05, 0.02);
-
-    // Glowing pumpkins by the steps (they flicker in turn at night), a bare crooked tree, rounded tombstones.
-    for (const [x, ph] of [[0.5, 0], [1.42, 1]] as const) {
-      ball(g, 0.1, 0xff8a2a, x, 0.09, 1.86).scale.set(1, 0.8, 1);
-      capsule(g, 0.015, 0.06, 0x4f7a3a, x, 0.16, 1.86);
-      for (const dx of [-0.035, 0.035]) ball(g, 0.018, glow(0xffd23f, ph), x + dx, 0.11, 1.95);
-    }
-    capsule(g, 0.04, 0.7, 0x5a4a44, 0.12, 0, 0.3);
-    beam(g, v(0.12, 0.5, 0.3), v(0.3, 0.75, 0.25), 0.022, 0x5a4a44, 8);
-    beam(g, v(0.12, 0.42, 0.3), v(-0.02, 0.62, 0.4), 0.018, 0x5a4a44, 8);
-    for (const [x, z] of [[0.15, 1.6], [0.12, 1.2], [1.85, 1.75]]) {
-      rbox(g, 0.13, 0.14, 0.05, 0xc6c4d0, x, 0, z, 0.02);
-      ball(g, 0.065, 0xc6c4d0, x, 0.14, z).scale.set(1, 0.85, 0.4);
+    wall(0.035, 0.035, 0.035, 1.965); // west
+    wall(0.035, 0.035, 1.965, 0.035); // back
+    wall(0.035, 1.965, 0.84, 1.965); // front, left of the door
+    wall(1.16, 1.965, 1.965, 1.965); // front, right of the door
+    wall(1.965, 0.035, 1.965, 0.84); // east, behind the exit door
+    wall(1.965, 1.16, 1.965, 1.965); // east, in front of the exit door
+    wall(1.3, 1.42, 1.965, 1.42, H, CRYPT); // closes the front-right garden off the corridor
+    // Door posts with little lanterns, front door and side door.
+    for (const [x, z] of [[0.84, 1.965], [1.16, 1.965], [1.965, 0.84], [1.965, 1.16]] as const) {
+      capsule(g, 0.045, 0.62, CAP, x, 0.04, z);
+      ball(g, 0.04, glow(0xb98cff, x > 1.9 ? 1 : 0), x, 0.68, z);
     }
 
-    // Two friendly little ghosts float around the house: a round head on a wavy skirt, two dark eyes.
-    const ghosts: THREE.Group[] = [];
-    const ghostMat = toonMaterial(0xf6f4ff, { emissive: 0xb8c4ff, emissiveIntensity: 0.25 });
-    for (let i = 0; i < 2; i++) {
-      const gh = new THREE.Group();
-      ball(gh, 0.11, ghostMat, 0, 0.1, 0);
-      const skirt = add(gh, new THREE.Mesh(new THREE.ConeGeometry(0.115, 0.16, 16, 1, true), ghostMat));
-      skirt.rotation.x = Math.PI;
-      skirt.position.y = 0.0;
-      for (let k = 0; k < 4; k++) {
-        const a = (k / 4) * Math.PI * 2;
-        ball(gh, 0.03, ghostMat, Math.cos(a) * 0.08, -0.08, Math.sin(a) * 0.08);
-      }
-      for (const dx of [-0.035, 0.035]) ball(gh, 0.018, 0x2a2140, dx, 0.12, 0.1).scale.set(1, 1.3, 0.5);
-      g.add(gh);
-      ghosts.push(gh);
+    // The crypt in the middle: a stone block, a slab on top with a coffin lid and a crooked cross.
+    rbox(g, 0.62, H + 0.08, 0.74, wood(CRYPT), 0.99, 0.04, 1.05, 0.04);
+    rbox(g, 0.68, 0.05, 0.8, CAP, 0.99, H + 0.12, 1.05, 0.02);
+    rbox(g, 0.22, 0.06, 0.5, 0x6b4a3a, 0.99, H + 0.17, 1.08, 0.03);
+    const cross = new THREE.Group();
+    cross.position.set(0.99, H + 0.17, 0.75);
+    cross.rotation.z = 0.15;
+    g.add(cross);
+    rbox(cross, 0.04, 0.3, 0.04, 0xc6c4d0, 0, 0, 0, 0.012);
+    rbox(cross, 0.16, 0.04, 0.04, 0xc6c4d0, 0, 0.19, 0, 0.012);
+
+    // A tall crooked tower in the back-left corner (behind the corridor from the usual view), pointed roof.
+    puck(g, 0.15, 1.35, wood(0x7f6aac), 0.17, 0.04, 0.17, 0.04);
+    ring(g, 0.16, 0.02, CAP, 0.17, 0.9, 0.17);
+    cone(g, 0.22, 0.5, ROOF, 0.17, 1.39, 0.17, 20);
+    ball(g, 0.04, GOLD, 0.17, 1.9, 0.17);
+    rbox(g, 0.07, 0.16, 0.04, glow(0xffd23f, 1), 0.17, 1.05, 0.32, 0.02);
+
+    // The garden in front on the right: tombstones, glowing pumpkins, a bare tree.
+    for (const [x, z] of [[1.45, 1.6], [1.75, 1.75], [1.8, 1.55]]) {
+      rbox(g, 0.12, 0.13, 0.05, 0xc6c4d0, x, 0.05, z, 0.02);
+      ball(g, 0.06, 0xc6c4d0, x, 0.18, z).scale.set(1, 0.85, 0.4);
     }
+    for (const [x, z, ph] of [[1.5, 1.82, 0], [0.7, 1.86, 1]] as const) {
+      ball(g, 0.08, 0xff8a2a, x, 0.12, z).scale.set(1, 0.8, 1);
+      for (const dx of [-0.028, 0.028]) ball(g, 0.014, glow(0xffd23f, ph), x + dx, 0.14, z + 0.07);
+    }
+    capsule(g, 0.03, 0.55, 0x5a4a44, 1.62, 0.05, 1.7);
+    beam(g, v(1.62, 0.45, 1.7), v(1.78, 0.66, 1.62), 0.018, 0x5a4a44, 8);
+    beam(g, v(1.62, 0.38, 1.7), v(1.5, 0.56, 1.78), 0.015, 0x5a4a44, 8);
+    // Cobwebs in two corners of the corridor.
+    for (const [x, z, a] of [[0.08, 1.92, 0], [1.92, 0.08, Math.PI]] as const) {
+      const web = add(g, new THREE.Mesh(new THREE.CircleGeometry(0.2, 6, 0, Math.PI / 2), toonMaterial(0xe8e4f4, { transparent: true, opacity: 0.55, side: THREE.DoubleSide })));
+      web.position.set(x, H + 0.04, z);
+      web.rotation.set(Math.PI / 2, 0, a + Math.PI);
+    }
+
+    // The walk: in by the front door, west, along the back, down the east side, out of the side door.
+    const pts: [number, number][] = [[1.0, 1.72], [0.36, 1.7], [0.35, 0.36], [1.64, 0.34], [1.64, 1.0], [1.88, 1.0]];
+    const walk = pts.map(([x, z]) => anchor(g, x, 0, z));
+    const lens = pts.slice(1).map(([x, z], i) => Math.hypot(x - pts[i][0], z - pts[i][1]));
+    const total = lens.reduce((a, b) => a + b, 0);
+    /** Share of the walk at `f` of segment `seg`. */
+    const at = (seg: number, f: number) => (lens.slice(0, seg).reduce((a, b) => a + b, 0) + lens[seg] * f) / total;
+
+    // ---- scares: each pops out (scale and slide) when guests come near, and slowly hides again ----
+    const ghostMat = toonMaterial(0xf6f4ff, { emissive: 0xb8c4ff, emissiveIntensity: 0.35 });
+    const boneMat = toonMaterial(BONE, { emissive: 0x6a6070, emissiveIntensity: 0.2 });
+    const scares: { u: number; obj: THREE.Group; pop: number; apply: (k: number, t: number) => void }[] = [];
+    const scare = (u: number, apply: (obj: THREE.Group, k: number, t: number) => void) => {
+      const obj = new THREE.Group();
+      g.add(obj);
+      const s = { u, obj, pop: 0, apply: (k: number, t: number) => apply(obj, k, t) };
+      s.apply(0, 0);
+      scares.push(s);
+      return obj;
+    };
+
+    // 1. A big spider drops down on its thread from a beam over the front corridor.
+    rbox(g, 0.05, 0.05, 0.6, 0x5a4a44, 0.62, 0.86, 1.66, 0.015);
+    const spider = scare(at(0, 0.55), (o, k, t) => {
+      o.position.set(0.62, 0.86 - k * 0.42 + Math.sin(t * 9) * 0.015 * k, 1.66);
+      o.scale.setScalar(Math.max(0.001, k));
+    });
+    ball(spider, 0.09, 0x2a2233, 0, -0.1, 0);
+    ball(spider, 0.06, 0x2a2233, 0, -0.02, 0.06);
+    for (const dx of [-0.025, 0.025]) ball(spider, 0.017, glow(0xff5f5f), dx, -0.01, 0.11);
+    for (let i = 0; i < 4; i++) {
+      for (const sx of [-1, 1]) beam(spider, v(0, -0.08, -0.06 + i * 0.05), v(sx * 0.2, -0.2, -0.1 + i * 0.07), 0.012, 0x2a2233, 5);
+    }
+    capsule(spider, 0.004, 0.45, 0xe8e4f4, 0, -0.02, 0);
+
+    // 2. A ghost bursts out of the west wall.
+    const ghost = scare(at(1, 0.45), (o, k, t) => {
+      o.position.set(0.02 + k * 0.24, 0.42 + Math.sin(t * 6) * 0.02 * k, 0.4 + 1.34 * (1 - 0.45));
+      o.scale.setScalar(Math.max(0.001, k * 1.15));
+      o.rotation.z = (1 - k) * 0.6;
+    });
+    ghost.rotation.y = Math.PI / 4; // into the corridor, towards the guests coming up from the front
+    ball(ghost, 0.14, ghostMat, 0, 0.12, 0);
+    const skirt = add(ghost, new THREE.Mesh(new THREE.ConeGeometry(0.145, 0.24, 16, 1, true), ghostMat));
+    skirt.rotation.x = Math.PI;
+    for (let k = 0; k < 5; k++) {
+      const a = (k / 5) * Math.PI * 2;
+      ball(ghost, 0.035, ghostMat, Math.cos(a) * 0.11, -0.11, Math.sin(a) * 0.11);
+    }
+    for (const dx of [-0.05, 0.05]) ball(ghost, 0.026, 0x2a2140, dx, 0.16, 0.12).scale.set(1, 1.4, 0.5);
+    ball(ghost, 0.035, 0x2a2140, 0, 0.07, 0.13).scale.set(1, 1.3, 0.5); // "Boo!" mouth
+    for (const sx of [-1, 1]) capsule(ghost, 0.03, 0.2, ghostMat, sx * 0.14, 0.05, 0.06).rotation.z = sx * -1.1;
+
+    // 3. A skeleton jumps out of the back wall, arms up.
+    const skel = scare(at(2, 0.45), (o, k, t) => {
+      o.position.set(0.35 + 1.29 * 0.45, 0.06 + Math.abs(Math.sin(t * 8)) * 0.03 * k, 0.0 + k * 0.24);
+      o.scale.setScalar(Math.max(0.001, k));
+    });
+    skel.rotation.y = -Math.PI / 4; // into the corridor, towards the guests coming along from the west
+    ball(skel, 0.085, boneMat, 0, 0.52, 0);
+    for (const dx of [-0.03, 0.03]) ball(skel, 0.022, 0x1e1828, dx, 0.53, 0.07);
+    rbox(skel, 0.08, 0.035, 0.03, boneMat, 0, 0.42, 0.04, 0.01);
+    capsule(skel, 0.018, 0.3, boneMat, 0, 0.12, 0);
+    for (let i = 0; i < 4; i++) rbox(skel, 0.2 - i * 0.025, 0.02, 0.1, boneMat, 0, 0.36 - i * 0.05, 0.01, 0.008);
+    for (const sx of [-1, 1]) {
+      capsule(skel, 0.016, 0.26, boneMat, sx * 0.1, 0.38, 0.02).rotation.z = sx * -2.5;
+      capsule(skel, 0.016, 0.26, boneMat, sx * 0.05, 0.0, 0);
+    }
+
+    // 4. Zombie hands grab out of the crypt's east wall.
+    const hands = scare(at(3, 0.4), (o, k, t) => {
+      o.position.set(1.28 + k * 0.16, 0.3, 0.34 + 0.66 * 0.4);
+      o.scale.setScalar(Math.max(0.001, k));
+      o.rotation.z = Math.sin(t * 10) * 0.12 * k;
+    });
+    for (const dz of [-0.09, 0.09]) {
+      const arm = new THREE.Group();
+      arm.position.set(0, dz * 0.4, dz);
+      hands.add(arm);
+      capsule(arm, 0.035, 0.22, 0x7fae6a, 0, 0, 0).rotation.z = -Math.PI / 2;
+      ball(arm, 0.05, 0x8fbf78, 0.24, 0, 0);
+      for (let f = 0; f < 3; f++) capsule(arm, 0.012, 0.07, 0x8fbf78, 0.27, 0.02, -0.03 + f * 0.03).rotation.z = -Math.PI / 2;
+    }
+
+    const lantern = glow(0xb98cff, 0);
+    let lastT = 0;
     return {
-      hidden: true,
-      walkEnd,
-      update(t) {
-        windowLight.emissiveIntensity = 0.55 + 0.45 * Math.abs(Math.sin(t * 3.1) * Math.sin(t * 1.7));
-        ghosts.forEach((gh, i) => {
-          const a = t * (0.6 + i * 0.25) + i * Math.PI;
-          gh.position.set(0.95 + Math.cos(a) * 0.9, 1.5 + i * 0.4 + Math.sin(t * 2.2 + i) * 0.12, 1.0 + Math.sin(a) * 0.75);
-          gh.rotation.y = -a; // face the way they fly
-        });
+      walk,
+      walkEnd: walk[0],
+      exitWalkEnd: walk[walk.length - 1],
+      scares: scares.map((s) => s.u),
+      update(t, progress) {
+        const dt = Math.min(0.1, Math.max(0, t - lastT));
+        lastT = t;
+        for (const s of scares) {
+          // Out while a guest is close (just before to a little after it); out fast, back in slowly.
+          let near = false;
+          if (progress !== null) {
+            for (let k = 0; k < def.capacity && !near; k++) {
+              const u = walkU(progress, k, def.capacity);
+              near = u > s.u - 0.05 && u < s.u + 0.07;
+            }
+          }
+          s.pop += ((near ? 1 : 0) - s.pop) * (1 - Math.exp(-dt * (near ? 22 : 2.5)));
+          s.apply(s.pop, t);
+        }
+        lantern.emissiveIntensity = 0.6 + 0.4 * Math.abs(Math.sin(t * 2.3) * Math.sin(t * 1.3));
       },
     };
   },
@@ -1672,10 +1765,10 @@ const fallback: Builder = (g, def) => {
 export function createModel(def: BuildingDef): Model {
   const object = new THREE.Group();
   // The builder draws in its own w×h area; the body scales it up and centers it in the footprint.
-  const { w, h, scale } = def.model;
+  const { w, h, scale, ox = 0, oz = 0 } = def.model;
   const body = new THREE.Group();
   body.scale.setScalar(scale);
-  body.position.set((def.w - w * scale) / 2, 0, (def.h - h * scale) / 2);
+  body.position.set((def.w - w * scale) / 2 + ox, 0, (def.h - h * scale) / 2 + oz);
   object.add(body);
   const build = builders[def.id] ?? (def.category === 'shop' ? stall : fallback);
   const parts = build(body, def) ?? {};

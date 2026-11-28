@@ -53,6 +53,10 @@ const RAIN_DROPS = 1600;
 const RAIN_LEN = 0.4;
 const RAIN_SPEED = 9;
 const NIGHT_BACKGROUND = new THREE.Color(0x0f1a2a);
+/** First-person sky: soft blue by day (not too saturated — big areas stay calm), grey under clouds, deep blue at night. */
+const FP_SKY_DAY = new THREE.Color(0xa9d3ea);
+const FP_SKY_GLOOM = new THREE.Color(0x9aa5ab);
+const FP_SKY_NIGHT = new THREE.Color(0x121c33);
 /** Where a lamp stands in its path cell (the far corner; bins and benches use other sides). */
 const LAMP_OFFSET = 0.38;
 /** Where an unturned bin stands in its cell (a corner), from the cell center. */
@@ -256,7 +260,7 @@ export class ParkView {
     this.popupLayer.className = 'popups';
     container.appendChild(this.popupLayer);
 
-    this.scene.background = new THREE.Color(BACKGROUND);
+    this.scene.background = this.mapBackground;
     this.scene.add(this.hemi);
     {
       // A thin streak (visible at any screen density, unlike 1-pixel lines), leaning a little with the wind.
@@ -565,6 +569,7 @@ export class ParkView {
     }
     this.crowd.update(time);
     this.updateCarry(dt, time);
+    const firstPerson = this.updateFirstPerson(dt, time);
     this.dirtTimer -= dt;
     if (this.world.dirtVersion !== this.dirtShown && this.dirtTimer <= 0) {
       this.dirtTimer = 0.25;
@@ -583,7 +588,10 @@ export class ParkView {
     setGlowLevel(0.5 + 1.3 * dark, time, Math.min(1, dark / DARK));
     this.updateGrid(dt);
 
-    this.renderer.render(this.scene, this.rig.camera);
+    // First person: a sky and a far haze instead of the flat top-down backdrop.
+    this.scene.background = firstPerson ? this.fpSky : this.mapBackground;
+    this.scene.fog = firstPerson ? this.fpFog : null;
+    this.renderer.render(this.scene, firstPerson ? this.fpCam : this.rig.camera);
 
     for (const e of this.sim.income.splice(0)) this.addPopup(e.x, e.y, e.amount);
     this.updatePopups(dt);
@@ -601,6 +609,115 @@ export class ParkView {
     this.renderer.setSize(w, h, false);
     this.rig.aspect = w / h;
     this.rig.update();
+    this.fpCam.aspect = w / h;
+    this.fpCam.updateProjectionMatrix();
+  }
+
+  // ---------- first person: the view from a guest's eyes ----------
+
+  /** Guest whose eyes the view looks through, or null (the usual top-down camera). */
+  private firstPerson: number | null = null;
+  /** Background of the top-down view, and the sky + far haze of the first-person view (colors set by daylight). */
+  private readonly mapBackground = new THREE.Color(BACKGROUND);
+  private readonly fpSky = new THREE.Color(FP_SKY_DAY);
+  private readonly fpFog = new THREE.Fog(this.fpSky, 30, 90);
+  /** Called when first person ends on its own (the guest left the park). */
+  onFirstPersonEnd: () => void = () => {};
+  private readonly fpCam = new THREE.PerspectiveCamera(72, 1, 0.03, 160);
+  /** Where the eyes are drawn now, the smoothed camera point that glides after them, and its velocity. */
+  private readonly fpTarget = new THREE.Vector3();
+  private readonly fpEye = new THREE.Vector3();
+  private readonly fpPrev = new THREE.Vector3();
+  private readonly fpVel = new THREE.Vector3();
+  private readonly fpStep = new THREE.Vector3();
+  private readonly fpDir = new THREE.Vector3();
+  private fpStarted = false;
+  private fpYaw = 0;
+  private fpPitch = 0;
+  /** Looking around by dragging: added to where the guest faces; eases back once the finger lets go. */
+  private lookYaw = 0;
+  private lookPitch = 0;
+  private looking = false;
+
+  get inFirstPerson(): boolean {
+    return this.firstPerson !== null;
+  }
+
+  setFirstPerson(id: number | null): void {
+    if (id === this.firstPerson) return;
+    this.firstPerson = id;
+    this.crowd.hiddenGuest = id;
+    this.fpStarted = false;
+    this.lookYaw = this.lookPitch = 0;
+    // Bubbles, coins and badges are placed for the top-down camera: hidden meanwhile.
+    this.popupLayer.style.visibility = id === null ? '' : 'hidden';
+  }
+
+  /** Dragging in first person turns the head (px of finger movement); `held` false when the finger lets go. */
+  lookAround(dx: number, dy: number, held: boolean): void {
+    this.looking = held;
+    this.lookYaw = THREE.MathUtils.clamp(this.lookYaw - dx * 0.006, -Math.PI, Math.PI);
+    this.lookPitch = THREE.MathUtils.clamp(this.lookPitch - dy * 0.005, -1, 1);
+  }
+
+  /**
+   * Puts the first-person camera at the guest's eyes, looking where the body faces; on a moving ride the view also
+   * tilts with the motion (up a lift hill, down a drop). Returns false when not in first person.
+   */
+  private updateFirstPerson(dt: number, time: number): boolean {
+    const id = this.firstPerson;
+    if (id === null) return false;
+    const g = this.sim.guest(id);
+    if (!g || g.state === 'gone' || g.state === 'departing') {
+      this.setFirstPerson(null);
+      this.onFirstPersonEnd();
+      return false;
+    }
+    // Not drawn (inside the haunted house): the camera stays where it was.
+    const yaw = this.crowd.eyeOf(g, time, this.fpTarget);
+    // Riding: a little higher, to see over the head of the rider in front.
+    if (yaw !== null && g.state === 'inside') this.fpTarget.y += 0.2;
+    if (yaw !== null) {
+      if (!this.fpStarted) {
+        this.fpStarted = true;
+        this.fpYaw = yaw;
+        this.fpPitch = -0.08;
+        this.fpEye.copy(this.fpTarget);
+        this.fpPrev.copy(this.fpTarget);
+        this.fpVel.set(0, 0, 0);
+      }
+      // No shaking: the camera glides after the eyes instead of jumping with every step and frame.
+      this.fpEye.lerp(this.fpTarget, 1 - Math.exp(-dt * 10));
+      // Turn smoothly (guests turn sharply at path corners).
+      const turn = Math.atan2(Math.sin(yaw - this.fpYaw), Math.cos(yaw - this.fpYaw));
+      this.fpYaw += turn * (1 - Math.exp(-dt * 4));
+      // Tilt with the motion (up a lift hill, down a drop), from a smoothed velocity so uneven frames don't jerk it;
+      // standing or walking — a little down.
+      if (dt > 0) {
+        this.fpStep.subVectors(this.fpEye, this.fpPrev).divideScalar(dt);
+        this.fpVel.lerp(this.fpStep, 1 - Math.exp(-dt * 4));
+      }
+      this.fpPrev.copy(this.fpEye);
+      const flat = Math.hypot(this.fpVel.x, this.fpVel.z);
+      const fast = flat + Math.abs(this.fpVel.y) > 1.2;
+      const pitch = fast ? THREE.MathUtils.clamp(Math.atan2(this.fpVel.y, Math.max(flat, 1e-3)), -0.8, 0.8) * 0.7 : -0.08;
+      this.fpPitch += (pitch - this.fpPitch) * (1 - Math.exp(-dt * 3));
+    }
+    if (!this.looking) {
+      const k = Math.exp(-dt * 2.5);
+      this.lookYaw *= k;
+      this.lookPitch *= k;
+    }
+    const a = this.fpYaw + this.lookYaw;
+    const p = THREE.MathUtils.clamp(this.fpPitch + this.lookPitch, -1.2, 1.2);
+    this.fpDir.set(Math.sin(a) * Math.cos(p), Math.sin(p), Math.cos(a) * Math.cos(p));
+    // At the eyes, a touch forward (the guest's own figure isn't drawn meanwhile, see Crowd.hiddenGuest).
+    this.fpCam.position.set(this.fpEye.x + Math.sin(this.fpYaw) * 0.06, this.fpEye.y, this.fpEye.z + Math.cos(this.fpYaw) * 0.06);
+    this.fpCam.lookAt(this.fpCam.position.x + this.fpDir.x, this.fpCam.position.y + this.fpDir.y, this.fpCam.position.z + this.fpDir.z);
+    // Sun, shadows and the top-down camera stay around the guest (back to it when first person ends).
+    this.rig.target.x = this.fpEye.x;
+    this.rig.target.z = this.fpEye.z;
+    return true;
   }
 
   /**
@@ -1026,7 +1143,9 @@ export class ParkView {
     this.hemi.intensity = (1.4 + (0.65 - 1.4) * d) * (1 - gl * 0.2);
     this.hemi.color.copy(DAY_SKY).lerp(GLOOM_SKY, gl).lerp(NIGHT_SKY, d);
     this.hemi.groundColor.copy(DAY_GROUND).lerp(NIGHT_GROUND, d);
-    (this.scene.background as THREE.Color).copy(DAY_BACKGROUND).lerp(GLOOM_BACKGROUND, gl).lerp(NIGHT_BACKGROUND, d);
+    this.mapBackground.copy(DAY_BACKGROUND).lerp(GLOOM_BACKGROUND, gl).lerp(NIGHT_BACKGROUND, d);
+    // Sky for the first-person view (the haze far away takes its color).
+    this.fpSky.copy(FP_SKY_DAY).lerp(FP_SKY_GLOOM, gl).lerp(FP_SKY_NIGHT, d);
     this.lampHeadMat.emissiveIntensity = 0.3 + 1.8 * d;
     // Lamps and lit rides light their surroundings as it gets dark.
     NIGHT_LIGHT.lampStrength.value = NIGHT_LIGHT_STRENGTH * Math.min(1, d / DARK);

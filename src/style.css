@@ -1076,7 +1076,9 @@ body {
   line-height: 1;
 }
 
+/* Size on the label itself: `#ui button { font: inherit }` wins over `.res-cat`'s font size. */
 .res-cat-name {
+  font-size: 11px;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1697,6 +1699,12 @@ body {
     right: var(--gap);
     width: auto;
     max-height: 42%;
+  }
+
+  /* "Аттракционы" fits a research category button at phone width. */
+  .res-cat-name {
+    font-size: 10px;
+    letter-spacing: -0.01em;
   }
 
   /* Narrower number columns so the longest label ("loan interest") stays on one line. */
