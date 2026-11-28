@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { GRID_SIZE } from '../game/config';
 import type { BuildingDef } from '../game/buildings';
 
 /**
@@ -16,8 +18,11 @@ import type { BuildingDef } from '../game/buildings';
  */
 export interface Model {
   object: THREE.Group;
-  /** `progress`: 0..1 of the running ride session, null while the ride stands (loading/unloading). */
-  update?: (time: number, progress: number | null) => void;
+  /**
+   * `progress`: 0..1 of the running ride session, null while the ride stands (loading/unloading).
+   * `turn`: step-loading rides — which place is at the bottom, in places (fractional while turning).
+   */
+  update?: (time: number, progress: number | null, turn: number) => void;
   /** One anchor per guest place (ride seats, tables). Anchor +z = where the guest faces. Absent → guests stand at the gate. */
   seats?: THREE.Object3D[];
   /** Guests are not drawn while inside (toilets, dark rides). */
@@ -37,17 +42,85 @@ type Builder = (g: THREE.Group, def: BuildingDef) => Parts | void;
 
 // ---------- materials ----------
 
-/** 3-step light ramp: flat bands of shading instead of smooth gradients, the pixel-art look. */
+/**
+ * Soft cartoon light ramp: shadow sides stay bright and colorful (no black), with a gentle smooth turn into light —
+ * the cozy mobile-game look. 32 steps, filtered, so there are no hard bands.
+ */
 const toonRamp = (() => {
-  const t = new THREE.DataTexture(new Uint8Array([110, 190, 255]), 3, 1, THREE.RedFormat);
-  t.minFilter = THREE.NearestFilter;
-  t.magFilter = THREE.NearestFilter;
+  const N = 32;
+  const data = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    const x = i / (N - 1);
+    const soft = x * x * (3 - 2 * x); // smoothstep: a soft knee between shade and light
+    data[i] = Math.round(255 * (0.6 + 0.4 * soft));
+  }
+  const t = new THREE.DataTexture(data, N, 1, THREE.RedFormat);
+  t.minFilter = THREE.LinearFilter;
+  t.magFilter = THREE.LinearFilter;
   t.needsUpdate = true;
   return t;
 })();
 
+// ---------- night light: lamps and lit rides light everything around them ----------
+
+/** Texels of the light map per grid cell. */
+export const LIGHT_TEXELS = 2;
+const LIGHT_SIZE = GRID_SIZE * LIGHT_TEXELS;
+
+/**
+ * Shared uniforms of the light map: the colored light reaching each spot of the park at full night (RGB), how strong
+ * it is now (0 by day) and the area the map covers (x, z, width, depth). ParkView fills the map from lamps (warm
+ * white) and rides (each its own color) and sets the strength from the time of day.
+ */
+export const NIGHT_LIGHT = {
+  lampMap: {
+    value: (() => {
+      const t = new THREE.DataTexture(new Uint8Array(LIGHT_SIZE * LIGHT_SIZE * 4), LIGHT_SIZE, LIGHT_SIZE, THREE.RGBAFormat);
+      t.magFilter = THREE.LinearFilter;
+      t.minFilter = THREE.LinearFilter;
+      t.needsUpdate = true;
+      return t;
+    })(),
+  },
+  lampStrength: { value: 0 },
+  lampArea: { value: new THREE.Vector4(0, 0, GRID_SIZE, GRID_SIZE) },
+};
+
+/**
+ * Makes a material take the night light: every surface (ground, paths, buildings, people) gets warm light added in
+ * proportion to its own color — so it looks lit, not fogged.
+ */
+export function nightLit<M extends THREE.Material>(m: M): M {
+  m.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, NIGHT_LIGHT);
+    shader.vertexShader = shader.vertexShader
+      .replace('void main() {', 'varying vec2 vLampXZ;\nvoid main() {')
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+        #ifdef USE_INSTANCING
+          vLampXZ = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xz;
+        #else
+          vLampXZ = (modelMatrix * vec4(transformed, 1.0)).xz;
+        #endif`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        'void main() {',
+        'uniform sampler2D lampMap;\nuniform float lampStrength;\nuniform vec4 lampArea;\nvarying vec2 vLampXZ;\nvoid main() {',
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        `vec2 lampUv = (vLampXZ - lampArea.xy) / lampArea.zw;
+        outgoingLight += diffuseColor.rgb * lampStrength * texture2D(lampMap, lampUv).rgb;
+        #include <opaque_fragment>`,
+      );
+  };
+  return m;
+}
+
 export function toonMaterial(color: number, params: THREE.MeshToonMaterialParameters = {}): THREE.MeshToonMaterial {
-  return new THREE.MeshToonMaterial({ color, gradientMap: toonRamp, ...params });
+  return nightLit(new THREE.MeshToonMaterial({ color, gradientMap: toonRamp, ...params }));
 }
 
 const materials = new Map<number, THREE.MeshToonMaterial>();
@@ -61,15 +134,29 @@ export function mat(color: number): THREE.MeshToonMaterial {
   return m;
 }
 
-const lights = new Map<number, THREE.MeshToonMaterial>();
+const lights = new Map<string, { m: THREE.MeshToonMaterial; phase: 0 | 1 }>();
 /** Glowing material (bulbs, windows). */
-function glow(color: number): THREE.MeshToonMaterial {
-  let m = lights.get(color);
-  if (!m) {
-    m = toonMaterial(color, { emissive: color, emissiveIntensity: 0.9 });
-    lights.set(color, m);
+/**
+ * Brightness of everything that glows (bulbs, windows, lamps): dim in the day, bright at night. At night the bulbs
+ * chase like fairground lights: the two bulb groups (phase 0 / 1) take turns being bright (`chase` 0..1 = how much).
+ */
+export function setGlowLevel(level: number, time: number, chase: number): void {
+  const wave = 0.5 + 0.5 * Math.sin(time * 5);
+  for (const { m, phase } of lights.values()) {
+    const on = phase === 0 ? wave : 1 - wave;
+    m.emissiveIntensity = level * (1 - chase * 0.65 * (1 - on));
   }
-  return m;
+}
+
+/** Glowing material; bulbs in a row alternate `phase` 0 / 1 so they chase at night. */
+function glow(color: number, phase: 0 | 1 = 0): THREE.MeshToonMaterial {
+  const key = `${color}:${phase}`;
+  let l = lights.get(key);
+  if (!l) {
+    l = { m: toonMaterial(color, { emissive: color, emissiveIntensity: 0.9 }), phase };
+    lights.set(key, l);
+  }
+  return l.m;
 }
 
 // ---------- shape helpers ----------
@@ -91,11 +178,6 @@ function box(p: THREE.Object3D, w: number, h: number, d: number, c: Color, x: nu
   return m;
 }
 
-function cyl(p: THREE.Object3D, rTop: number, rBottom: number, h: number, c: Color, x: number, y: number, z: number, seg = 16) {
-  const m = add(p, new THREE.Mesh(new THREE.CylinderGeometry(rTop, rBottom, h, seg), material(c)));
-  m.position.set(x, y + h / 2, z);
-  return m;
-}
 
 function cone(p: THREE.Object3D, r: number, h: number, c: Color, x: number, y: number, z: number, seg = 16) {
   const m = add(p, new THREE.Mesh(new THREE.ConeGeometry(r, h, seg), material(c)));
@@ -103,12 +185,6 @@ function cone(p: THREE.Object3D, r: number, h: number, c: Color, x: number, y: n
   return m;
 }
 
-/** Low-poly ball centered at x/y/z (foliage, bulbs). */
-function blob(p: THREE.Object3D, r: number, c: Color, x: number, y: number, z: number, detail = 0) {
-  const m = add(p, new THREE.Mesh(new THREE.IcosahedronGeometry(r, detail), material(c)));
-  m.position.set(x, y, z);
-  return m;
-}
 
 const UP = new THREE.Vector3(0, 1, 0);
 /** Thin cylinder from `a` to `b`. */
@@ -121,16 +197,137 @@ function beam(p: THREE.Object3D, a: THREE.Vector3Like, b: THREE.Vector3Like, r: 
   return m;
 }
 
-/** Cone made of wedges in alternating colors: circus canopies, umbrellas. */
-function stripedCone(p: THREE.Object3D, r: number, h: number, colors: number[], seg: number, x: number, y: number, z: number) {
+
+// ---------- cozy style helpers: rounded, chunky, painted ----------
+
+/** Rounded box standing on `y`, centered at x/z; `r` = corner radius (default: a quarter of the smallest side). */
+function rbox(p: THREE.Object3D, w: number, h: number, d: number, c: Color, x: number, y: number, z: number, r?: number) {
+  const radius = Math.min(r ?? Math.min(w, h, d) * 0.25, Math.min(w, h, d) / 2 - 1e-3);
+  const m = add(p, new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 3, radius), material(c)));
+  m.position.set(x, y + h / 2, z);
+  return m;
+}
+
+/** Smooth ball centered at x/y/z. */
+function ball(p: THREE.Object3D, r: number, c: Color, x: number, y: number, z: number) {
+  const m = add(p, new THREE.Mesh(new THREE.SphereGeometry(r, 20, 14), material(c)));
+  m.position.set(x, y, z);
+  return m;
+}
+
+/** Capsule standing on `y` (total height h), centered at x/z. */
+function capsule(p: THREE.Object3D, r: number, h: number, c: Color, x: number, y: number, z: number) {
+  const m = add(p, new THREE.Mesh(new THREE.CapsuleGeometry(r, Math.max(0.001, h - 2 * r), 6, 14), material(c)));
+  m.position.set(x, y + h / 2, z);
+  return m;
+}
+
+const puckCache = new Map<string, THREE.LatheGeometry>();
+/** Cylinder with softly rounded top and bottom edges (a "puck"), standing on `y`. */
+function puck(p: THREE.Object3D, r: number, h: number, c: Color, x: number, y: number, z: number, bevel = Math.min(h / 3, r / 4)) {
+  const key = `${r}|${h}|${bevel}`;
+  let geo = puckCache.get(key);
+  if (!geo) {
+    const pts: THREE.Vector2[] = [new THREE.Vector2(0, 0)];
+    for (let i = 0; i <= 4; i++) {
+      const a = -Math.PI / 2 + (i / 4) * (Math.PI / 2);
+      pts.push(new THREE.Vector2(r - bevel + Math.cos(a) * bevel, bevel + Math.sin(a) * bevel));
+    }
+    for (let i = 0; i <= 4; i++) {
+      const a = (i / 4) * (Math.PI / 2);
+      pts.push(new THREE.Vector2(r - bevel + Math.cos(a) * bevel, h - bevel + Math.sin(a) * bevel));
+    }
+    pts.push(new THREE.Vector2(0, h));
+    geo = new THREE.LatheGeometry(pts, 32);
+    puckCache.set(key, geo);
+  }
+  const m = add(p, new THREE.Mesh(geo, material(c)));
+  m.position.set(x, y, z);
+  return m;
+}
+
+/** Ring (torus) lying flat at height y: trims, rims. */
+function ring(p: THREE.Object3D, r: number, tube: number, c: Color, x: number, y: number, z: number) {
+  const m = add(p, new THREE.Mesh(new THREE.TorusGeometry(r, tube, 8, 40), material(c)));
+  m.rotation.x = Math.PI / 2;
+  m.position.set(x, y, z);
+  return m;
+}
+
+/**
+ * Striped circus canopy: a soft cone of alternating color wedges with a scalloped valance (little rounded flaps)
+ * along the edge. Returns the group; the base of the cone is at `y`.
+ */
+function canopy(p: THREE.Object3D, r: number, h: number, colors: number[], seg: number, x: number, y: number, z: number) {
   const g = new THREE.Group();
-  g.position.set(x, y + h / 2, z);
+  g.position.set(x, y, z);
   p.add(g);
   const step = (Math.PI * 2) / seg;
   for (let i = 0; i < seg; i++) {
-    add(g, new THREE.Mesh(new THREE.ConeGeometry(r, h, 2, 1, false, i * step, step), mat(colors[i % colors.length])));
+    const w = add(g, new THREE.Mesh(new THREE.ConeGeometry(r, h, 4, 1, true, i * step, step), matDouble(colors[i % colors.length])));
+    w.position.y = h / 2;
+  }
+  // Scalloped flaps hanging from the rim.
+  for (let i = 0; i < seg * 2; i++) {
+    const a = ((i + 0.5) / (seg * 2)) * Math.PI * 2;
+    const flap = ball(g, r * 0.11, colors[Math.floor(i / 2) % colors.length], Math.cos(a) * r * 0.98, -r * 0.04, Math.sin(a) * r * 0.98);
+    flap.scale.set(1, 0.75, 0.35);
+    flap.rotation.y = -a + Math.PI / 2;
   }
   return g;
+}
+
+const doubleMats = new Map<number, THREE.MeshToonMaterial>();
+/** Material seen from both sides (open bowls, canopies). */
+function matDouble(color: number): THREE.MeshToonMaterial {
+  let m = doubleMats.get(color);
+  if (!m) {
+    m = toonMaterial(color, { side: THREE.DoubleSide });
+    doubleMats.set(color, m);
+  }
+  return m;
+}
+
+/** Painted wood: soft vertical boards with grain, tinted by the material color. Shared texture. */
+const woodTexture = (() => {
+  const S = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = S;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, S, S);
+  const boards = 4;
+  const bw = S / boards;
+  for (let i = 0; i < boards; i++) {
+    ctx.fillStyle = ['#f4f0ea', '#ebe5dc', '#f8f5f0', '#eee8df'][i];
+    ctx.fillRect(i * bw + 1, 0, bw - 2, S);
+    ctx.strokeStyle = 'rgba(150, 120, 90, 0.18)';
+    for (let k = 0; k < 3; k++) {
+      ctx.beginPath();
+      const gx = i * bw + 5 + k * 8;
+      ctx.moveTo(gx, 0);
+      ctx.bezierCurveTo(gx + 3, S * 0.3, gx - 3, S * 0.7, gx + 1, S);
+      ctx.stroke();
+    }
+  }
+  ctx.fillStyle = 'rgba(120, 90, 60, 0.35)';
+  for (let i = 1; i < boards; i++) ctx.fillRect(i * bw - 1, 0, 2, S);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 4;
+  return tex;
+})();
+
+const woodMats = new Map<number, THREE.MeshToonMaterial>();
+/** Painted-wood material in the given color. */
+export function wood(color: number): THREE.MeshToonMaterial {
+  let m = woodMats.get(color);
+  if (!m) {
+    m = toonMaterial(color, { map: woodTexture });
+    woodMats.set(color, m);
+  }
+  return m;
 }
 
 /** Invisible point where a guest sits or stands; +z is where they face. */
@@ -152,61 +349,76 @@ export function easeRun(p: number): number {
   return raw / (1 - a);
 }
 
-const PALETTE = [0xe74c3c, 0x3498db, 0xf1c40f, 0x9b59b6, 0x1abc9c, 0xe67e22, 0xff6fa8, 0x2ecc71];
-const WHITE = 0xfaf6ee;
-const GOLD = 0xf1c40f;
-const STEEL = 0xb8bcc8;
+const PALETTE = [0xef5a4f, 0x4aa8e8, 0xffc93c, 0xa77bd6, 0x3cc4a8, 0xff9645, 0xff7fae, 0x6cc860];
+const WHITE = 0xfff8ec;
+const GOLD = 0xffc93c;
+const CREAM = 0xf6e6c4;
 
 // ---------- rides ----------
 
 const builders: Record<string, Builder> = {
   carousel(g, def) {
-    cyl(g, 0.98, 1.0, 0.1, 0xcdb891, 1, 0, 1, 24);
-    cyl(g, 0.92, 0.92, 0.03, 0x8c6d4f, 1, 0.1, 1, 24);
+    // Cozy style: rounded cream base with a gold trim, raspberry platform, chunky striped canopy with scallops.
+    puck(g, 0.99, 0.12, CREAM, 1, 0, 1);
+    ring(g, 0.985, 0.025, GOLD, 1, 0.115, 1);
     const spin = new THREE.Group();
-    spin.position.set(1, 0.13, 1);
+    spin.position.set(1, 0.12, 1);
     g.add(spin);
-    cyl(spin, 0.88, 0.88, 0.07, 0xb03a48, 0, 0, 0, 24);
-    cyl(spin, 0.16, 0.16, 1.25, WHITE, 0, 0.07, 0, 12);
-    for (const y of [0.3, 0.95]) cyl(spin, 0.18, 0.18, 0.07, GOLD, 0, y, 0, 12);
+    puck(spin, 0.9, 0.09, 0xd2456a, 0, 0, 0);
+    ring(spin, 0.9, 0.022, WHITE, 0, 0.085, 0);
+    capsule(spin, 0.17, 1.3, WHITE, 0, 0.05, 0);
+    for (const y of [0.32, 0.72, 1.08]) ring(spin, 0.175, 0.03, GOLD, 0, y, 0);
 
     const horses: THREE.Group[] = [];
     const seats: THREE.Object3D[] = [];
-    const horseColors = [WHITE, 0x6b4428, 0x2b2b2b, 0xd9a05b, WHITE, 0x8d8d8d];
+    const horseColors = [WHITE, 0xc98a5a, 0xf2c6d8, 0xd9a05b, WHITE, 0xb9d6f2];
+    const manes = [0xffc93c, 0x7a4a2a, 0xd2456a, 0x7a4a2a, 0x4aa8e8, 0xffffff];
     for (let i = 0; i < 6; i++) {
       const a = (i / 6) * Math.PI * 2;
       const h = new THREE.Group();
-      h.position.set(Math.cos(a) * 0.62, 0.07, Math.sin(a) * 0.62);
+      h.position.set(Math.cos(a) * 0.62, 0.09, Math.sin(a) * 0.62);
       h.rotation.y = -a; // +z along the direction of travel
       spin.add(h);
-      cyl(h, 0.018, 0.018, 1.2, GOLD, 0, 0, 0, 6);
+      capsule(h, 0.022, 1.18, GOLD, 0, 0, 0);
       const body = new THREE.Group();
       body.position.y = 0.3;
       h.add(body);
       const c = horseColors[i];
-      box(body, 0.09, 0.11, 0.26, c, 0, 0, 0);
-      box(body, 0.07, 0.14, 0.07, c, 0, 0.06, 0.13);
-      box(body, 0.05, 0.05, 0.09, c, 0, 0.16, 0.16);
-      box(body, 0.1, 0.02, 0.1, 0x9b1c1c, 0, 0.11, -0.02);
-      for (const [lx, lz] of [[0.03, 0.1], [-0.03, 0.1], [0.03, -0.1], [-0.03, -0.1]]) box(body, 0.025, 0.12, 0.025, c, lx, -0.12, lz);
+      // Chubby toy horse: capsule body, rounded head on a short neck, little legs, mane, tail and a red saddle.
+      const torso = capsule(body, 0.065, 0.27, c, 0, -0.065, 0);
+      torso.rotation.x = Math.PI / 2;
+      torso.position.set(0, 0, 0);
+      capsule(body, 0.04, 0.14, c, 0, 0.02, 0.1).rotation.x = -0.5;
+      const head = rbox(body, 0.08, 0.08, 0.13, c, 0, 0.1, 0.16, 0.035);
+      head.rotation.x = 0.35;
+      ball(body, 0.012, 0x3a2a22, 0.035, 0.155, 0.19);
+      ball(body, 0.012, 0x3a2a22, -0.035, 0.155, 0.19);
+      rbox(body, 0.035, 0.1, 0.06, manes[i], 0, 0.1, 0.08, 0.015);
+      ball(body, 0.04, manes[i], 0, 0.02, -0.15);
+      rbox(body, 0.11, 0.035, 0.11, 0xd94040, 0, 0.05, -0.01, 0.015);
+      for (const [lx, lz] of [[0.035, 0.08], [-0.035, 0.08], [0.035, -0.08], [-0.035, -0.08]]) capsule(body, 0.018, 0.13, c, lx, -0.16, lz);
       horses.push(body);
       seats.push(anchor(body, 0, 0.13, -0.02));
     }
-    cyl(spin, 1.05, 1.05, 0.1, GOLD, 0, 1.24, 0, 24);
-    stripedCone(spin, 1.06, 0.5, [def.color, WHITE], 12, 0, 1.34, 0);
-    for (let i = 0; i < 12; i++) {
-      const a = (i / 12) * Math.PI * 2;
-      box(spin, 0.05, 0.05, 0.05, glow(i % 2 ? 0xffe066 : 0xff8fb8), Math.cos(a) * 1.07, 1.26, Math.sin(a) * 1.07);
+    // Canopy: rim band with bulbs, striped cone with scallops, gold ball and a pennant on top.
+    puck(spin, 1.06, 0.1, GOLD, 0, 1.22, 0, 0.03);
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2;
+      ball(spin, 0.03, glow(i % 2 ? 0xffe680 : 0xff9ec0, (i % 2) as 0 | 1), Math.cos(a) * 1.07, 1.27, Math.sin(a) * 1.07);
     }
-    blob(spin, 0.07, GOLD, 0, 1.9, 0);
-    cyl(spin, 0.012, 0.012, 0.28, 0x555555, 0, 1.9, 0, 4);
-    box(spin, 0.01, 0.08, 0.14, 0xe74c3c, 0, 2.08, 0.07);
+    canopy(spin, 1.1, 0.52, [def.color, WHITE], 12, 0, 1.32, 0);
+    ball(spin, 0.08, GOLD, 0, 1.9, 0);
+    capsule(spin, 0.012, 0.3, 0x8a6a50, 0, 1.92, 0);
+    const flag = add(spin, new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.16, 3), mat(0xef5a4f)));
+    flag.rotation.z = -Math.PI / 2;
+    flag.position.set(0.08, 2.17, 0);
 
     return {
       seats,
       sitting: true,
       update(t, p) {
-        spin.rotation.y = p === null ? 0 : easeRun(p) * Math.PI * 2 * 4;
+        // Negative turn: the horses (facing +z along the circle) ride forwards, not backwards.
+        spin.rotation.y = p === null ? 0 : -easeRun(p) * Math.PI * 2 * 4;
         horses.forEach((hb, i) => (hb.position.y = 0.3 + (p === null ? 0 : Math.sin(t * 4 + i * 1.3) * 0.07)));
       },
     };
@@ -217,43 +429,60 @@ const builders: Record<string, Builder> = {
     const cz = 1.5;
     const hubY = 2.05;
     const r = 1.3;
-    box(g, 2.8, 0.12, 1.5, 0xb0b0bc, cx, 0, cz);
-    box(g, 1.0, 0.05, 0.5, 0x8e8e9c, cx, 0.12, cz + 0.45);
-    box(g, 0.35, 0.45, 0.3, def.color, cx + 1.1, 0.12, cz + 0.45);
-    box(g, 0.4, 0.05, 0.35, WHITE, cx + 1.1, 0.57, cz + 0.45);
+    // Cream stone base, wooden loading deck, a little ticket hut.
+    rbox(g, 2.8, 0.14, 1.5, 0xe9dcc2, cx, 0, cz, 0.05);
+    rbox(g, 1.0, 0.06, 0.5, wood(0xc98e57), cx, 0.13, cz + 0.45, 0.025);
+    rbox(g, 0.36, 0.42, 0.32, wood(def.color), cx + 1.1, 0.13, cz + 0.45, 0.04);
+    rbox(g, 0.44, 0.07, 0.4, WHITE, cx + 1.1, 0.55, cz + 0.45, 0.03);
+    // Chunky white A-frames with gold joints.
     for (const side of [-0.38, 0.38]) {
-      beam(g, v(cx - 1.0, 0.12, cz + side), v(cx, hubY, cz + side * 0.6), 0.045, 0xf0f0f0);
-      beam(g, v(cx + 1.0, 0.12, cz + side), v(cx, hubY, cz + side * 0.6), 0.045, 0xf0f0f0);
-      beam(g, v(cx - 0.55, 1.1, cz + side * 0.8), v(cx + 0.55, 1.1, cz + side * 0.8), 0.03, 0xf0f0f0);
+      beam(g, v(cx - 1.0, 0.13, cz + side), v(cx, hubY, cz + side * 0.6), 0.055, WHITE, 12);
+      beam(g, v(cx + 1.0, 0.13, cz + side), v(cx, hubY, cz + side * 0.6), 0.055, WHITE, 12);
+      beam(g, v(cx - 0.55, 1.1, cz + side * 0.8), v(cx + 0.55, 1.1, cz + side * 0.8), 0.035, WHITE, 10);
+      for (const x of [cx - 1.0, cx + 1.0]) puck(g, 0.09, 0.05, GOLD, x, 0.13, cz + side);
     }
     const wheel = new THREE.Group();
     wheel.position.set(cx, hubY, cz);
     g.add(wheel);
-    beam(wheel, v(0, 0, -0.3), v(0, 0, 0.3), 0.09, 0x6c6c78, 10);
+    beam(wheel, v(0, 0, -0.32), v(0, 0, 0.32), 0.1, 0xd9c08a, 16);
+    for (const z of [-0.33, 0.33]) ball(wheel, 0.11, GOLD, 0, 0, z);
     for (const side of [-0.2, 0.2]) {
-      add(wheel, new THREE.Mesh(new THREE.TorusGeometry(r, 0.035, 6, 48), mat(def.color))).position.z = side;
-      add(wheel, new THREE.Mesh(new THREE.TorusGeometry(r * 0.45, 0.025, 6, 24), mat(def.color))).position.z = side;
+      add(wheel, new THREE.Mesh(new THREE.TorusGeometry(r, 0.05, 12, 72), mat(def.color))).position.z = side;
+      add(wheel, new THREE.Mesh(new THREE.TorusGeometry(r * 0.45, 0.035, 10, 40), mat(def.color))).position.z = side;
       for (let i = 0; i < 12; i++) {
         const a = (i / 12) * Math.PI * 2;
-        beam(wheel, v(0, 0, side), v(Math.cos(a) * r, Math.sin(a) * r, side), 0.014, WHITE, 4);
+        beam(wheel, v(0, 0, side), v(Math.cos(a) * r, Math.sin(a) * r, side), 0.02, WHITE, 8);
       }
       for (let i = 0; i < 16; i++) {
         const a = (i / 16) * Math.PI * 2;
-        box(wheel, 0.05, 0.05, 0.05, glow(i % 2 ? 0xffe066 : 0x7fd6ff), Math.cos(a) * r, Math.sin(a) * r - 0.025, side);
+        ball(wheel, 0.032, glow(i % 2 ? 0xffe680 : 0x8fe0ff, (i % 2) as 0 | 1), Math.cos(a) * (r + 0.05), Math.sin(a) * (r + 0.05), side);
       }
     }
+    // Round gondolas: a colored bowl with a little dome roof on a hanger; they always hang upright.
     const cabins: THREE.Group[] = [];
     const seats: THREE.Object3D[] = [];
     const count = 8;
     for (let i = 0; i < count; i++) {
       const c = new THREE.Group();
       const color = PALETTE[i % PALETTE.length];
-      beam(c, v(0, 0, 0), v(0, -0.14, 0), 0.015, 0x555555, 4);
-      box(c, 0.36, 0.05, 0.32, color, 0, -0.19, 0);
-      for (const [px, pz] of [[0.16, 0.14], [-0.16, 0.14], [0.16, -0.14], [-0.16, -0.14]]) cyl(c, 0.012, 0.012, 0.24, 0x555555, px, -0.42, pz, 4);
-      box(c, 0.34, 0.04, 0.3, 0x4a4a55, 0, -0.44, 0);
-      box(c, 0.34, 0.09, 0.02, color, 0, -0.4, 0.15);
-      box(c, 0.34, 0.09, 0.02, color, 0, -0.4, -0.15);
+      // Axle between the two rims (at z = ±0.2) that the gondola hangs from, with gold bushings on the rims;
+      // without it the gondolas looked like they float in the air.
+      beam(c, v(0, 0, -0.24), v(0, 0, 0.24), 0.022, 0x8a8f99, 10);
+      for (const z of [-0.2, 0.2]) {
+        const bush = add(c, new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.05, 14), mat(GOLD)));
+        bush.rotation.x = Math.PI / 2;
+        bush.position.z = z;
+      }
+      capsule(c, 0.018, 0.2, 0x8a8f99, 0, -0.18, 0);
+      const roof = add(c, new THREE.Mesh(new THREE.SphereGeometry(0.19, 18, 8, 0, Math.PI * 2, 0, Math.PI / 2), mat(WHITE)));
+      roof.scale.y = 0.45;
+      roof.position.y = -0.2;
+      ring(c, 0.19, 0.018, color, 0, -0.2, 0);
+      for (const [px, pz] of [[0.13, 0.13], [-0.13, 0.13], [0.13, -0.13], [-0.13, -0.13]]) capsule(c, 0.012, 0.22, 0xd9d9e0, px, -0.42, pz);
+      const bowl = add(c, new THREE.Mesh(new THREE.SphereGeometry(0.2, 18, 8, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2), matDouble(color)));
+      bowl.scale.y = 0.6;
+      bowl.position.y = -0.38;
+      ring(c, 0.2, 0.02, WHITE, 0, -0.38, 0);
       g.add(c);
       cabins.push(c);
       seats.push(anchor(c, 0, -0.38, 0));
@@ -266,7 +495,12 @@ const builders: Record<string, Builder> = {
       });
     };
     place(0);
-    return { seats, sitting: true, update: (_t, p) => place(p === null ? 0 : easeRun(p) * Math.PI * 2) };
+    // Cabin i is at the bottom when the wheel is turned back by i places; a session is one more full turn.
+    return {
+      seats,
+      sitting: true,
+      update: (_t, p, turn) => place(-(turn / count) * Math.PI * 2 + (p === null ? 0 : easeRun(p) * Math.PI * 2)),
+    };
   },
 
   coaster(g, def) {
@@ -275,7 +509,7 @@ const builders: Record<string, Builder> = {
       [3.2, 1.4, 2.5], [1.8, 0.7, 2.45], [0.55, 1.3, 1.8], [0.5, 0.6, 1.0],
     ].map(([x, y, z]) => v(x, y, z));
     const curve = new THREE.CatmullRomCurve3(pts, true);
-    const N = 220;
+    const N = 260;
     const left: THREE.Vector3[] = [];
     const right: THREE.Vector3[] = [];
     const tan = new THREE.Vector3();
@@ -288,31 +522,52 @@ const builders: Record<string, Builder> = {
       left.push(p.clone().add(side));
       right.push(p.clone().sub(side));
     }
+    // Chunky rounded rails, a thick spine below, wooden sleepers.
     for (const rail of [left, right]) {
-      add(g, new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(rail, true), N, 0.022, 5, true), mat(def.color)));
+      add(g, new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(rail, true), N, 0.03, 10, true), mat(def.color)));
     }
-    add(g, new THREE.Mesh(new THREE.TubeGeometry(curve, N, 0.03, 5, true), mat(0x7a1f17))).position.y = -0.05;
+    add(g, new THREE.Mesh(new THREE.TubeGeometry(curve, N, 0.045, 10, true), mat(0xa8412f))).position.y = -0.06;
     for (let i = 0; i < 90; i++) {
       const u = i / 90;
       const p = curve.getPointAt(u);
       curve.getTangentAt(u, tan);
-      const tie = box(g, 0.24, 0.02, 0.04, 0x4a4a4a, 0, 0, 0);
+      const tie = rbox(g, 0.26, 0.03, 0.05, 0x9a6638, 0, 0, 0, 0.012);
       tie.position.copy(p);
+      tie.position.y -= 0.02;
       tie.lookAt(p.clone().add(tan));
     }
     for (let i = 0; i < 32; i++) {
       const p = curve.getPointAt(i / 32);
-      if (p.y > 0.3) beam(g, v(p.x, 0, p.z), v(p.x, p.y - 0.06, p.z), 0.022, 0xe6e6e6, 4);
+      if (p.y > 0.3) {
+        beam(g, v(p.x, 0, p.z), v(p.x, p.y - 0.08, p.z), 0.03, WHITE, 10);
+        puck(g, 0.06, 0.04, 0xd8cdb8, p.x, 0, p.z);
+      }
     }
-    // Station: platform along the low straight, roof with stripes; steps up from the walkway.
-    box(g, 1.5, 0.34, 0.42, 0xc9b28a, 1.35, 0, 0.98);
-    for (let i = 0; i < 3; i++) box(g, 0.12, 0.11 * (i + 1), 0.4, 0xb59c72, 0.24 + i * 0.12, 0, 0.98);
+    // Chasing bulbs along the outer side of the track, red and gold.
+    for (let i = 0; i < 64; i++) {
+      const u = i / 64;
+      const p = curve.getPointAt(u);
+      curve.getTangentAt(u, tan);
+      side.crossVectors(tan, UP).normalize().multiplyScalar(0.15);
+      ball(g, 0.026, glow(i % 2 ? 0xffd23f : 0xff5f5f, (i % 2) as 0 | 1), p.x + side.x, p.y - 0.03, p.z + side.z);
+    }
+    // Station: wooden platform, steps up from the walkway, striped roof with scallops on rounded posts.
+    rbox(g, 1.5, 0.34, 0.42, wood(0xd9b98a), 1.35, 0, 0.98, 0.04);
+    for (let i = 0; i < 3; i++) rbox(g, 0.12, 0.11 * (i + 1), 0.4, wood(0xc9a474), 0.24 + i * 0.12, 0, 0.98, 0.02);
     const walkEnd = anchor(g, 0.2, 0, 1.0);
-    for (const [x, z] of [[0.65, 0.4], [2.05, 0.4], [0.65, 1.15], [2.05, 1.15]]) cyl(g, 0.025, 0.025, 1.05, WHITE, x, 0, z, 6);
-    box(g, 1.6, 0.05, 0.9, def.color, 1.35, 1.05, 0.78);
-    for (let i = 0; i < 4; i++) box(g, 0.2, 0.052, 0.9, WHITE, 0.8 + i * 0.37, 1.05, 0.78);
+    for (const [x, z] of [[0.65, 0.4], [2.05, 0.4], [0.65, 1.15], [2.05, 1.15]]) capsule(g, 0.035, 1.08, WHITE, x, 0, z);
+    for (let i = 0; i < 8; i++) rbox(g, 0.205, 0.07, 0.94, i % 2 ? WHITE : def.color, 0.63 + i * 0.205, 1.04, 0.78, 0.025);
+    for (let i = 0; i < 16; i++) {
+      for (const z of [0.31, 1.25]) {
+        const f = ball(g, 0.05, Math.floor(i / 2) % 2 ? WHITE : def.color, 0.6 + i * 0.1, 1.02, z);
+        f.scale.set(1, 0.65, 0.4);
+      }
+    }
+    for (let i = 0; i < 9; i++) {
+      for (const z of [0.28, 1.28]) ball(g, 0.026, glow(i % 2 ? 0xffd23f : WHITE, (i % 2) as 0 | 1), 0.6 + i * 0.19, 0.97, z);
+    }
 
-    // Train: 6 cars, one rider each, parked at the station between sessions.
+    // Train: 6 rounded cars, one rider each, parked at the station between sessions.
     let station = 0;
     let best = Infinity;
     const stop = v(1.75, 0.5, 0.55);
@@ -327,10 +582,11 @@ const builders: Record<string, Builder> = {
     const seats: THREE.Object3D[] = [];
     for (let i = 0; i < 6; i++) {
       const car = new THREE.Group();
-      const c = i === 0 ? 0xf1c40f : PALETTE[(i + 1) % PALETTE.length];
-      box(car, 0.2, 0.07, 0.24, c, 0, 0, 0);
-      box(car, 0.2, 0.1, 0.03, c, 0, 0.05, 0.11);
-      box(car, 0.2, 0.11, 0.03, 0x2b2b2b, 0, 0.05, -0.11);
+      const c = i === 0 ? GOLD : PALETTE[(i + 1) % PALETTE.length];
+      rbox(car, 0.21, 0.08, 0.25, c, 0, -0.01, 0, 0.035);
+      rbox(car, 0.21, 0.11, 0.05, c, 0, 0.04, 0.1, 0.022);
+      rbox(car, 0.19, 0.12, 0.04, 0x4a3a5a, 0, 0.04, -0.105, 0.018);
+      if (i === 0) ball(car, 0.03, glow(0xfff2b0), 0, 0.06, 0.13);
       g.add(car);
       cars.push(car);
       seats.push(anchor(car, 0, 0.09, 0));
@@ -341,8 +597,8 @@ const builders: Record<string, Builder> = {
         const u = (((station + along - i * 0.026) % 1) + 1) % 1;
         curve.getPointAt(u, p);
         curve.getTangentAt(u, tan);
-        car.position.set(p.x, p.y + 0.03, p.z);
-        car.lookAt(p.x + tan.x, p.y + 0.03 + tan.y, p.z + tan.z);
+        car.position.set(p.x, p.y + 0.04, p.z);
+        car.lookAt(p.x + tan.x, p.y + 0.04 + tan.y, p.z + tan.z);
       });
     };
     place(0);
@@ -350,40 +606,78 @@ const builders: Record<string, Builder> = {
   },
 
   bumper(g, def) {
-    box(g, 2.86, 0.06, 1.86, 0x343a46, 1.5, 0, 1);
-    for (let i = 0; i < 5; i++) box(g, 0.04, 0.062, 1.7, 0x3f4655, 0.5 + i * 0.5, 0, 1);
-    // North wall has a gap in the middle for the entrance.
-    const walls: [number, number, number, number][] = [
-      [1.06, 0.06, 0.6, 0.07], [1.06, 0.06, 2.4, 0.07], [2.86, 0.06, 1.5, 1.93], [0.06, 1.86, 0.07, 1], [0.06, 1.86, 2.93, 1],
-    ];
-    for (const [w, d, x, z] of walls) {
-      box(g, w, 0.16, d, def.color, x, 0.06, z);
-      box(g, w, 0.03, d, GOLD, x, 0.22, z);
+    // Square-ish arena (model area W × H) with padded walls; openings in the walls wherever the entrance and exit
+    // gates are (taken from the definition, so moving a gate never leaves a wall in the way).
+    const { w: W, h: H, scale } = def.model;
+    const offX = (def.w - W * scale) / 2;
+    const offZ = (def.h - H * scale) / 2;
+    const gaps: { edge: 'n' | 's' | 'w' | 'e'; at: number }[] = [];
+    for (const cell of [def.entrance, def.exit]) {
+      if (!cell) continue;
+      const p = gatePoint(cell, def.w, def.h);
+      const edge = p.nz < 0 ? 'n' : p.nz > 0 ? 's' : p.nx < 0 ? 'w' : 'e';
+      gaps.push({ edge, at: edge === 'n' || edge === 's' ? (p.x - offX) / scale : (p.z - offZ) / scale });
     }
-    for (const [x, z] of [[0.12, 0.12], [2.88, 0.12], [0.12, 1.88], [2.88, 1.88]]) cyl(g, 0.045, 0.045, 1.3, STEEL, x, 0, z, 6);
-    beam(g, v(0.12, 1.3, 0.12), v(2.88, 1.3, 0.12), 0.035, def.color);
-    beam(g, v(0.12, 1.3, 1.88), v(2.88, 1.3, 1.88), 0.035, def.color);
-    beam(g, v(0.12, 1.3, 0.12), v(0.12, 1.3, 1.88), 0.035, def.color);
-    beam(g, v(2.88, 1.3, 0.12), v(2.88, 1.3, 1.88), 0.035, def.color);
-    for (let i = 0; i < 10; i++) {
-      for (const z of [0.12, 1.88]) cone(g, 0.06, 0.12, PALETTE[i % PALETTE.length], 0.35 + i * 0.25, 1.16, z, 3).rotation.x = Math.PI;
+    rbox(g, W - 0.14, 0.07, H - 0.14, 0x4b5468, W / 2, 0, H / 2, 0.03);
+    for (let x = 0.5; x < W - 0.2; x += 0.5) rbox(g, 0.05, 0.072, H - 0.3, 0x5a6479, x, 0, H / 2, 0.02);
+    const T = 0.1;
+    const wall = (edge: 'n' | 's' | 'w' | 'e') => {
+      const along = edge === 'n' || edge === 's';
+      const len = along ? W : H;
+      const cuts = gaps.filter((q) => q.edge === edge).map((q) => q.at).sort((a, b) => a - b);
+      let from = 0;
+      for (const c of [...cuts, Infinity]) {
+        const to = c === Infinity ? len : c - 0.3;
+        if (to - from > 0.08) {
+          const mid = (from + to) / 2;
+          const x = along ? mid : edge === 'w' ? T * 0.8 : W - T * 0.8;
+          const z = along ? (edge === 'n' ? T * 0.8 : H - T * 0.8) : mid;
+          const w = along ? to - from : T;
+          const d = along ? T : to - from;
+          rbox(g, w, 0.18, d, def.color, x, 0.05, z, 0.045);
+          rbox(g, w + 0.01, 0.04, d + 0.01, GOLD, x, 0.21, z, 0.018);
+        }
+        from = c + 0.3;
+      }
+    };
+    for (const e of ['n', 's', 'w', 'e'] as const) wall(e);
+    const corners: [number, number][] = [[0.12, 0.12], [W - 0.12, 0.12], [0.12, H - 0.12], [W - 0.12, H - 0.12]];
+    for (const [x, z] of corners) {
+      capsule(g, 0.05, 1.34, 0xd9dde6, x, 0, z);
+      ball(g, 0.07, GOLD, x, 1.36, z);
     }
+    for (const z of [0.12, H - 0.12]) beam(g, v(0.12, 1.3, z), v(W - 0.12, 1.3, z), 0.045, def.color, 12);
+    for (const x of [0.12, W - 0.12]) beam(g, v(x, 1.3, 0.12), v(x, 1.3, H - 0.12), 0.045, def.color, 12);
+    const nx = Math.round((W - 0.5) / 0.25);
+    for (let i = 0; i < nx; i++) {
+      for (const z of [0.12, H - 0.12]) cone(g, 0.065, 0.13, PALETTE[i % PALETTE.length], 0.35 + i * 0.25, 1.14, z, 12).rotation.x = Math.PI;
+    }
+    // Neon bulbs around the canopy frame: pink and cyan, chasing.
+    for (let i = 0; i * 0.22 < W - 0.3; i++) {
+      for (const z of [0.12, H - 0.12]) ball(g, 0.03, glow(i % 2 ? 0x6fe0ff : 0xff6fb5, (i % 2) as 0 | 1), 0.18 + i * 0.22, 1.36, z);
+    }
+    for (let i = 0; 0.3 + i * 0.2 < H - 0.25; i++) {
+      for (const x of [0.12, W - 0.12]) ball(g, 0.03, glow(i % 2 ? 0x6fe0ff : 0xff6fb5, (i % 2) as 0 | 1), x, 1.36, 0.3 + i * 0.2);
+    }
+    // Bumper cars: chubby bodies on a fat rubber ring, a pole with a spark on top. Parked along the side walls
+    // between sessions, so the walkways from the gates stay clear.
     const cars: THREE.Group[] = [];
     const seats: THREE.Object3D[] = [];
     const parking: THREE.Vector3[] = [];
     for (let i = 0; i < 6; i++) {
       const car = new THREE.Group();
-      const ring = add(car, new THREE.Mesh(new THREE.TorusGeometry(0.15, 0.03, 4, 12), mat(0x1b1b1b)));
-      ring.rotation.x = Math.PI / 2;
-      ring.position.y = 0.04;
-      box(car, 0.18, 0.09, 0.26, PALETTE[i], 0, 0.02, 0);
-      box(car, 0.18, 0.08, 0.03, 0x1b1b1b, 0, 0.11, -0.1);
-      cyl(car, 0.008, 0.008, 0.95, 0x555555, 0, 0.11, -0.12, 4);
-      box(car, 0.04, 0.04, 0.04, glow(0xffe066), 0, 1.04, -0.12);
+      const rubber = add(car, new THREE.Mesh(new THREE.TorusGeometry(0.15, 0.04, 10, 24), mat(0x2b2f3a)));
+      rubber.rotation.x = Math.PI / 2;
+      rubber.position.y = 0.05;
+      rbox(car, 0.2, 0.1, 0.27, PALETTE[i], 0, 0.02, 0, 0.045);
+      rbox(car, 0.18, 0.09, 0.045, 0x3a3a4a, 0, 0.11, -0.095, 0.02);
+      capsule(car, 0.01, 0.95, 0x9aa0aa, 0, 0.11, -0.12);
+      ball(car, 0.025, glow(0xffe680), 0, 1.06, -0.12);
       g.add(car);
       cars.push(car);
       seats.push(anchor(car, 0, 0.11, 0.01));
-      parking.push(v(0.45 + i * 0.42, 0.06, 0.45));
+      const side = i < 3 ? 0.42 : W - 0.42;
+      parking.push(v(side, 0.07, H * (0.3 + (i % 3) * 0.2)));
     }
     const prev = cars.map(() => new THREE.Vector3());
     const place = (p: number | null) => {
@@ -391,8 +685,8 @@ const builders: Record<string, Builder> = {
       const w = p === null ? 0 : Math.min(1, p * 8, (1 - p) * 8);
       cars.forEach((car, i) => {
         const a = run * 0.9;
-        const fx = 1.5 + 1.05 * Math.sin(a * 0.9 + i * 1.1);
-        const fz = 1 + 0.6 * Math.sin(a * 1.3 + i * 2.3);
+        const fx = W / 2 + (W / 2 - 0.45) * Math.sin(a * 0.9 + i * 1.1);
+        const fz = H / 2 + (H / 2 - 0.45) * Math.sin(a * 1.3 + i * 2.3);
         const x = parking[i].x + (fx - parking[i].x) * w;
         const z = parking[i].z + (fz - parking[i].z) * w;
         const dx = x - prev[i].x;
@@ -400,7 +694,7 @@ const builders: Record<string, Builder> = {
         if (dx * dx + dz * dz > 1e-6) car.rotation.y = Math.atan2(dx, dz);
         else if (p === null) car.rotation.y = 0;
         prev[i].set(x, 0, z);
-        car.position.set(x, 0.06, z);
+        car.position.set(x, 0.07, z);
       });
     };
     place(null);
@@ -408,35 +702,112 @@ const builders: Record<string, Builder> = {
   },
 
   ghost(g) {
-    const body = 0x4a3f6b;
-    const roof = 0x2b2540;
-    box(g, 1.5, 1.0, 1.4, body, 0.9, 0, 1.05);
-    box(g, 1.56, 0.06, 1.46, roof, 0.9, 1.0, 1.05);
-    cone(g, 1.12, 0.7, roof, 0.9, 1.06, 1.05, 4).rotation.y = Math.PI / 4;
-    box(g, 0.45, 1.55, 0.45, 0x3d3359, 1.62, 0, 0.42);
-    cone(g, 0.36, 0.6, roof, 1.62, 1.55, 0.42, 4).rotation.y = Math.PI / 4;
-    const windowLight = toonMaterial(0xffe066, { emissive: 0xffcc33, emissiveIntensity: 1 });
-    for (const x of [0.45, 1.35]) {
-      box(g, 0.22, 0.24, 0.02, windowLight, x, 0.55, 1.76);
-      box(g, 0.26, 0.03, 0.03, roof, x, 0.53, 1.77);
+    // A cozy-spooky two-storey mansion. Model area 2×2: the entrance gate is in the middle of the front (z = 2),
+    // the exit on the east side (x = 2, z = 1) — the front door and a side door face them.
+    const walls = 0x8f7cb8;
+    const walls2 = 0x9d8bc6;
+    const roof = 0x4b3b6e;
+    const trim = 0xf3e6d0;
+    const door = 0x4a3150;
+    const windowLight = toonMaterial(0xffe08a, { emissive: 0xffc44d, emissiveIntensity: 1 });
+
+    // Stone foundation, ground floor, a slightly crooked upper floor.
+    rbox(g, 1.58, 0.12, 1.42, 0xb3aec2, 0.95, 0, 1.0, 0.04);
+    rbox(g, 1.46, 0.62, 1.3, wood(walls), 0.95, 0.11, 1.0, 0.05);
+    rbox(g, 1.52, 0.06, 1.36, trim, 0.95, 0.72, 1.0, 0.025);
+    const upper = rbox(g, 1.3, 0.5, 1.14, wood(walls2), 0.92, 0.76, 0.98, 0.05);
+    upper.rotation.z = 0.025;
+
+    // Gabled roof facing the front (ridge front-to-back), with a round glowing attic window in the gable.
+    const gable = new THREE.Shape([new THREE.Vector2(-0.78, 0), new THREE.Vector2(0.78, 0), new THREE.Vector2(0, 0.72)]);
+    const roofGeo = new THREE.ExtrudeGeometry(gable, { depth: 1.3, bevelEnabled: true, bevelSize: 0.04, bevelThickness: 0.04, bevelSegments: 3 });
+    const roofMesh = add(g, new THREE.Mesh(roofGeo, mat(roof)));
+    roofMesh.position.set(0.92, 1.25, 0.33);
+    const attic = puck(g, 0.13, 0.04, windowLight, 0.92, 1.5, 1.66, 0.015);
+    attic.rotation.x = Math.PI / 2;
+    ring(g, 0.135, 0.022, trim, 0.92, 1.5, 1.7).rotation.x = 0;
+
+    // Round turret at the front-right corner with a pointed roof, a gold ball and two lit slits.
+    puck(g, 0.27, 1.72, wood(0x7f6aac), 1.66, 0, 0.5, 0.05);
+    ring(g, 0.28, 0.025, trim, 1.66, 1.0, 0.5);
+    cone(g, 0.36, 0.7, roof, 1.66, 1.72, 0.5, 24);
+    ball(g, 0.055, GOLD, 1.66, 2.45, 0.5);
+    for (const y of [0.55, 1.2]) rbox(g, 0.1, 0.2, 0.05, windowLight, 1.66, y, 0.77, 0.03);
+
+    // Crooked brick chimney.
+    const chimney = rbox(g, 0.18, 0.5, 0.18, 0x9a6a62, 0.5, 1.35, 0.7, 0.04);
+    chimney.rotation.z = 0.12;
+    rbox(g, 0.22, 0.06, 0.22, 0x7a5050, 0.47, 1.83, 0.7, 0.025).rotation.z = 0.12;
+
+    // Windows with cream frames and dark shutters, slightly ajar.
+    const win = (x: number, y: number, z: number, w = 0.2, h = 0.26) => {
+      rbox(g, w + 0.06, h + 0.06, 0.03, trim, x, y - 0.03, z, 0.015);
+      rbox(g, w, h, 0.035, windowLight, x, y, z + 0.005, 0.012);
+      for (const sx of [-1, 1]) {
+        const sh = rbox(g, 0.07, h + 0.02, 0.025, door, x + sx * (w / 2 + 0.06), y - 0.01, z + 0.01, 0.01);
+        sh.rotation.y = sx * 0.35;
+      }
+    };
+    win(0.42, 0.34, 1.66);
+    win(1.36, 0.34, 1.66);
+    for (const x of [0.6, 1.24]) win(x, 0.9, 1.56, 0.18, 0.22);
+
+    // Porch: steps, two columns and a little roof over the arched front door.
+    rbox(g, 0.62, 0.06, 0.26, 0xb3aec2, 0.95, 0, 1.78, 0.025);
+    rbox(g, 0.52, 0.05, 0.18, 0xc6c1d2, 0.95, 0.06, 1.74, 0.02);
+    rbox(g, 0.34, 0.44, 0.04, door, 0.95, 0.11, 1.665, 0.02);
+    const arch = add(g, new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.17, 0.04, 20, 1, false, 0, Math.PI), mat(door)));
+    arch.rotation.set(Math.PI / 2, 0, Math.PI / 2);
+    arch.position.set(0.95, 0.55, 1.685);
+    ball(g, 0.02, GOLD, 1.06, 0.33, 1.7);
+    for (const x of [0.7, 1.2]) capsule(g, 0.03, 0.62, trim, x, 0.1, 1.82);
+    rbox(g, 0.66, 0.06, 0.3, roof, 0.95, 0.7, 1.76, 0.025);
+    const walkEnd = anchor(g, 0.95, 0, 1.8);
+
+    // Side door on the east wall for the exit.
+    rbox(g, 0.04, 0.4, 0.3, door, 1.69, 0.11, 1.05, 0.015);
+    rbox(g, 0.05, 0.05, 0.38, trim, 1.7, 0.5, 1.05, 0.02);
+
+    // Glowing pumpkins by the steps (they flicker in turn at night), a bare crooked tree, rounded tombstones.
+    for (const [x, ph] of [[0.5, 0], [1.42, 1]] as const) {
+      ball(g, 0.1, 0xff8a2a, x, 0.09, 1.86).scale.set(1, 0.8, 1);
+      capsule(g, 0.015, 0.06, 0x4f7a3a, x, 0.16, 1.86);
+      for (const dx of [-0.035, 0.035]) ball(g, 0.018, glow(0xffd23f, ph), x + dx, 0.11, 1.95);
     }
-    box(g, 0.16, 0.2, 0.02, windowLight, 1.62, 1.1, 0.66);
-    box(g, 0.34, 0.52, 0.03, 0x15121f, 0.9, 0, 1.76);
-    const walkEnd = anchor(g, 0.9, 0, 1.8);
-    box(g, 0.42, 0.06, 0.04, roof, 0.9, 0.52, 1.77);
-    for (const [x, z] of [[0.15, 1.88], [0.35, 1.92], [1.5, 1.9], [1.75, 1.86]]) box(g, 0.1, 0.14, 0.04, 0x9a9aa0, x, 0, z);
-    const bats: THREE.Mesh[] = [];
-    for (let i = 0; i < 3; i++) bats.push(box(g, 0.12, 0.02, 0.05, 0x111111, 0, 0, 0));
+    capsule(g, 0.04, 0.7, 0x5a4a44, 0.12, 0, 0.3);
+    beam(g, v(0.12, 0.5, 0.3), v(0.3, 0.75, 0.25), 0.022, 0x5a4a44, 8);
+    beam(g, v(0.12, 0.42, 0.3), v(-0.02, 0.62, 0.4), 0.018, 0x5a4a44, 8);
+    for (const [x, z] of [[0.15, 1.6], [0.12, 1.2], [1.85, 1.75]]) {
+      rbox(g, 0.13, 0.14, 0.05, 0xc6c4d0, x, 0, z, 0.02);
+      ball(g, 0.065, 0xc6c4d0, x, 0.14, z).scale.set(1, 0.85, 0.4);
+    }
+
+    // Two friendly little ghosts float around the house: a round head on a wavy skirt, two dark eyes.
+    const ghosts: THREE.Group[] = [];
+    const ghostMat = toonMaterial(0xf6f4ff, { emissive: 0xb8c4ff, emissiveIntensity: 0.25 });
+    for (let i = 0; i < 2; i++) {
+      const gh = new THREE.Group();
+      ball(gh, 0.11, ghostMat, 0, 0.1, 0);
+      const skirt = add(gh, new THREE.Mesh(new THREE.ConeGeometry(0.115, 0.16, 16, 1, true), ghostMat));
+      skirt.rotation.x = Math.PI;
+      skirt.position.y = 0.0;
+      for (let k = 0; k < 4; k++) {
+        const a = (k / 4) * Math.PI * 2;
+        ball(gh, 0.03, ghostMat, Math.cos(a) * 0.08, -0.08, Math.sin(a) * 0.08);
+      }
+      for (const dx of [-0.035, 0.035]) ball(gh, 0.018, 0x2a2140, dx, 0.12, 0.1).scale.set(1, 1.3, 0.5);
+      g.add(gh);
+      ghosts.push(gh);
+    }
     return {
       hidden: true,
       walkEnd,
       update(t) {
         windowLight.emissiveIntensity = 0.55 + 0.45 * Math.abs(Math.sin(t * 3.1) * Math.sin(t * 1.7));
-        bats.forEach((b, i) => {
-          const a = t * (1.2 + i * 0.3) + i * 2;
-          b.position.set(0.9 + Math.cos(a) * 0.7, 2.0 + Math.sin(t * 5 + i) * 0.12, 1.0 + Math.sin(a) * 0.6);
-          b.scale.x = 0.6 + Math.abs(Math.sin(t * 14 + i)) * 0.6;
-          b.rotation.y = -a;
+        ghosts.forEach((gh, i) => {
+          const a = t * (0.6 + i * 0.25) + i * Math.PI;
+          gh.position.set(0.95 + Math.cos(a) * 0.9, 1.5 + i * 0.4 + Math.sin(t * 2.2 + i) * 0.12, 1.0 + Math.sin(a) * 0.75);
+          gh.rotation.y = -a; // face the way they fly
         });
       },
     };
@@ -445,127 +816,172 @@ const builders: Record<string, Builder> = {
   // ---------- food & facilities ----------
 
   foodcourt(g, def) {
-    box(g, 2.92, 0.05, 1.92, 0xe9dcc3, 1.5, 0, 1);
-    for (let x = 0; x < 6; x++) for (let z = 0; z < 4; z++) if ((x + z) % 2) box(g, 0.46, 0.052, 0.46, 0xd8c7a6, 0.27 + x * 0.49, 0, 0.27 + z * 0.49);
+    // Cobbled terrace, two open wooden kitchens with striped awnings, round tables under striped umbrellas.
+    rbox(g, 2.92, 0.06, 1.92, 0xe9dcc3, 1.5, 0, 1, 0.025);
+    for (let x = 0; x < 6; x++) for (let z = 0; z < 4; z++) if ((x + z) % 2) rbox(g, 0.44, 0.065, 0.44, 0xddcaa6, 0.27 + x * 0.49, 0, 0.27 + z * 0.49, 0.03);
     const staff: THREE.Object3D[] = [];
     // Open kiosk: back wall, counter in front, the cook stands between them.
     const kiosk = (x: number, color: number) => {
-      box(g, 0.85, 0.85, 0.06, WHITE, x, 0.05, 0.1);
-      box(g, 0.06, 0.45, 0.34, WHITE, x - 0.4, 0.05, 0.28);
-      box(g, 0.06, 0.45, 0.34, WHITE, x + 0.4, 0.05, 0.28);
-      box(g, 0.85, 0.4, 0.1, WHITE, x, 0.05, 0.47);
-      box(g, 0.9, 0.05, 0.14, color, x, 0.45, 0.47);
-      for (let i = 0; i < 5; i++) box(g, 0.19, 0.03, 0.42, i % 2 ? WHITE : color, x - 0.38 + i * 0.19, 0.92, 0.34).rotation.x = 0.3;
-      box(g, 0.6, 0.16, 0.04, color, x, 1.0, 0.1);
+      rbox(g, 0.86, 0.86, 0.08, wood(0xfff0dc), x, 0.05, 0.1, 0.03);
+      for (const sx of [-0.4, 0.4]) rbox(g, 0.08, 0.46, 0.36, wood(0xfff0dc), x + sx, 0.05, 0.28, 0.03);
+      rbox(g, 0.84, 0.4, 0.12, wood(color), x, 0.05, 0.47, 0.035);
+      rbox(g, 0.92, 0.06, 0.18, WHITE, x, 0.44, 0.47, 0.025);
+      const aw = new THREE.Group();
+      aw.position.set(x, 0.92, 0.32);
+      aw.rotation.x = 0.3;
+      g.add(aw);
+      for (let i = 0; i < 6; i++) rbox(aw, 0.155, 0.035, 0.46, i % 2 ? WHITE : color, -0.39 + i * 0.155, 0, 0, 0.015);
+      for (let i = 0; i < 6; i++) ball(aw, 0.075, i % 2 ? WHITE : color, -0.39 + i * 0.155, -0.005, 0.23).scale.set(1, 0.6, 0.35);
+      rbox(g, 0.62, 0.17, 0.06, wood(color), x, 1.0, 0.1, 0.03);
       staff.push(anchor(g, x, 0.05, 0.28));
     };
     kiosk(0.62, def.color);
-    kiosk(2.38, 0xd94f3d);
+    kiosk(2.38, 0xe05a4a);
     const seats: THREE.Object3D[] = [];
-    const umbrellas = [0xe74c3c, 0x3498db, 0xf1c40f, 0x2ecc71];
+    const umbrellas = [0xef5a4f, 0x4aa8e8, 0xffc93c, 0x6cc860];
     [0.55, 1.18, 1.82, 2.45].forEach((x, i) => {
       const z = 1.3;
-      cyl(g, 0.03, 0.04, 0.34, 0x777777, x, 0.05, z, 6);
-      cyl(g, 0.17, 0.17, 0.03, WHITE, x, 0.36, z, 12);
-      cyl(g, 0.012, 0.012, 0.5, 0xdddddd, x, 0.39, z, 4);
-      stripedCone(g, 0.3, 0.14, [umbrellas[i], WHITE], 8, x, 0.85, z);
+      capsule(g, 0.035, 0.34, 0x9a8f80, x, 0.05, z);
+      puck(g, 0.18, 0.04, WHITE, x, 0.36, z);
+      capsule(g, 0.014, 0.52, 0xe8e0d0, x, 0.39, z);
+      canopy(g, 0.32, 0.15, [umbrellas[i], WHITE], 8, x, 0.85, z);
+      ball(g, 0.025, umbrellas[i], x, 1.01, z);
       for (const dz of [-0.28, 0.28]) {
-        cyl(g, 0.06, 0.06, 0.2, 0x8b5a2b, x, 0.05, z + dz, 8);
+        puck(g, 0.07, 0.2, wood(0xb07a45), x, 0.05, z + dz);
         seats.push(anchor(g, x, 0.25, z + dz, dz > 0 ? Math.PI : 0));
       }
     });
     return { seats, staff, sitting: true };
   },
 
-  toilet(g, def) {
-    box(g, 0.8, 0.6, 0.66, 0xe4f0f8, 0.5, 0, 0.48);
-    box(g, 0.9, 0.06, 0.78, 0x4f7fae, 0.5, 0.6, 0.48);
-    box(g, 0.7, 0.08, 0.5, 0x416d97, 0.5, 0.66, 0.48);
-    box(g, 0.22, 0.42, 0.02, 0x3d6fa8, 0.28, 0, 0.82);
-    box(g, 0.22, 0.42, 0.02, 0xc0506a, 0.72, 0, 0.82);
-    box(g, 0.44, 0.12, 0.02, WHITE, 0.5, 0.45, 0.82);
-    box(g, 0.05, 0.08, 0.01, 0x3d6fa8, 0.4, 0.47, 0.835);
-    box(g, 0.05, 0.08, 0.01, 0xc0506a, 0.6, 0.47, 0.835);
-    box(g, 0.3, 0.2, 0.05, def.color, 0.5, 0.74, 0.48);
+  toilet(g) {
+    // A proper little toilet house, taller than the guests: painted light-blue boards, a gabled roof, two
+    // full-height doors with a boy and a girl figure, and "WC" plates over the doors and on the gable.
+    rbox(g, 0.88, 0.05, 0.8, 0xc9c2b4, 0.5, 0, 0.48, 0.02);
+    rbox(g, 0.82, 0.95, 0.68, wood(0xdcecf7), 0.5, 0.04, 0.47, 0.04);
+    const gable = new THREE.Shape([new THREE.Vector2(-0.5, 0), new THREE.Vector2(0.5, 0), new THREE.Vector2(0, 0.34)]);
+    const roof = add(
+      g,
+      new THREE.Mesh(new THREE.ExtrudeGeometry(gable, { depth: 0.78, bevelEnabled: true, bevelSize: 0.03, bevelThickness: 0.03, bevelSegments: 3 }), mat(0x4f7fae)),
+    );
+    roof.position.set(0.5, 0.98, 0.08);
+    // Doors (blue / pink) with knobs and a white figure each: a boy (round body) and a girl (dress).
+    for (const [x, color] of [[0.28, 0x4f86c6], [0.72, 0xe07a9a]] as const) {
+      rbox(g, 0.3, 0.68, 0.04, color, x, 0.05, 0.82, 0.03);
+      rbox(g, 0.34, 0.05, 0.05, WHITE, x, 0.72, 0.825, 0.02);
+      ball(g, 0.02, GOLD, x + (x < 0.5 ? 0.1 : -0.1), 0.38, 0.85);
+      // Flat painted pictogram on the door (a hair in front of it, so the faces never overlap).
+      const icon = new THREE.Mesh(new THREE.PlaneGeometry(0.15, 0.26), pictogram(x < 0.5 ? 'boy' : 'girl'));
+      icon.position.set(x, 0.47, 0.846);
+      g.add(icon);
+    }
+    // One "WC" plate over the doors, on a small backing board standing off the wall.
+    rbox(g, 0.44, 0.17, 0.025, WHITE, 0.5, 0.79, 0.825, 0.012);
+    const plate = new THREE.Mesh(new THREE.PlaneGeometry(0.4, 0.14), signMaterial('WC'));
+    plate.position.set(0.5, 0.875, 0.8395);
+    g.add(plate);
     return { hidden: true, staff: [] }; // no attendant at the toilets
   },
 
   // ---------- decor ----------
 
   tree(g, def) {
+    // Cozy round tree: tapered trunk with a root flare, a crown of soft overlapping balls, lighter on top.
     const t = varied(g);
-    cyl(t, 0.06, 0.08, 0.45, 0x7a5230, 0, 0, 0, 6);
-    blob(t, 0.32, def.color, 0, 0.68, 0, 1);
-    blob(t, 0.22, 0x55a94a, 0.13, 0.86, 0.06, 1);
-    blob(t, 0.2, 0x2f7a34, -0.12, 0.78, -0.1, 1);
+    capsule(t, 0.075, 0.55, 0x8a5a36, 0, -0.04, 0);
+    puck(t, 0.11, 0.05, 0x7a4e2e, 0, 0, 0);
+    const dark = 0x4f9a3c;
+    const light = 0x8ccc58;
+    ball(t, 0.3, def.color, 0, 0.72, 0);
+    ball(t, 0.22, dark, 0.2, 0.62, 0.05);
+    ball(t, 0.22, dark, -0.18, 0.64, -0.08);
+    ball(t, 0.2, def.color, 0.05, 0.66, 0.2);
+    ball(t, 0.2, light, -0.06, 0.92, 0.04);
+    ball(t, 0.14, light, 0.12, 0.98, -0.06);
   },
 
   pine(g, def) {
+    // Soft fir: three rounded tiers, lighter on top, on a short trunk.
     const t = varied(g);
-    cyl(t, 0.05, 0.07, 0.3, 0x6b4428, 0, 0, 0, 6);
-    cone(t, 0.36, 0.45, def.color, 0, 0.22, 0, 7);
-    cone(t, 0.28, 0.4, 0x3b8550, 0, 0.5, 0, 7);
-    cone(t, 0.18, 0.34, def.color, 0, 0.78, 0, 7);
+    capsule(t, 0.06, 0.34, 0x8a5a36, 0, -0.04, 0);
+    const tiers: [number, number, number, number][] = [[0.36, 0.42, 0.2, def.color], [0.28, 0.38, 0.46, 0x4f9a5a], [0.19, 0.32, 0.7, 0x6cb86a]];
+    for (const [r, h, y, c] of tiers) {
+      cone(t, r, h, c, 0, y, 0, 18);
+      ball(t, r * 0.92, c, 0, y + 0.02, 0).scale.set(1, 0.28, 1);
+    }
+    ball(t, 0.05, 0x8ccc58, 0, 1.04, 0);
   },
 
   bush(g, def) {
     const t = varied(g);
-    blob(t, 0.22, def.color, 0, 0.16, 0, 1);
-    blob(t, 0.17, 0x3f9040, 0.15, 0.12, 0.08, 1);
-    blob(t, 0.15, 0x5cb84f, -0.13, 0.11, -0.05, 1);
+    ball(t, 0.22, def.color, 0, 0.17, 0);
+    ball(t, 0.17, 0x4f9a3c, 0.15, 0.13, 0.08);
+    ball(t, 0.16, 0x8ccc58, -0.13, 0.13, -0.05);
+    ball(t, 0.12, 0x8ccc58, 0.02, 0.3, 0.04);
+    for (const [x, z] of [[0.12, 0.17], [-0.16, 0.08], [0.02, -0.18]]) ball(t, 0.028, 0xff8fb0, x, 0.22, z);
   },
 
   flowers(g) {
-    box(g, 0.84, 0.07, 0.84, 0x9a9488, 0.5, 0, 0.5);
-    box(g, 0.74, 0.08, 0.74, 0x6b4a2b, 0.5, 0, 0.5);
-    const colors = [0xe74c3c, 0xf1c40f, WHITE, 0xff6fa8, 0x9b59b6];
-    for (let i = 0; i < 16; i++) {
-      const x = 0.2 + (i % 4) * 0.2 + (Math.random() - 0.5) * 0.06;
-      const z = 0.2 + Math.floor(i / 4) * 0.2 + (Math.random() - 0.5) * 0.06;
-      box(g, 0.05, 0.06, 0.05, 0x3f8f3a, x, 0.08, z);
-      box(g, 0.07, 0.05, 0.07, colors[(Math.random() * colors.length) | 0], x, 0.14, z);
+    // Round stone planter with soil and plump flowers on stems.
+    puck(g, 0.42, 0.12, 0xd8cdb8, 0.5, 0, 0.5, 0.04);
+    puck(g, 0.37, 0.13, 0x7a5232, 0.5, 0, 0.5, 0.03);
+    const colors = [0xef5a4f, 0xffc93c, WHITE, 0xff7fae, 0xa77bd6];
+    for (let i = 0; i < 14; i++) {
+      const a = (i / 14) * Math.PI * 2 + Math.random() * 0.3;
+      const rr = i % 2 ? 0.24 : 0.12;
+      const x = 0.5 + Math.cos(a) * rr;
+      const z = 0.5 + Math.sin(a) * rr;
+      capsule(g, 0.012, 0.12, 0x4f9a3c, x, 0.11, z);
+      ball(g, 0.045, colors[(Math.random() * colors.length) | 0], x, 0.25, z);
+      ball(g, 0.018, GOLD, x, 0.285, z);
     }
+    ball(g, 0.08, 0x6cb86a, 0.5, 0.18, 0.5);
   },
 
   lamp(g) {
-    cyl(g, 0.07, 0.08, 0.08, 0x2d3436, 0.5, 0, 0.5, 8);
-    cyl(g, 0.025, 0.025, 1.0, 0x2d3436, 0.5, 0.08, 0.5, 6);
-    box(g, 0.15, 0.13, 0.15, glow(0xffe8a0), 0.5, 1.02, 0.5);
-    cone(g, 0.13, 0.1, 0x2d3436, 0.5, 1.15, 0.5, 4).rotation.y = Math.PI / 4;
+    puck(g, 0.08, 0.08, 0x2f4a3a, 0.5, 0, 0.5);
+    capsule(g, 0.026, 1.0, 0x2f4a3a, 0.5, 0.06, 0.5);
+    ball(g, 0.085, glow(0xffe8a0), 0.5, 1.08, 0.5);
+    cone(g, 0.12, 0.1, 0x2f4a3a, 0.5, 1.14, 0.5, 18);
+    ball(g, 0.025, 0x2f4a3a, 0.5, 1.26, 0.5);
   },
 
   bench(g) {
-    const wood = 0x9c6b3f;
-    const iron = 0x2d3436;
+    // Wooden slats on rounded dark iron legs.
+    const iron = 0x4f4a44;
     for (const x of [0.2, 0.8]) {
-      box(g, 0.05, 0.2, 0.3, iron, x, 0, 0.5);
-      box(g, 0.05, 0.25, 0.04, iron, x, 0.2, 0.37);
+      rbox(g, 0.06, 0.2, 0.3, iron, x, 0, 0.5, 0.025);
+      rbox(g, 0.06, 0.26, 0.05, iron, x, 0.2, 0.37, 0.02);
     }
-    for (let i = 0; i < 3; i++) box(g, 0.72, 0.03, 0.08, wood, 0.5, 0.2, 0.42 + i * 0.09);
-    for (let i = 0; i < 2; i++) box(g, 0.72, 0.07, 0.03, wood, 0.5, 0.29 + i * 0.1, 0.36);
+    for (let i = 0; i < 3; i++) rbox(g, 0.74, 0.035, 0.085, wood(0xc98e57), 0.5, 0.2, 0.42 + i * 0.09, 0.015);
+    for (let i = 0; i < 2; i++) rbox(g, 0.74, 0.075, 0.035, wood(0xb87d4a), 0.5, 0.29 + i * 0.1, 0.36, 0.015);
   },
 
   fountain(g, def) {
-    cyl(g, 0.95, 0.98, 0.22, 0xc8c3b8, 1, 0, 1, 24);
-    cyl(g, 0.86, 0.86, 0.02, def.color, 1, 0.2, 1, 24);
-    cyl(g, 0.14, 0.2, 0.55, 0xd8d3c8, 1, 0.2, 1, 10);
-    cyl(g, 0.36, 0.22, 0.1, 0xc8c3b8, 1, 0.72, 1, 14);
-    cyl(g, 0.31, 0.31, 0.02, def.color, 1, 0.8, 1, 14);
-    const jet = cone(g, 0.05, 0.3, 0xbfe6ff, 1, 0.8, 1, 6);
+    // Round stone basin with a rounded rim, a tiered column and bouncing water drops.
+    // The water discs sit a hair above the stone tops: same-height tops flicker (z-fighting).
+    puck(g, 0.96, 0.24, 0xe2d6c0, 1, 0, 1, 0.07);
+    puck(g, 0.84, 0.05, def.color, 1, 0.2, 1, 0.02);
+    ring(g, 0.9, 0.05, 0xf0e6d2, 1, 0.24, 1);
+    capsule(g, 0.13, 0.62, 0xeee4d2, 1, 0.2, 1);
+    puck(g, 0.36, 0.1, 0xe2d6c0, 1, 0.72, 1, 0.04);
+    puck(g, 0.3, 0.04, def.color, 1, 0.79, 1, 0.015);
+    const jet = cone(g, 0.06, 0.3, 0xcff0ff, 1, 0.82, 1, 16);
     const drops: THREE.Mesh[] = [];
-    for (let i = 0; i < 8; i++) drops.push(box(g, 0.05, 0.05, 0.05, 0xbfe6ff, 1, 1, 1));
+    for (let i = 0; i < 10; i++) drops.push(ball(g, 0.03, 0xcff0ff, 1, 1, 1));
     return {
       update(t) {
         jet.scale.y = 1 + Math.sin(t * 6) * 0.2;
         drops.forEach((d, i) => {
-          const k = (t * 0.8 + i / 8) % 1;
-          const a = (i / 8) * Math.PI * 2;
+          const k = (t * 0.8 + i / 10) % 1;
+          const a = (i / 10) * Math.PI * 2;
           const rr = 0.15 + k * 0.55;
           d.position.set(1 + Math.cos(a) * rr, 1.1 + k * 0.4 - k * k * 1.2, 1 + Math.sin(a) * rr);
         });
       },
     };
   },
+
 };
 
 /** Decor gets a random turn and size so a row of trees doesn't look stamped. */
@@ -579,33 +995,279 @@ function varied(g: THREE.Group): THREE.Group {
   return t;
 }
 
-/** 1x1 food stall: counter, striped awning, sign with the product on top. */
-const stall: Builder = (g, def) => {
-  // Open booth: back wall, side walls, counter at the front; the vendor stands inside, visible above the counter.
-  box(g, 0.8, 0.04, 0.66, 0xb9a98a, 0.5, 0, 0.45);
-  box(g, 0.76, 0.89, 0.06, WHITE, 0.5, 0, 0.15);
-  for (const x of [0.13, 0.87]) box(g, 0.06, 0.45, 0.5, WHITE, x, 0, 0.42);
-  box(g, 0.76, 0.42, 0.1, WHITE, 0.5, 0, 0.7);
-  box(g, 0.8, 0.05, 0.16, def.color, 0.5, 0.42, 0.7);
-  for (const x of [0.14, 0.86]) cyl(g, 0.02, 0.02, 0.42, 0x888888, x, 0.47, 0.72, 4);
-  for (let i = 0; i < 6; i++) box(g, 0.135, 0.03, 0.56, i % 2 ? WHITE : def.color, 0.16 + i * 0.135, 0.86, 0.5).rotation.x = 0.3;
-  box(g, 0.66, 0.16, 0.05, def.color, 0.5, 0.92, 0.2);
-  const top = 1.08;
-  if (def.id === 'burger') {
-    cyl(g, 0.12, 0.12, 0.04, 0xd9a05b, 0.5, top, 0.2, 10);
-    cyl(g, 0.13, 0.13, 0.035, 0x5b3a1e, 0.5, top + 0.04, 0.2, 10);
-    cyl(g, 0.135, 0.135, 0.015, 0x4caf50, 0.5, top + 0.075, 0.2, 10);
-    cyl(g, 0.09, 0.12, 0.06, 0xd9a05b, 0.5, top + 0.09, 0.2, 10);
-  } else if (def.id === 'drinks') {
-    cyl(g, 0.08, 0.06, 0.2, WHITE, 0.5, top, 0.2, 10);
-    cyl(g, 0.085, 0.085, 0.03, def.color, 0.5, top + 0.2, 0.2, 10);
-    beam(g, v(0.5, top + 0.2, 0.2), v(0.55, top + 0.34, 0.2), 0.012, 0xe74c3c, 4);
-  } else if (def.id === 'icecream') {
-    cone(g, 0.07, 0.18, 0xd9a05b, 0.5, top, 0.2, 8).rotation.x = Math.PI;
-    blob(g, 0.08, def.color, 0.5, top + 0.22, 0.2, 1);
-    blob(g, 0.06, 0xfff3e0, 0.5, top + 0.32, 0.2, 1);
+const pictograms = new Map<string, THREE.MeshToonMaterial>();
+/** Flat white toilet pictogram (boy: round body, girl: dress) on a transparent background. */
+function pictogram(kind: 'boy' | 'girl'): THREE.MeshToonMaterial {
+  let m = pictograms.get(kind);
+  if (m) return m;
+  const W = 128;
+  const H = 222;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(W / 2, 30, 24, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  if (kind === 'boy') {
+    ctx.roundRect(W / 2 - 30, 62, 60, 92, 18);
+    ctx.fill();
+    ctx.fillRect(W / 2 - 26, 140, 20, 76);
+    ctx.fillRect(W / 2 + 6, 140, 20, 76);
+  } else {
+    ctx.moveTo(W / 2, 60);
+    ctx.lineTo(W / 2 + 44, 168);
+    ctx.lineTo(W / 2 - 44, 168);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillRect(W / 2 - 22, 160, 16, 56);
+    ctx.fillRect(W / 2 + 6, 160, 16, 56);
   }
-  return { staff: [anchor(g, 0.5, 0.04, 0.42)] };
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  m = toonMaterial(0xffffff, { map: tex, transparent: true, alphaTest: 0.5 });
+  pictograms.set(kind, m);
+  return m;
+}
+
+const signMats = new Map<string, THREE.MeshToonMaterial>();
+/** White bold letters on a blue sign (rounded plate or a round badge). */
+function signMaterial(text: string, round = false): THREE.MeshToonMaterial {
+  const key = `${text}|${round}`;
+  let m = signMats.get(key);
+  if (m) return m;
+  const W = 256;
+  const H = round ? 256 : 96;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#2f6fb5';
+  ctx.beginPath();
+  if (round) ctx.arc(W / 2, H / 2, W / 2 - 4, 0, Math.PI * 2);
+  else ctx.roundRect(4, 4, W - 8, H - 8, 22);
+  ctx.fill();
+  ctx.lineWidth = 8;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `900 ${round ? 110 : 70}px "Arial Rounded MT Bold", "Arial Black", system-ui, sans-serif`;
+  ctx.fillText(text, W / 2, H / 2 + 4);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  m = toonMaterial(0xffffff, { map: tex, transparent: round });
+  signMats.set(key, m);
+  return m;
+}
+
+// ---------- novelty shops: the kiosk is the product, like in tycoon games ----------
+
+const patternMats = new Map<string, THREE.MeshToonMaterial>();
+/** Material with a painted pattern (vertical stripes or a waffle grid), seen from both sides (open kiosk walls). */
+function patternMat(kind: 'stripes' | 'waffle', c1: number, c2: number, repeat = 1): THREE.MeshToonMaterial {
+  const key = `${kind}|${c1}|${c2}|${repeat}`;
+  let m = patternMats.get(key);
+  if (m) return m;
+  const S = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = S;
+  const ctx = canvas.getContext('2d')!;
+  const hex = (c: number) => `#${c.toString(16).padStart(6, '0')}`;
+  ctx.fillStyle = hex(c1);
+  ctx.fillRect(0, 0, S, S);
+  ctx.fillStyle = hex(c2);
+  if (kind === 'stripes') {
+    for (let i = 0; i < 8; i += 2) ctx.fillRect((i * S) / 8, 0, S / 8, S);
+  } else {
+    // Waffle: a diamond grid of darker grooves.
+    ctx.strokeStyle = hex(c2);
+    ctx.lineWidth = 5;
+    for (let i = -S; i < 2 * S; i += 32) {
+      ctx.beginPath();
+      ctx.moveTo(i, 0);
+      ctx.lineTo(i + S, S);
+      ctx.moveTo(i + S, 0);
+      ctx.lineTo(i, S);
+      ctx.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeat, 1);
+  tex.anisotropy = 4;
+  m = toonMaterial(0xffffff, { map: tex, side: THREE.DoubleSide });
+  patternMats.set(key, m);
+  return m;
+}
+
+/** Top half of a ball (a dome), squashed by `sy`, sitting on height y, centred on the cell. */
+function dome(g: THREE.Object3D, r: number, c: Color, y: number, sy = 1) {
+  const d = add(g, new THREE.Mesh(new THREE.SphereGeometry(r, 28, 12, 0, Math.PI * 2, 0, Math.PI / 2), material(c)));
+  d.scale.y = sy;
+  d.position.set(0.5, y, 0.5);
+  return d;
+}
+
+/** Height of the kiosk roof top, where the big product sign stands. */
+const ROOF_TOP = 1.06;
+
+/**
+ * Tycoon-style food kiosk: a square painted booth with a wide open counter across the whole front (the vendor is
+ * always in view), a striped scalloped awning, and a flat roof for a big product sign on top.
+ */
+function kiosk(g: THREE.Group, color: number): void {
+  rbox(g, 0.86, 0.05, 0.76, 0xd8c7a6, 0.5, 0, 0.47, 0.02);
+  rbox(g, 0.82, 0.95, 0.08, wood(0xfff0dc), 0.5, 0.04, 0.15, 0.03);
+  for (const x of [0.12, 0.88]) rbox(g, 0.08, 0.95, 0.66, wood(0xfff0dc), x, 0.04, 0.47, 0.03);
+  rbox(g, 0.76, 0.3, 0.12, wood(color), 0.5, 0.04, 0.78, 0.035);
+  rbox(g, 0.86, 0.05, 0.2, WHITE, 0.5, 0.34, 0.78, 0.02);
+  rbox(g, 0.94, 0.09, 0.82, wood(color), 0.5, 0.97, 0.47, 0.035);
+  // Striped awning over the counter, scallops along its edge.
+  const aw = new THREE.Group();
+  aw.position.set(0.5, 0.95, 0.9);
+  aw.rotation.x = 0.45;
+  g.add(aw);
+  for (let i = 0; i < 6; i++) rbox(aw, 0.155, 0.03, 0.26, i % 2 ? WHITE : color, -0.39 + i * 0.155, 0, 0, 0.013);
+  for (let i = 0; i < 6; i++) ball(aw, 0.075, i % 2 ? WHITE : color, -0.39 + i * 0.155, -0.005, 0.13).scale.set(1, 0.6, 0.35);
+}
+
+/** Burger bar: kiosk with a giant burger on the roof. */
+const burgerShop: Builder = (g, def) => {
+  kiosk(g, def.color);
+  const y = ROOF_TOP;
+  const bun = 0xe8a95a;
+  puck(g, 0.32, 0.11, bun, 0.5, y, 0.5, 0.05);
+  puck(g, 0.34, 0.08, 0x6b3d1f, 0.5, y + 0.1, 0.5, 0.03);
+  const cheese = rbox(g, 0.5, 0.02, 0.5, 0xffc93c, 0.5, y + 0.18, 0.5, 0.008);
+  cheese.rotation.y = Math.PI / 4;
+  for (let i = 0; i < 4; i++) {
+    const a = Math.PI / 2 + (i * Math.PI) / 2;
+    ball(g, 0.035, 0xffc93c, 0.5 + Math.cos(a) * 0.35, y + 0.16, 0.5 + Math.sin(a) * 0.35).scale.set(1, 1.5, 1);
+  }
+  for (let i = 0; i < 14; i++) {
+    const a = (i / 14) * Math.PI * 2;
+    ball(g, 0.045, 0x6cc860, 0.5 + Math.cos(a) * 0.31, y + 0.2, 0.5 + Math.sin(a) * 0.31).scale.set(1, 0.45, 1);
+  }
+  puck(g, 0.3, 0.035, 0xe5483a, 0.5, y + 0.2, 0.5, 0.012);
+  dome(g, 0.33, bun, y + 0.235, 0.7);
+  for (let i = 0; i < 14; i++) {
+    const phi = 0.25 + (i % 3) * 0.3;
+    const th = i * 2.4;
+    const seed = ball(
+      g,
+      0.017,
+      0xfff6dc,
+      0.5 + Math.sin(phi) * Math.cos(th) * 0.33,
+      y + 0.235 + Math.cos(phi) * 0.33 * 0.7,
+      0.5 + Math.sin(phi) * Math.sin(th) * 0.33,
+    );
+    seed.scale.set(1, 0.5, 1.6);
+    seed.rotation.y = th;
+  }
+  return { staff: [anchor(g, 0.5, 0.05, 0.52)] };
+};
+
+/** Ice cream stall: kiosk with a giant waffle cone and scoops on the roof. */
+const iceCreamShop: Builder = (g, def) => {
+  kiosk(g, def.color);
+  const y = ROOF_TOP;
+  const c = add(g, new THREE.Mesh(new THREE.ConeGeometry(0.17, 0.42, 24), patternMat('waffle', 0xe8b06a, 0xb97a3a, 2)));
+  c.rotation.x = Math.PI;
+  c.position.set(0.5, y + 0.21, 0.5);
+  ring(g, 0.175, 0.03, 0xd79a50, 0.5, y + 0.42, 0.5);
+  ball(g, 0.21, def.color, 0.5, y + 0.52, 0.5);
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    ball(g, i % 2 ? 0.045 : 0.035, def.color, 0.5 + Math.cos(a) * 0.19, y + 0.43, 0.5 + Math.sin(a) * 0.19).scale.set(1, 1.5, 1);
+  }
+  ball(g, 0.15, 0xfff3e0, 0.5, y + 0.74, 0.5);
+  ball(g, 0.055, 0xe03a3a, 0.5, y + 0.92, 0.5);
+  beam(g, v(0.5, y + 0.96, 0.5), v(0.54, y + 1.05, 0.48), 0.009, 0x4f7a3a, 6);
+  const sprinkle = [0xffc93c, 0x4aa8e8, 0x6cc860, 0xffffff, 0xa77bd6];
+  for (let i = 0; i < 14; i++) {
+    const phi = 0.4 + ((i * 7) % 8) * 0.12;
+    const th = i * 2.1;
+    const sp = capsule(
+      g,
+      0.007,
+      0.04,
+      sprinkle[i % sprinkle.length],
+      0.5 + Math.sin(phi) * Math.cos(th) * 0.21,
+      y + 0.5 + Math.cos(phi) * 0.21,
+      0.5 + Math.sin(phi) * Math.sin(th) * 0.21,
+    );
+    sp.rotation.set(th, 0, 1.2);
+  }
+  return { staff: [anchor(g, 0.5, 0.05, 0.52)] };
+};
+
+/** Drinks stall: kiosk with a giant striped soda cup and a bent straw on the roof. */
+const drinksShop: Builder = (g, def) => {
+  kiosk(g, def.color);
+  const y = ROOF_TOP;
+  const cup = add(g, new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.16, 0.46, 28), patternMat('stripes', def.color, WHITE, 3)));
+  cup.position.set(0.5, y + 0.23, 0.5);
+  ring(g, 0.225, 0.025, WHITE, 0.5, y + 0.46, 0.5);
+  dome(g, 0.23, WHITE, y + 0.46, 0.35);
+  beam(g, v(0.55, y + 0.5, 0.48), v(0.62, y + 0.85, 0.46), 0.035, 0xef5a4f, 12);
+  ball(g, 0.035, 0xef5a4f, 0.62, y + 0.85, 0.46);
+  beam(g, v(0.62, y + 0.85, 0.46), v(0.52, y + 0.95, 0.45), 0.035, 0xef5a4f, 12);
+  return { staff: [anchor(g, 0.5, 0.05, 0.52)] };
+};
+
+Object.assign(builders, { burger: burgerShop, icecream: iceCreamShop, drinks: drinksShop });
+
+/** 1x1 food stall, cozy style: painted-wood booth, chunky counter, striped awning with scallops, big product sign. */
+const stall: Builder = (g, def) => {
+  // Open booth: back wall and side walls of painted boards, a rounded counter at the front; the vendor stands
+  // inside, visible above the counter. Parts overlap slightly instead of sharing faces (no z-fighting).
+  rbox(g, 0.82, 0.05, 0.68, 0xc9b28a, 0.5, 0, 0.46, 0.02);
+  rbox(g, 0.8, 0.92, 0.08, wood(0xfff0dc), 0.5, 0.03, 0.15, 0.03);
+  for (const x of [0.13, 0.87]) rbox(g, 0.08, 0.5, 0.52, wood(0xfff0dc), x, 0.03, 0.42, 0.03);
+  rbox(g, 0.78, 0.42, 0.12, wood(def.color), 0.5, 0.03, 0.71, 0.03);
+  rbox(g, 0.86, 0.06, 0.18, WHITE, 0.5, 0.44, 0.71, 0.025);
+  for (const x of [0.15, 0.85]) capsule(g, 0.025, 0.46, 0x8a5a36, x, 0.48, 0.74);
+  // Awning: rounded stripes leaning forward, scallops along the front edge.
+  const aw = new THREE.Group();
+  aw.position.set(0.5, 0.92, 0.48);
+  aw.rotation.x = 0.32;
+  g.add(aw);
+  for (let i = 0; i < 6; i++) rbox(aw, 0.145, 0.035, 0.6, i % 2 ? WHITE : def.color, -0.36 + i * 0.144, 0, 0, 0.015);
+  for (let i = 0; i < 6; i++) {
+    const f = ball(aw, 0.07, i % 2 ? WHITE : def.color, -0.36 + i * 0.144, -0.005, 0.3);
+    f.scale.set(1, 0.6, 0.35);
+  }
+  // Sign board on the roof with the product on top.
+  rbox(g, 0.7, 0.2, 0.08, wood(def.color), 0.5, 0.95, 0.19, 0.03);
+  rbox(g, 0.6, 0.12, 0.09, WHITE, 0.5, 0.99, 0.19, 0.03);
+  const top = 1.15;
+  if (def.id === 'burger') {
+    puck(g, 0.14, 0.06, 0xe0a85c, 0.5, top, 0.2);
+    puck(g, 0.15, 0.045, 0x6b3d1f, 0.5, top + 0.055, 0.2);
+    puck(g, 0.155, 0.02, 0x6cc860, 0.5, top + 0.095, 0.2);
+    puck(g, 0.15, 0.02, 0xffc93c, 0.5, top + 0.11, 0.2);
+    const bun = ball(g, 0.145, 0xe0a85c, 0.5, top + 0.13, 0.2);
+    bun.scale.set(1, 0.55, 1);
+    for (const [dx, dz] of [[-0.05, 0.08], [0.04, 0.1], [0.0, 0.05]]) ball(g, 0.012, WHITE, 0.5 + dx, top + 0.2, 0.2 + dz * 0.6);
+  } else if (def.id === 'drinks') {
+    puck(g, 0.1, 0.24, WHITE, 0.5, top, 0.2, 0.02);
+    puck(g, 0.103, 0.08, def.color, 0.5, top + 0.08, 0.2, 0.01);
+    puck(g, 0.11, 0.04, def.color, 0.5, top + 0.24, 0.2, 0.015);
+    beam(g, v(0.5, top + 0.26, 0.2), v(0.56, top + 0.44, 0.22), 0.016, 0xef5a4f, 8);
+  } else if (def.id === 'icecream') {
+    const c = cone(g, 0.085, 0.22, 0xe0a85c, 0.5, top, 0.2, 16);
+    c.rotation.x = Math.PI;
+    ball(g, 0.1, def.color, 0.5, top + 0.27, 0.2);
+    ball(g, 0.08, 0xfff3e0, 0.5, top + 0.39, 0.2);
+    ball(g, 0.03, 0xef5a4f, 0.5, top + 0.48, 0.2);
+  }
+  return { staff: [anchor(g, 0.5, 0.05, 0.42)] };
 };
 
 const fallback: Builder = (g, def) => {
@@ -627,8 +1289,8 @@ export function createModel(def: BuildingDef): Model {
   return { object, ...parts };
 }
 
-const PAVER = 0xd9c49a;
-const PAVER_EDGE = 0xb39c72;
+const PAVER = 0xe6d2a8;
+const PAVER_EDGE = 0xb49b77;
 
 interface GatePoint {
   /** Point on the footprint edge next to the cell, and the outward normal. */
@@ -654,9 +1316,10 @@ function walkway(g: THREE.Group, a: THREE.Vector3, b: THREE.Vector3): void {
   walk.position.set((a.x + b.x) / 2, 0, (a.z + b.z) / 2);
   walk.rotation.y = Math.atan2(b.x - a.x, b.z - a.z);
   g.add(walk);
-  box(walk, 0.56, 0.035, len, PAVER_EDGE, 0, 0, 0);
-  box(walk, 0.46, 0.04, len, PAVER, 0, 0, 0);
-  for (let i = 0; i < Math.floor(len / 0.18); i++) box(walk, 0.46, 0.042, 0.015, PAVER_EDGE, 0, 0, -len / 2 + 0.09 + i * 0.18);
+  // Each layer a little smaller than the one under it: faces in the same plane flicker (z-fighting).
+  rbox(walk, 0.58, 0.035, len, PAVER_EDGE, 0, 0, 0, 0.015);
+  rbox(walk, 0.48, 0.045, len - 0.06, PAVER, 0, 0, 0, 0.02);
+  for (let i = 0; i < Math.floor(len / 0.18); i++) rbox(walk, 0.46, 0.048, 0.02, PAVER_EDGE, 0, 0, -len / 2 + 0.09 + i * 0.18, 0.008);
 }
 
 /** Arch over a gate: green "in" arrow pointing inside, or red "out" arrow pointing to the path. */
@@ -668,15 +1331,37 @@ function arch(g: THREE.Group, def: BuildingDef, p: GatePoint, out: boolean): voi
   const color = out ? 0xe74c3c : 0x2ecc71;
   const post = out ? 0x8d8d9b : def.color;
   for (const x of [-0.32, 0.32]) {
-    box(a, 0.07, 0.78, 0.07, post, x, 0, -0.05);
-    box(a, 0.11, 0.06, 0.11, out ? WHITE : GOLD, x, 0.78, -0.05);
+    capsule(a, 0.045, 0.82, post, x, 0, -0.05);
+    puck(a, 0.07, 0.05, 0xd8cdb8, x, 0, -0.05);
+    ball(a, 0.06, out ? WHITE : GOLD, x, 0.86, -0.05);
   }
-  box(a, 0.74, 0.1, 0.08, post, 0, 0.72, -0.05);
-  box(a, 0.38, 0.22, 0.04, WHITE, 0, 0.84, -0.02);
-  // Arrow on the sign: down into the entrance, up and out of the exit.
-  box(a, 0.05, 0.08, 0.02, color, 0, out ? 0.86 : 0.95, 0.005);
-  cone(a, 0.07, 0.08, color, 0, out ? 0.94 : 0.86, 0.005, 3).rotation.z = out ? 0 : Math.PI;
+  rbox(a, 0.76, 0.1, 0.09, post, 0, 0.72, -0.05, 0.04);
+  rbox(a, 0.4, 0.22, 0.04, WHITE, 0, 0.84, -0.02, 0.018);
+  // Flat arrow painted on both faces of the sign: down into the entrance, up and out of the exit.
+  for (const side of [1, -1]) {
+    // Own geometry copy: disposeModel disposes every mesh geometry of a removed building.
+    const arrow = new THREE.Mesh(SIGN_ARROW.clone(), mat(color));
+    // The sign box spans y 0.84–1.06 (box() takes the bottom), so its middle is 0.95.
+    arrow.position.set(0, 0.95, -0.02 + side * 0.021);
+    arrow.rotation.set(0, side < 0 ? Math.PI : 0, out ? 0 : Math.PI);
+    arrow.scale.setScalar(0.9);
+    a.add(arrow);
+  }
 }
+
+/** Flat arrow pointing up (z = 0), centered on the origin: a stem and a triangular head. */
+const SIGN_ARROW = (() => {
+  const s = new THREE.Shape();
+  s.moveTo(-0.025, -0.1);
+  s.lineTo(0.025, -0.1);
+  s.lineTo(0.025, 0.0);
+  s.lineTo(0.07, 0.0);
+  s.lineTo(0, 0.09);
+  s.lineTo(-0.07, 0.0);
+  s.lineTo(-0.025, 0.0);
+  s.closePath();
+  return new THREE.ShapeGeometry(s);
+})();
 
 /**
  * Makes entrances and exits readable: an arch with a green "in" arrow (rides and big buildings) or a mat (small
@@ -704,7 +1389,7 @@ function addEntrance(g: THREE.Group, def: BuildingDef, parts: Parts): void {
     mat.rotation.y = Math.atan2(inGate.nx, inGate.nz);
     g.add(mat);
     box(mat, 0.5, 0.02, 0.16, def.color, 0, 0, -0.09);
-    box(mat, 0.5, 0.022, 0.04, WHITE, 0, 0, -0.09);
+    box(mat, 0.46, 0.022, 0.04, WHITE, 0, 0, -0.09);
   }
 
   if (def.exit) {
@@ -741,8 +1426,11 @@ function addEntrance(g: THREE.Group, def: BuildingDef, parts: Parts): void {
         const inset = 0.04;
         const fx = horizontal ? mid : x1 === 0 ? inset : w - inset;
         const fz = horizontal ? (z1 === 0 ? inset : h - inset) : mid;
-        box(g, horizontal ? s1 - s0 : 0.03, 0.03, horizontal ? 0.03 : s1 - s0, WHITE, fx, 0.2, fz);
-        for (let k = s0; k <= s1 + 1e-6; k += 0.5) box(g, 0.04, 0.24, 0.04, def.color, horizontal ? k : fx, 0, horizontal ? fz : k);
+        rbox(g, horizontal ? s1 - s0 : 0.035, 0.035, horizontal ? 0.035 : s1 - s0, WHITE, fx, 0.19, fz, 0.016);
+        for (let k = s0; k <= s1 + 1e-6; k += 0.5) {
+          capsule(g, 0.024, 0.27, def.color, horizontal ? k : fx, 0, horizontal ? fz : k);
+          ball(g, 0.03, WHITE, horizontal ? k : fx, 0.28, horizontal ? fz : k);
+        }
       }
     }
   }
@@ -754,7 +1442,7 @@ function addEntrance(g: THREE.Group, def: BuildingDef, parts: Parts): void {
     const sx = gx - nx * 0.18 - nz * side;
     const sz = gz - nz * 0.18 + nx * side;
     // A small control desk beside the operator.
-    if (big) box(g, 0.14, 0.3, 0.12, 0x6b6b78, sx + nz * 0.13, 0, sz - nx * 0.13);
+    if (big) rbox(g, 0.15, 0.32, 0.13, wood(0x9a6638), sx + nz * 0.13, 0, sz - nx * 0.13, 0.03);
     parts.staff = [anchor(g, sx, 0, sz, Math.atan2(-nz, nx))];
   }
 }

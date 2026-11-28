@@ -39,8 +39,12 @@ const ui = new Ui(document.getElementById('ui')!, world, sim, view.rig, (b) => v
   resetting = true;
   await platform.save('');
   location.reload();
-}, (q) => view.setQuality(q));
+});
 const input = new InputController(view, world, ui);
+ui.onGuestSelection((id, follow) => {
+  view.selectedGuest = id;
+  view.followGuest = follow;
+});
 
 let paused = false;
 let last = performance.now();

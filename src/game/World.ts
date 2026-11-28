@@ -1,5 +1,13 @@
 import { BUILDING_BY_ID, footprint, rotateCell, type BuildingDef, type Rotation } from './buildings';
+import { NEW_RELIABILITY } from './maintenance';
 import {
+  RIDE_LIGHT_REACH,
+  SHOP_LIGHT_REACH,
+  LAMP_COST,
+  LAMP_REACH,
+  LAMP_UPKEEP,
+  BENCH_COST,
+  BENCH_SEATS,
   BIN_CAPACITY,
   BIN_COST,
   ENTRANCE_X,
@@ -35,9 +43,10 @@ export const QUEUE = 3;
 
 /**
  * Ride cycle: guests board, the ride runs, guests get off. A new ride first does an empty test run ('testing'):
- * its ratings are unknown until then. Shops and facilities stay in 'loading'.
+ * its ratings are unknown until then. Shops and facilities stay in 'loading'. A ride that broke down stays 'broken'
+ * until a mechanic repairs it.
  */
-export type RidePhase = 'testing' | 'loading' | 'running' | 'unloading';
+export type RidePhase = 'testing' | 'loading' | 'running' | 'unloading' | 'broken';
 
 export interface Building {
   id: number;
@@ -48,7 +57,7 @@ export interface Building {
   rot: Rotation;
   /** Ticket / item price set by the player, coins. Starts at def.price. */
   price: number;
-  /** Guests who turned around because the price was too high. */
+  /** Guests who turned around because the price was too high (since the price was last changed). */
   refusals: number;
   /** Game time (s) when it was built: rides lose value with age. */
   built: number;
@@ -65,6 +74,19 @@ export interface Building {
   pending: number;
   visits: number;
   revenue: number;
+  /** Rides: 0..100, drops with every session; the lower, the likelier a breakdown (see maintenance.ts). */
+  reliability: number;
+  /** Game time (s) of the last mechanic inspection or repair. */
+  inspected: number;
+  breakdowns: number;
+  /**
+   * Step-loading rides (Ferris wheel): which place is at the bottom, in places (grows as the wheel turns; the bottom
+   * place is round(turn) mod capacity), and where it is turning to. Not saved: a loaded ride starts at 0.
+   */
+  turn: number;
+  turnGoal: number;
+  /** Rides: share of recent time spent broken, 0..100 (a running average; lowers the park rating). */
+  downtime: number;
 }
 
 export type PlaceError = 'outOfBounds' | 'occupied' | 'noMoney';
@@ -73,24 +95,41 @@ export interface SaveData {
   v: number;
   money: number;
   paths: number[];
-  buildings: { d: string; x: number; y: number; r?: number; n: number; m: number; p?: number; bt?: number }[];
+  buildings: { d: string; x: number; y: number; r?: number; n: number; m: number; p?: number; bt?: number; rl?: number; ins?: number; bd?: number; brk?: 1 }[];
   /** Queue path cells (v3+). */
   q?: number[];
   /** Dirt and bins: [cell, amount] pairs; hired staff counts. */
   litter?: [number, number][];
   vomit?: number[];
   bins?: [number, number][];
+  /** Path cells with a bench / a lamp. */
+  benches?: number[];
+  lamps?: number[];
   hired?: Partial<Record<StaffKind, number>>;
   /** v3: game time (s), loan, entrance fee, monthly reports. */
   t?: number;
   loan?: number;
   fee?: number;
   reports?: MonthReport[];
+  /** Park rating and its history (one value per game day). */
+  pr?: number;
+  rh?: number[];
+}
+
+/** Rides are entered through a queue line, like in tycoon games; shops and toilets straight from a path. */
+export function needsQueue(def: BuildingDef): boolean {
+  return def.category === 'ride';
 }
 
 /** Workers the player hires (walk the park on their own), as opposed to the fixed workers at each building. */
-export type StaffKind = 'janitor';
-export const STAFF_KINDS: StaffKind[] = ['janitor'];
+export type StaffKind = 'janitor' | 'mechanic';
+export const STAFF_KINDS: StaffKind[] = ['janitor', 'mechanic'];
+
+/** Guests notice decor this many cells away from the path they walk on. */
+const SCENERY_REACH = 2;
+
+/** Days of park rating history kept (a game day is a few seconds). */
+export const RATING_HISTORY = 90;
 
 /** Keep this many past months in the finance report. */
 const REPORT_HISTORY = 12;
@@ -122,10 +161,21 @@ export class World {
   readonly bins = new Uint8Array(GRID_SIZE * GRID_SIZE);
   /** Litter in each bin (0..BIN_CAPACITY). */
   readonly binFill = new Uint8Array(GRID_SIZE * GRID_SIZE);
-  /** Bumped whenever litter, vomit or bins change (the view redraws them). */
+  /** 1 = a bench stands on this path cell (opposite side from a bin). */
+  readonly benches = new Uint8Array(GRID_SIZE * GRID_SIZE);
+  /** 1 = a lamp stands on this path cell (at its far corner). */
+  readonly lamps = new Uint8Array(GRID_SIZE * GRID_SIZE);
+  lampCount = 0;
+  /** Taken seats per bench as a bit mask (bit k = seat k), not saved: guests stand up on load. */
+  readonly benchSeats = new Uint8Array(GRID_SIZE * GRID_SIZE);
+  /** Bumped whenever litter, vomit, bins or benches change (the view redraws them). */
   dirtVersion = 0;
   /** Hired staff by kind; each is paid STAFF_WAGE a month. */
-  hired: Record<StaffKind, number> = { janitor: 0 };
+  hired: Record<StaffKind, number> = { janitor: 0, mechanic: 0 };
+
+  /** Park rating 0..999 (see parkRating.ts), updated by the simulation; one value per game day, oldest first. */
+  parkRating = 0;
+  ratingHistory: number[] = [];
 
   /** Bumped on every change of cells or buildings (for caches such as ride ratings). */
   version = 0;
@@ -207,7 +257,8 @@ export class World {
         if (this.reports.length > REPORT_HISTORY + 1) this.reports.shift();
         if (this.loan > 0) this.spend('interest', Math.round(this.loan * INTEREST_RATE));
       }
-      let upkeep = 0;
+      // Lamps on paths pay for electricity.
+      let upkeep = this.lampCount * LAMP_UPKEEP;
       let staff = STAFF_KINDS.reduce((s, k) => s + this.hired[k], 0);
       for (const b of this.buildings.values()) {
         upkeep += b.def.upkeep;
@@ -215,6 +266,34 @@ export class World {
       }
       this.spend('upkeep', Math.round(upkeep / DAYS_PER_MONTH));
       this.spend('wages', Math.round((staff * STAFF_WAGE) / DAYS_PER_MONTH));
+    }
+  }
+
+  // ---------- scenery ----------
+
+  /** Decor cells (trees, flowers, fountains…) within SCENERY_REACH cells of each cell; rebuilt when the park changes. */
+  private scenery = new Uint8Array(GRID_SIZE * GRID_SIZE);
+  private sceneryVersion = -1;
+
+  /** How much scenery a guest standing on this cell sees around them (0 = none). */
+  sceneryAt(i: number): number {
+    if (this.sceneryVersion !== this.version) this.rebuildScenery();
+    return this.scenery[i];
+  }
+
+  private rebuildScenery(): void {
+    this.sceneryVersion = this.version;
+    this.scenery.fill(0);
+    const R = SCENERY_REACH;
+    for (const b of this.buildings.values()) {
+      if (b.def.category !== 'decor') continue;
+      const { w, h } = footprint(b.def, b.rot);
+      for (let y = Math.max(0, b.y - R); y < Math.min(this.size, b.y + h + R); y++) {
+        for (let x = Math.max(0, b.x - R); x < Math.min(this.size, b.x + w + R); x++) {
+          const i = this.idx(x, y);
+          this.scenery[i] = Math.min(255, this.scenery[i] + w * h);
+        }
+      }
     }
   }
 
@@ -272,6 +351,80 @@ export class World {
     this.binFill[i] = 0;
     this.dirtVersion++;
     return null;
+  }
+
+  placeBench(x: number, y: number): PlaceError | null {
+    if (!this.inBounds(x, y)) return 'outOfBounds';
+    const i = this.idx(x, y);
+    if (this.cells[i] !== PATH || this.benches[i] || i === this.entrance) return 'occupied';
+    if (this.money < BENCH_COST) return 'noMoney';
+    this.spend('construction', BENCH_COST);
+    this.benches[i] = 1;
+    this.benchSeats[i] = 0;
+    this.dirtVersion++;
+    return null;
+  }
+
+  placeLamp(x: number, y: number): PlaceError | null {
+    if (!this.inBounds(x, y)) return 'outOfBounds';
+    const i = this.idx(x, y);
+    if (this.cells[i] !== PATH || this.lamps[i] || i === this.entrance) return 'occupied';
+    if (this.money < LAMP_COST) return 'noMoney';
+    this.spend('construction', LAMP_COST);
+    this.lamps[i] = 1;
+    this.lampCount++;
+    this.dirtVersion++;
+    return null;
+  }
+
+  // ---------- light at night ----------
+
+  /** 1 = a lamp lights this cell at night. Rebuilt when lamps or buildings change. */
+  private lit = new Uint8Array(GRID_SIZE * GRID_SIZE);
+  private litKey = '';
+
+  /** Is the cell lit by a lamp (path lamps, and old lamp decorations)? */
+  isLit(i: number): boolean {
+    const key = `${this.dirtVersion}:${this.version}`;
+    if (key !== this.litKey) this.rebuildLight(key);
+    return this.lit[i] === 1;
+  }
+
+  private rebuildLight(key: string): void {
+    this.litKey = key;
+    this.lit.fill(0);
+    const R = LAMP_REACH;
+    const light = (cx: number, cy: number) => {
+      for (let y = Math.max(0, cy - R); y <= Math.min(this.size - 1, cy + R); y++) {
+        for (let x = Math.max(0, cx - R); x <= Math.min(this.size - 1, cx + R); x++) this.lit[this.idx(x, y)] = 1;
+      }
+    };
+    for (let i = 0; i < this.lamps.length; i++) if (this.lamps[i]) light(i % this.size, Math.floor(i / this.size));
+    for (const b of this.buildings.values()) if (b.def.id === 'lamp') light(b.x, b.y);
+    // Lit-up rides and shops light the paths around them too.
+    for (const b of this.buildings.values()) {
+      const reach = b.def.category === 'ride' ? RIDE_LIGHT_REACH : b.def.category === 'shop' || b.def.category === 'facility' ? SHOP_LIGHT_REACH : 0;
+      if (!reach) continue;
+      const { w, h } = footprint(b.def, b.rot);
+      for (let y = Math.max(0, b.y - reach); y < Math.min(this.size, b.y + h + reach); y++) {
+        for (let x = Math.max(0, b.x - reach); x < Math.min(this.size, b.x + w + reach); x++) this.lit[this.idx(x, y)] = 1;
+      }
+    }
+  }
+
+  /** A free seat index on the bench of this cell, or -1. */
+  freeSeat(i: number): number {
+    if (!this.benches[i]) return -1;
+    for (let k = 0; k < BENCH_SEATS; k++) if (!(this.benchSeats[i] & (1 << k))) return k;
+    return -1;
+  }
+
+  takeSeat(i: number, k: number): void {
+    this.benchSeats[i] |= 1 << k;
+  }
+
+  leaveSeat(i: number, k: number): void {
+    this.benchSeats[i] &= ~(1 << k);
   }
 
   /** Totals for the staff window and warnings. */
@@ -363,7 +516,8 @@ export class World {
     b.pending = 0;
     b.slots.fill(0);
     b.queue.length = 0;
-    b.phase = 'loading';
+    // Moving doesn't repair a broken ride.
+    if (b.phase !== 'broken') b.phase = 'loading';
     b.phaseTime = 0;
     this.changed();
     return null;
@@ -387,6 +541,12 @@ export class World {
       pending: 0,
       visits: 0,
       revenue: 0,
+      reliability: NEW_RELIABILITY,
+      inspected: this.time,
+      breakdowns: 0,
+      downtime: 0,
+      turn: 0,
+      turnGoal: 0,
     };
     this.fill(b, BUILDING, b.id);
     this.buildings.set(b.id, b);
@@ -416,6 +576,22 @@ export class World {
       this.spend('construction', -Math.floor(BIN_COST * REFUND_RATE));
       return true;
     }
+    if (this.lamps[i]) {
+      // Then a lamp.
+      this.lamps[i] = 0;
+      this.lampCount--;
+      this.dirtVersion++;
+      this.spend('construction', -Math.floor(LAMP_COST * REFUND_RATE));
+      return true;
+    }
+    if (this.benches[i]) {
+      // Then a bench; guests sitting on it get up (Simulation sees the bench gone).
+      this.benches[i] = 0;
+      this.benchSeats[i] = 0;
+      this.dirtVersion++;
+      this.spend('construction', -Math.floor(BENCH_COST * REFUND_RATE));
+      return true;
+    }
     if (this.cells[i] === PATH || this.cells[i] === QUEUE) {
       if (i === this.entrance) return false;
       this.litter[i] = 0;
@@ -434,6 +610,13 @@ export class World {
     this.spend('construction', -Math.floor(b.def.cost * REFUND_RATE));
     this.changed();
     return true;
+  }
+
+  /** The entrance cell works: a queue tile for rides, a path or queue tile for anything else. */
+  entranceWorks(def: BuildingDef, x: number, y: number): boolean {
+    if (!this.inBounds(x, y)) return false;
+    const c = this.cells[this.idx(x, y)];
+    return c === QUEUE || (c === PATH && !needsQueue(def));
   }
 
   /** Grid position of the entrance cell for a building placed at x/y/rot, or null (decor has none). */
@@ -491,17 +674,60 @@ export class World {
 
   private readonly chainCache = new Map<number, { version: number; chain: number[] }>();
 
-  /** Path cells where guests join the line: the entrance itself, or paths next to the far end of the queue. */
+  /**
+   * Path cells where guests join the line: the one path cell at the far end of the queue (see queueJoin); shops and
+   * facilities may also be entered straight from a path. A ride needs a queue line (at least one tile) at its entrance.
+   */
   private joinCells(b: Building): number[] {
     const chain = this.queueChain(b);
     if (!chain.length) return [];
-    if (this.cells[chain[0]] === PATH) return [chain[0]];
-    return this.neighbors(chain[chain.length - 1]).filter((n) => this.cells[n] === PATH);
+    if (this.cells[chain[0]] === PATH) return needsQueue(b.def) ? [] : [chain[0]];
+    const join = this.queueJoin(b);
+    return join >= 0 ? [join] : [];
   }
 
-  /** Where guests head to use the building: its join cells, if the ride's exit also works; otherwise nowhere. */
+  /**
+   * The single path cell where the line starts: straight ahead from the last queue tile if that is a path, otherwise
+   * the first path next to it. The queue is open only there (and between its tiles, and at the ride entrance) —
+   * railings everywhere else. -1 if the line doesn't reach a path.
+   */
+  queueJoin(b: Building): number {
+    const chain = this.queueChain(b);
+    if (!chain.length || this.cells[chain[0]] !== QUEUE) return -1;
+    const last = chain[chain.length - 1];
+    // Direction the line runs at its end: from the tile before (or from the ride, for a one-tile line).
+    const prev = chain.length > 1 ? chain[chain.length - 2] : (this.neighbors(last).find((n) => this.owner[n] === b.id) ?? -1);
+    const paths = this.neighbors(last).filter((n) => this.cells[n] === PATH);
+    if (prev >= 0) {
+      const ahead = last + (last - prev);
+      // Same row for a horizontal step (no wrapping around the grid edge).
+      const sameLine = Math.abs(last - prev) !== 1 || Math.floor(ahead / this.size) === Math.floor(last / this.size);
+      if (sameLine && paths.includes(ahead)) return ahead;
+    }
+    return paths[0] ?? -1;
+  }
+
+  /** Where guests head to use the building: its join cells, if the ride works and its exit too; otherwise nowhere. */
   accessCells(b: Building): number[] {
-    return this.hasExit(b) ? this.joinCells(b) : [];
+    return b.phase !== 'broken' && this.hasExit(b) ? this.joinCells(b) : [];
+  }
+
+  /** Path cells next to the building's footprint: where a mechanic stands to work on it. */
+  serviceCells(b: Building): number[] {
+    const { w, h } = footprint(b.def, b.rot);
+    const out: number[] = [];
+    const add = (x: number, y: number) => {
+      if (this.isPath(x, y)) out.push(this.idx(x, y));
+    };
+    for (let x = b.x; x < b.x + w; x++) {
+      add(x, b.y - 1);
+      add(x, b.y + h);
+    }
+    for (let y = b.y; y < b.y + h; y++) {
+      add(b.x - 1, y);
+      add(b.x + w, y);
+    }
+    return out;
   }
 
   neighbors(i: number): number[] {
@@ -532,15 +758,21 @@ export class World {
       money: this.money,
       paths,
       q,
-      buildings: [...this.buildings.values()].map((b) => ({ d: b.def.id, x: b.x, y: b.y, r: b.rot, n: b.visits, m: b.revenue, p: b.price, bt: b.built })),
+      buildings: [...this.buildings.values()].map((b) => ({ d: b.def.id, x: b.x, y: b.y, r: b.rot, n: b.visits, m: b.revenue, p: b.price, bt: b.built,
+        ...(b.def.category === 'ride' ? { rl: Math.round(b.reliability * 10) / 10, ins: b.inspected, bd: b.breakdowns, ...(b.phase === 'broken' ? { brk: 1 as const } : {}) } : {}),
+      })),
       t: this.time,
       litter: this.sparse(this.litter),
       vomit: [...this.vomit.keys()].filter((i) => this.vomit[i]),
       bins: [...this.bins.keys()].filter((i) => this.bins[i]).map((i) => [i, this.binFill[i]] as [number, number]),
+      benches: [...this.benches.keys()].filter((i) => this.benches[i]),
+      lamps: [...this.lamps.keys()].filter((i) => this.lamps[i]),
       hired: this.hired,
       loan: this.loan,
       fee: this.entranceFee,
       reports: this.reports,
+      pr: this.parkRating,
+      rh: this.ratingHistory,
     };
   }
 
@@ -553,12 +785,16 @@ export class World {
     this.entranceFee = data.fee ?? 0;
     this.time = data.t ?? 0;
     this.reports = data.reports?.length ? data.reports : [emptyReport(this.month)];
+    this.parkRating = data.pr ?? 0;
+    this.ratingHistory = (data.rh ?? []).slice(-RATING_HISTORY);
     for (const i of data.paths) if (i >= 0 && i < this.cells.length) this.cells[i] = PATH;
     for (const i of data.q ?? []) if (i >= 0 && i < this.cells.length) this.cells[i] = QUEUE;
     const onPath = (i: number) => i >= 0 && i < this.cells.length && this.cells[i] === PATH;
     for (const [i, n] of data.litter ?? []) if (onPath(i)) this.litter[i] = Math.min(MAX_LITTER, n);
     for (const i of data.vomit ?? []) if (onPath(i)) this.vomit[i] = 1;
     for (const [i, n] of data.bins ?? []) if (onPath(i)) [this.bins[i], this.binFill[i]] = [1, Math.min(BIN_CAPACITY, n)];
+    for (const i of data.benches ?? []) if (onPath(i)) this.benches[i] = 1;
+    for (const i of data.lamps ?? []) if (onPath(i) && !this.lamps[i]) [this.lamps[i], this.lampCount] = [1, this.lampCount + 1];
     for (const k of STAFF_KINDS) this.hired[k] = Math.max(0, Math.floor(data.hired?.[k] ?? 0));
     for (const s of data.buildings) {
       const def = BUILDING_BY_ID.get(s.d);
@@ -577,7 +813,10 @@ export class World {
       // Saved rides were tested already; old saves have no build time.
       b.built = s.bt ?? this.time;
       b.tested = true;
-      b.phase = 'loading';
+      b.phase = s.brk ? 'broken' : 'loading';
+      b.reliability = Math.min(NEW_RELIABILITY, Math.max(0, s.rl ?? NEW_RELIABILITY));
+      b.inspected = s.ins ?? this.time;
+      b.breakdowns = s.bd ?? 0;
     }
     this.cells[this.entrance] = PATH;
     this.changed();

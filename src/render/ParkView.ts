@@ -1,26 +1,71 @@
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { footprint, type BuildingDef, type Rotation } from '../game/buildings';
-import { BIN_CAPACITY, ENTRANCE_X, GRID_SIZE } from '../game/config';
-import { BOOTH_X, BOOTH_Z, LANE_X } from '../game/gate';
-import type { Simulation } from '../game/Simulation';
+import { BIN_CAPACITY, ENTRANCE_X, GRID_SIZE, RIDE_LIGHT_REACH } from '../game/config';
+import {
+  BOOTH_SIDE,
+  BOOTH_X,
+  BOOTH_Z,
+  GATE_Z,
+  LANE_X,
+  SQUARE_END_Z,
+  STAIR_BOTTOM_Z,
+  STAIR_DEPTH,
+  STAIR_HALF_W,
+  STAIR_TOP_Z,
+} from '../game/gate';
+import { REPAIR_TIME } from '../game/maintenance';
+import { DARK, darkness } from '../game/daynight';
+import { BENCH_OFFSET, BENCH_SEAT_Y, type Emote, type Guest, type Simulation } from '../game/Simulation';
 import { BUILDING, PATH, QUEUE, type Building, type World } from '../game/World';
+import { t } from '../i18n';
 import { CameraRig } from './CameraRig';
 import { Crowd } from './Crowd';
-import { createModel, disposeModel, mat, type Model } from './models';
+import {
+  createModel,
+  disposeModel,
+  LIGHT_TEXELS,
+  mat,
+  NIGHT_LIGHT,
+  nightLit,
+  setGlowLevel,
+  toonMaterial,
+  wood,
+  type Model,
+} from './models';
 
 const BACKGROUND = 0x3f7a3a;
-/**
- * Picture quality = how many physical screen pixels one rendered pixel covers (upscaled without smoothing).
- * 'high' 1 (sharp), 'medium' 2 (pixel art), 'retro' 4 (chunky). Measured in device pixels, so Retina screens get
- * the same look as ordinary ones, just sharper.
- */
-export type Quality = 'high' | 'medium' | 'retro';
-export const QUALITIES: Quality[] = ['high', 'medium', 'retro'];
-const DEVICE_PIXELS: Record<Quality, number> = { high: 1, medium: 2, retro: 4 };
-/** Render size cap so huge screens stay fast. */
-const MAX_RENDER_PIXELS = 3_000_000;
-/** Texels per grid cell in the ground texture. */
-const GROUND_TEXELS = 6;
+/** Day / dusk / night light colors (see updateDaylight). */
+const DAY_SUN = new THREE.Color(0xfff2dc);
+const DUSK_SUN = new THREE.Color(0xff9a55);
+const MOON = new THREE.Color(0x7f95d6);
+const DAY_SKY = new THREE.Color(0xffffff);
+const NIGHT_SKY = new THREE.Color(0x5a68a8);
+const DAY_GROUND = new THREE.Color(0x6b8f5a);
+const NIGHT_GROUND = new THREE.Color(0x26324a);
+const DAY_BACKGROUND = new THREE.Color(BACKGROUND);
+const NIGHT_BACKGROUND = new THREE.Color(0x0f1a2a);
+/** Where a lamp stands in its path cell (the far corner; bins and benches use other sides). */
+const LAMP_OFFSET = 0.38;
+/** How strong the night light map is at full night (multiplies the surface color). */
+const NIGHT_LIGHT_STRENGTH = 1.1;
+/** Light colors: lamps (and shops) nearly white with a touch of warmth; each ride its own festive color. */
+const LAMP_LIGHT = 0xffeed2;
+const RIDE_LIGHT: Record<string, number> = {
+  carousel: 0xff8fc8,
+  ferris: 0x7fd0ff,
+  bumper: 0x8f7dff,
+  ghost: 0x9a6bff,
+  coaster: 0xff6a50,
+};
+/** How far (cells) a lamp's light visibly reaches; gameplay "lit" reach is LAMP_REACH. */
+const LAMP_LIGHT_RADIUS = 3.2;
+/** Render at the screen's resolution (up to 2× on Retina), capped so huge screens stay fast. */
+const MAX_PIXEL_RATIO = 2;
+const MAX_RENDER_PIXELS = 4_000_000;
+/** The grass texture is a painted tile covering GRASS_TILE × GRASS_TILE cells, repeated over the island. */
+const GRASS_TILE = 4;
+const GRASS_TILE_PX = 512;
 
 export type GhostState = 'ok' | 'bad' | 'demolish';
 export interface Ghost {
@@ -50,8 +95,14 @@ interface Placed {
   arrow: THREE.Mesh | null;
   /** Arrow on a ride's exit cell, pointing out to the path. */
   exitArrow: THREE.Mesh | null;
+  /** Rides: height of the model top, where the breakdown badge hangs; -1 for other buildings. */
+  top: number;
+  /** DOM badge over a broken ride (🔧 waiting for a mechanic / being repaired), created on the first breakdown. */
+  badge: HTMLElement | null;
   goal: THREE.Vector3;
   goalRot: number;
+  /** 0..1 "pop" of a freshly built building (it springs up from the ground); 1 = done. */
+  pop: number;
   /** Height above the ground (lifted while dragged) and its spring velocity. */
   lift: number;
   liftVel: number;
@@ -62,6 +113,32 @@ interface Placed {
 const LIFT_HEIGHT = 0.45;
 
 const MAX_RAILS = 16_000;
+const MAX_CURBS = 40_000;
+/** A tap within this many pixels of a guest selects them. */
+const PICK_RADIUS = 22;
+/** Island: water level, how deep the sandy sides go, beach width around the grass and the square; square width. */
+const WATER_Y = -0.22;
+const ISLAND_BOTTOM = -0.6;
+const BEACH = 0.8;
+const SQUARE_W = 4.6;
+/** Gate: pillars stand this far from the lane center; the hanging name board size. */
+const GATE_HALF = 1.5;
+const GOLD_TRIM = 0xe2b04a;
+const SIGN_W = 2.3;
+const SIGN_H = 0.55;
+/** Emote bubbles: seconds on screen, how many at once, icon and color (good / bad / neutral) per emote. */
+const EMOTE_LIFE = 2;
+const MAX_EMOTES = 30;
+const EMOTE_ICON: Record<Emote, string> = {
+  thrilled: '🤩', happy: '😊', bored: '🥱', scared: '😱', queasy: '🥴', sick: '🤮', yum: '😋', relief: '😌',
+  expensive: '💸', waitTooLong: '⌛', lineFull: '😤', broken: '🔧', dirty: '🗑️', hungry: '🍔', thirsty: '🥤', toilet: '🚻',
+  nothingToDo: '😐', leaving: '😞', scenery: '😍', tired: '😩', dark: '😨', picky: '🤷',
+};
+const EMOTE_MOOD: Record<Emote, 'good' | 'bad' | 'meh'> = {
+  thrilled: 'good', happy: 'good', yum: 'good', relief: 'good', scenery: 'good',
+  bored: 'meh', tired: 'meh', dark: 'meh', picky: 'meh', hungry: 'meh', thirsty: 'meh', toilet: 'meh', nothingToDo: 'meh', queasy: 'meh',
+  scared: 'bad', sick: 'bad', expensive: 'bad', waitTooLong: 'bad', lineFull: 'bad', broken: 'bad', dirty: 'bad', leaving: 'bad',
+};
 const ARROW_OK = new THREE.MeshBasicMaterial({ color: 0x5be36b, side: THREE.DoubleSide });
 const ARROW_BAD = new THREE.MeshBasicMaterial({ color: 0xff4136, side: THREE.DoubleSide });
 const ARROW_GEOMETRY = (() => {
@@ -87,10 +164,17 @@ export class ParkView {
   private readonly queues: THREE.InstancedMesh;
   private readonly rails: THREE.InstancedMesh;
   private readonly posts: THREE.InstancedMesh;
-  private readonly litterMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(0.07, 0.02, 0.09), new THREE.MeshLambertMaterial(), 20_000);
-  private readonly vomitMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.2, 0.23, 0.012, 9), mat(0xaebd3a), 5_000);
-  private readonly binBodies = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.09, 0.08, 0.24, 8), mat(0x2e7d32), 5_000);
-  private readonly binLids = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.105, 0.105, 0.035, 8), mat(0x1b4d20), 5_000);
+  /** Light edge lines painted on the asphalt where it meets grass or a building (flat, no height). */
+  private readonly curbs: THREE.InstancedMesh;
+  // Path items in the cozy style: rounded litter, painted green bins with lids, wooden benches, round lanterns.
+  private readonly litterMesh = new THREE.InstancedMesh(new RoundedBoxGeometry(0.07, 0.025, 0.09, 2, 0.01), toonMaterial(0xffffff), 20_000);
+  private readonly vomitMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.2, 0.23, 0.012, 18), mat(0xb5c24a), 5_000);
+  private readonly binBodies = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.09, 0.08, 0.24, 18), wood(0x5aa765), 5_000);
+  /** Benches on path sides: wooden seat and backrest on dark iron legs. */
+  private readonly benchSeats = new THREE.InstancedMesh(new RoundedBoxGeometry(0.17, 0.04, 0.52, 2, 0.015), wood(0xc98e57), 5_000);
+  private readonly benchBacks = new THREE.InstancedMesh(new RoundedBoxGeometry(0.035, 0.14, 0.52, 2, 0.014), wood(0xb87d4a), 5_000);
+  private readonly benchLegs = new THREE.InstancedMesh(new RoundedBoxGeometry(0.15, 0.12, 0.44, 2, 0.03), mat(0x4f4a44), 5_000);
+  private readonly binLids = new THREE.InstancedMesh(new THREE.SphereGeometry(0.105, 18, 8, 0, Math.PI * 2, 0, Math.PI / 2).scale(1, 0.45, 1), mat(0x3a7a46), 5_000);
   private dirtShown = -1;
   private dirtTimer = 0;
   private readonly models = new Map<number, Model>();
@@ -104,38 +188,40 @@ export class ParkView {
   private readonly ghost: THREE.Mesh;
   private readonly ghostMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.45, depthWrite: false });
   private readonly sun = new THREE.DirectionalLight(0xffffff, 2.2);
+  private readonly hemi = new THREE.HemisphereLight(0xffffff, 0x6b8f5a, 1.4);
+  /** Path lamps: pole, glowing head, cap. Their light is in the night light map (see rebuildLamps). */
+  private readonly lampHeadMat = toonMaterial(0xffe8a0, { emissive: 0xffd27a, emissiveIntensity: 0.4 });
+  private readonly lampPoles = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.022, 0.03, 0.78, 12), mat(0x2f4a3a), 5_000);
+  private readonly lampHeads = new THREE.InstancedMesh(new THREE.SphereGeometry(0.075, 18, 12), this.lampHeadMat, 5_000);
+  private readonly lampCaps = new THREE.InstancedMesh(new THREE.ConeGeometry(0.11, 0.09, 18), mat(0x2f4a3a), 5_000);
+
   private readonly raycaster = new THREE.Raycaster();
   private readonly groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private readonly ndc = new THREE.Vector2();
   private readonly m4 = new THREE.Matrix4();
-  private readonly groundMat = new THREE.MeshToonMaterial({ map: makeGroundTexture(), gradientMap: mat(0).gradientMap });
+  private readonly groundMat = nightLit(new THREE.MeshToonMaterial({ map: makeGroundTexture(), gradientMap: mat(0).gradientMap }));
   private readonly grid = new THREE.Mesh(new THREE.PlaneGeometry(GRID_SIZE, GRID_SIZE), gridMaterial());
   private gridFocus = new THREE.Vector2(-1000, -1000);
   private gridRadius = 7;
-  private readonly target: THREE.WebGLRenderTarget;
-  private readonly post: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
-  private readonly postScene = new THREE.Scene();
-  private readonly postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private readonly popupLayer: HTMLElement;
+  private readonly waterTex = makeWaterTexture();
   private readonly popups: Popup[] = [];
   private shadowSize = 0;
   private lastTime = 0;
   private dirty = true;
-  private quality: Quality = 'medium';
 
   constructor(
     private readonly container: HTMLElement,
     private readonly world: World,
     private readonly sim: Simulation,
   ) {
-    this.renderer = new THREE.WebGLRenderer({ antialias: false });
-    this.renderer.setPixelRatio(1);
+    // Crisp, smooth picture: screen resolution, antialiasing, soft shadows (no pixel-art rendering any more).
+    this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.BasicShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     const c = this.renderer.domElement;
     c.style.width = '100%';
     c.style.height = '100%';
-    c.style.imageRendering = 'pixelated';
     c.style.display = 'block';
     container.appendChild(c);
 
@@ -144,10 +230,17 @@ export class ParkView {
     container.appendChild(this.popupLayer);
 
     this.scene.background = new THREE.Color(BACKGROUND);
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x6b8f5a, 1.4));
+    this.scene.add(this.hemi);
+    for (const m of [this.lampPoles, this.lampHeads, this.lampCaps]) {
+      m.count = 0;
+      m.castShadow = true;
+      this.scene.add(m);
+    }
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(2048, 2048);
-    this.sun.shadow.bias = -0.0008;
+    this.sun.shadow.bias = -0.0004;
+    this.sun.shadow.normalBias = 0.02;
+    this.sun.shadow.radius = 3;
     this.scene.add(this.sun, this.sun.target);
 
     this.buildGround();
@@ -159,26 +252,31 @@ export class ParkView {
 
     this.paths = new THREE.InstancedMesh(
       new THREE.BoxGeometry(1, 0.05, 1),
-      new THREE.MeshToonMaterial({ map: makePathTexture(), gradientMap: mat(0).gradientMap }),
+      nightLit(new THREE.MeshToonMaterial({ map: makePathTexture(), gradientMap: mat(0).gradientMap })),
       GRID_SIZE * GRID_SIZE,
     );
     this.paths.receiveShadow = true;
     // Queue lines: blue-grey tiles with railings along the sides.
     this.queues = new THREE.InstancedMesh(
       new THREE.BoxGeometry(1, 0.05, 1),
-      new THREE.MeshToonMaterial({ map: makeQueueTexture(), gradientMap: mat(0).gradientMap }),
+      nightLit(new THREE.MeshToonMaterial({ map: makeQueueTexture(), gradientMap: mat(0).gradientMap })),
       GRID_SIZE * GRID_SIZE,
     );
     this.queues.receiveShadow = true;
     this.queues.count = 0;
-    this.rails = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 0.035, 0.035), mat(0x2d6fb3), MAX_RAILS);
+    // Queue barriers like in real parks: brass posts with soft red ropes sagging between them.
+    const rope = new THREE.QuadraticBezierCurve3(new THREE.Vector3(-0.46, 0.01, 0), new THREE.Vector3(0, -0.07, 0), new THREE.Vector3(0.46, 0.01, 0));
+    this.rails = new THREE.InstancedMesh(new THREE.TubeGeometry(rope, 12, 0.016, 8), mat(0xd2453f), MAX_RAILS);
     this.rails.castShadow = true;
     this.rails.count = 0;
-    this.posts = new THREE.InstancedMesh(new THREE.BoxGeometry(0.05, 0.36, 0.05), mat(0xe6e6e6), MAX_RAILS * 2);
+    this.posts = new THREE.InstancedMesh(new THREE.CapsuleGeometry(0.028, 0.3, 4, 12), mat(0xe2b04a), MAX_RAILS * 2);
     this.posts.castShadow = true;
     this.posts.count = 0;
-    this.scene.add(this.queues, this.rails, this.posts);
-    for (const m of [this.litterMesh, this.vomitMesh, this.binBodies, this.binLids]) {
+    this.curbs = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 0.004, 0.1), mat(0xb4b7bc), MAX_CURBS);
+    this.curbs.receiveShadow = true;
+    this.curbs.count = 0;
+    this.scene.add(this.queues, this.rails, this.posts, this.curbs);
+    for (const m of [this.litterMesh, this.vomitMesh, this.binBodies, this.binLids, this.benchSeats, this.benchBacks, this.benchLegs]) {
       m.count = 0;
       m.castShadow = m !== this.vomitMesh;
       m.receiveShadow = true;
@@ -197,15 +295,6 @@ export class ParkView {
     this.ghostExitArrow.visible = false;
     this.scene.add(this.ghostArrow, this.ghostExitArrow);
 
-    // Render target + outline pass: dark 1-px edges where depth jumps, the pixel-art outline.
-    this.target = new THREE.WebGLRenderTarget(1, 1, {
-      minFilter: THREE.NearestFilter,
-      magFilter: THREE.NearestFilter,
-      type: THREE.HalfFloatType,
-      depthTexture: new THREE.DepthTexture(1, 1),
-    });
-    this.post = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), outlineMaterial(this.target));
-    this.postScene.add(this.post);
 
     this.rig.target.set(ENTRANCE_X + 0.5, 0, GRID_SIZE - 8);
     world.onChange(() => (this.dirty = true));
@@ -249,11 +338,6 @@ export class ParkView {
     this.dirty = true;
   }
 
-  setQuality(q: Quality): void {
-    this.quality = q;
-    this.resize();
-  }
-
   /** The selected building floats up while the finger holds it and drops when released. */
   setLifted(on: boolean): void {
     this.lifted = on;
@@ -291,12 +375,17 @@ export class ParkView {
       this.dirty = false;
       this.rebuildPaths();
       this.syncModels();
+      this.rebuildLamps();
     }
+    this.modelsReady = true;
     this.animatePlaced(dt, time);
+    this.updatePuffs(dt);
+    this.updateBadges();
     for (const [id, m] of this.models) {
       const b = this.world.buildings.get(id);
-      if (!b || !m.update) continue;
-      m.update(time, this.sim.rideProgress(b));
+      // A broken ride stands still.
+      if (!b || !m.update || b.phase === 'broken') continue;
+      m.update(time, this.sim.rideProgress(b), b.turn);
       if (m.seats) m.object.updateMatrixWorld(true);
     }
     this.crowd.update(time);
@@ -305,43 +394,81 @@ export class ParkView {
       this.dirtTimer = 0.25;
       this.dirtShown = this.world.dirtVersion;
       this.rebuildDirt();
+      this.rebuildLamps();
     }
     this.rig.update(dt);
+    // Gentle current: the water texture drifts.
+    this.waterTex.offset.set((time * 0.05) % 1, (time * 0.02) % 1);
     this.followSun();
+    this.updateDaylight();
+    // Glowing bulbs: brighter at night, and chasing like fairground lights.
+    const dark = darkness(this.world.time);
+    setGlowLevel(0.5 + 1.3 * dark, time, Math.min(1, dark / DARK));
     this.updateGrid(dt);
 
-    this.renderer.setRenderTarget(this.target);
     this.renderer.render(this.scene, this.rig.camera);
-    this.renderer.setRenderTarget(null);
-    // Ground depth grows ~1.7 pixel-widths per pixel at a 30° tilt; an outline needs a bigger jump than that.
-    const pixelWorld = this.rig.viewSize / this.target.height;
-    this.post.material.uniforms.threshold.value = (pixelWorld * 2.6 + 0.06) / (this.rig.camera.far - this.rig.camera.near);
-    this.renderer.render(this.postScene, this.postCamera);
 
     for (const e of this.sim.income.splice(0)) this.addPopup(e.x, e.y, e.amount);
     this.updatePopups(dt);
+    for (const e of this.sim.emotes.splice(0)) this.addEmote(e.guest, e.emote);
+    this.updateEmotes(dt, time);
+    this.updateGuestMarker(dt, time);
   }
 
   private resize(): void {
     const w = this.container.clientWidth;
     const h = this.container.clientHeight;
-    let scale = (window.devicePixelRatio || 1) / DEVICE_PIXELS[this.quality];
-    if (w * h * scale * scale > MAX_RENDER_PIXELS) scale = Math.sqrt(MAX_RENDER_PIXELS / (w * h));
-    const rw = Math.ceil(w * scale);
-    const rh = Math.ceil(h * scale);
-    this.renderer.setSize(rw, rh, false);
-    this.target.setSize(rw, rh);
-    this.post.material.uniforms.texel.value.set(1 / rw, 1 / rh);
+    let ratio = Math.min(MAX_PIXEL_RATIO, window.devicePixelRatio || 1);
+    if (w * h * ratio * ratio > MAX_RENDER_PIXELS) ratio = Math.sqrt(MAX_RENDER_PIXELS / (w * h));
+    this.renderer.setPixelRatio(ratio);
+    this.renderer.setSize(w, h, false);
     this.rig.aspect = w / h;
     this.rig.update();
   }
 
+  /**
+   * The park is an island: grass on top, a sandy beach and steep sandy sides down into the water all around,
+   * and a paved square in front of the gate with the stairs down to the underground passage guests come from.
+   */
   private buildGround(): void {
-    const outer = new THREE.Mesh(new THREE.PlaneGeometry(600, 600), mat(0x55924c));
-    outer.rotation.x = -Math.PI / 2;
-    outer.position.set(GRID_SIZE / 2, -0.02, GRID_SIZE / 2);
-    outer.receiveShadow = true;
-    this.scene.add(outer);
+    const G = GRID_SIZE;
+    // The sea, with a hole under the gate square: the stairwell there goes below the water level and must not show
+    // a water surface inside. Shape coordinates are world x and −z, so the texture tiles in world units.
+    const sea = new THREE.Shape([
+      new THREE.Vector2(-600, 600),
+      new THREE.Vector2(-600, -700),
+      new THREE.Vector2(700, -700),
+      new THREE.Vector2(700, 600),
+    ]);
+    const half = SQUARE_W / 2 + BEACH;
+    sea.holes.push(
+      new THREE.Path([
+        new THREE.Vector2(LANE_X - half, -GATE_Z),
+        new THREE.Vector2(LANE_X + half, -GATE_Z),
+        new THREE.Vector2(LANE_X + half, -(SQUARE_END_Z + BEACH)),
+        new THREE.Vector2(LANE_X - half, -(SQUARE_END_Z + BEACH)),
+      ]),
+    );
+    const water = new THREE.Mesh(
+      new THREE.ShapeGeometry(sea),
+      nightLit(new THREE.MeshToonMaterial({ map: this.waterTex, gradientMap: mat(0).gradientMap })),
+    );
+    water.rotation.x = -Math.PI / 2;
+    water.position.set(0, WATER_Y, 0);
+    water.receiveShadow = true;
+    this.scene.add(water);
+
+    const sand = mat(0xe6cf98);
+    const block = (w: number, d: number, top: number, x: number, z: number, m: THREE.Material) => {
+      const b = new THREE.Mesh(new THREE.BoxGeometry(w, top - ISLAND_BOTTOM, d), m);
+      b.position.set(x, (top + ISLAND_BOTTOM) / 2, z);
+      b.receiveShadow = true;
+      this.scene.add(b);
+      return b;
+    };
+    // Beach: a sandy rim around the grass, and the island's sides down into the water.
+    block(G + 2 * BEACH, G + 2 * BEACH, -0.004, G / 2, G / 2, sand);
+    this.buildSquare(sand);
 
     const ground = new THREE.Mesh(new THREE.PlaneGeometry(GRID_SIZE, GRID_SIZE), this.groundMat);
     ground.rotation.x = -Math.PI / 2;
@@ -350,20 +477,19 @@ export class ParkView {
     this.scene.add(ground);
 
     // Wooden fence around the park with a gap for the gate.
-    const G = GRID_SIZE;
-    const rail = mat(0x8a5a35);
-    const post = mat(0x6b4428);
+    const rail = wood(0xb27a46);
+    const post = wood(0x9a6638);
     const fence = (x1: number, z1: number, x2: number, z2: number) => {
       const len = Math.hypot(x2 - x1, z2 - z1);
       const horizontal = z1 === z2;
       for (const y of [0.14, 0.3]) {
-        const m = new THREE.Mesh(new THREE.BoxGeometry(horizontal ? len : 0.05, 0.05, horizontal ? 0.05 : len), rail);
+        const m = new THREE.Mesh(new RoundedBoxGeometry(horizontal ? len : 0.055, 0.055, horizontal ? 0.055 : len, 2, 0.022), rail);
         m.position.set((x1 + x2) / 2, y, (z1 + z2) / 2);
         m.castShadow = true;
         this.scene.add(m);
       }
       const count = Math.floor(len) + 1;
-      const posts = new THREE.InstancedMesh(new THREE.BoxGeometry(0.08, 0.4, 0.08), post, count);
+      const posts = new THREE.InstancedMesh(new THREE.CapsuleGeometry(0.045, 0.34, 4, 12), post, count);
       for (let i = 0; i < count; i++) {
         const k = i / Math.max(1, count - 1);
         this.m4.makeTranslation(x1 + (x2 - x1) * k, 0.2, z1 + (z2 - z1) * k);
@@ -379,10 +505,88 @@ export class ParkView {
     fence(ENTRANCE_X + 2, G, G, G);
   }
 
+  /**
+   * The square in front of the gate, with the same beach width all round, and the stairs down to the underground
+   * passage guests come from: steps, concrete walls, railings on three sides, the dark tunnel mouth and a sign.
+   * The sand and the paving are built as frames around the stairwell so it is a real hole.
+   */
+  private buildSquare(sand: THREE.Material): void {
+    const hx0 = LANE_X - STAIR_HALF_W;
+    const hx1 = LANE_X + STAIR_HALF_W;
+    const hole = { x0: hx0, x1: hx1, z0: STAIR_TOP_Z, z1: STAIR_BOTTOM_Z };
+    // Four boxes around the hole fill the rectangle (x0..x1, z0..z1) between heights y0 and y1.
+    const frame = (x0: number, x1: number, z0: number, z1: number, y0: number, y1: number, m: (w: number, d: number) => THREE.Material) => {
+      const piece = (a: number, b: number, c: number, d: number) => {
+        if (b - a < 1e-3 || d - c < 1e-3) return;
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(b - a, y1 - y0, d - c), m(b - a, d - c));
+        mesh.position.set((a + b) / 2, (y0 + y1) / 2, (c + d) / 2);
+        mesh.receiveShadow = true;
+        this.scene.add(mesh);
+      };
+      piece(x0, x1, z0, hole.z0); // towards the gate
+      piece(x0, x1, hole.z1, z1); // beyond the stairs (over the tunnel)
+      piece(x0, hole.x0, hole.z0, hole.z1);
+      piece(hole.x1, x1, hole.z0, hole.z1);
+    };
+    const half = SQUARE_W / 2;
+    // Beach: BEACH wide on the left, right and far side, like around the island.
+    frame(LANE_X - half - BEACH, LANE_X + half + BEACH, GATE_Z, SQUARE_END_Z + BEACH, ISLAND_BOTTOM, -0.004, () => sand);
+    const paving = (w: number, d: number) => nightLit(new THREE.MeshToonMaterial({ map: makePathTexture(w, d), gradientMap: mat(0).gradientMap }));
+    frame(LANE_X - half, LANE_X + half, GATE_Z, SQUARE_END_Z, 0, 0.04, paving);
+
+    const D = STAIR_DEPTH;
+    const concrete = mat(0x9a968c);
+    const part = (w: number, h: number, d: number, m: THREE.Material, x: number, y: number, z: number) => {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m);
+      mesh.position.set(x, y, z);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.scene.add(mesh);
+      return mesh;
+    };
+    // Steps from the top edge down to the foot of the stairs.
+    const steps = 8;
+    const run = (STAIR_BOTTOM_Z - STAIR_TOP_Z) / steps;
+    for (let k = 0; k < steps; k++) {
+      const top = -((k + 0.5) / steps) * D;
+      part(hx1 - hx0, top + D + 0.05, run, k % 2 ? mat(0xb3aea3) : concrete, LANE_X, (top - D - 0.05) / 2, STAIR_TOP_Z + (k + 0.5) * run);
+    }
+    // Walls lining the stairwell, and the tunnel mouth at its far end.
+    const wall = 0.05;
+    for (const x of [hx0 + wall / 2, hx1 - wall / 2]) part(wall, D + 0.04, STAIR_BOTTOM_Z - STAIR_TOP_Z, concrete, x, (0.04 - D) / 2, (STAIR_TOP_Z + STAIR_BOTTOM_Z) / 2);
+    part(hx1 - hx0, D + 0.04, wall, concrete, LANE_X, (0.04 - D) / 2, STAIR_BOTTOM_Z - wall / 2);
+    // Tunnel mouth: dark, almost the full depth, so guests walk into it upright.
+    const mouthH = D - 0.06;
+    part(hx1 - hx0 - 0.16, mouthH, 0.02, new THREE.MeshBasicMaterial({ color: 0x14181c }), LANE_X, -D + mouthH / 2, STAIR_BOTTOM_Z - wall - 0.011);
+    // Railings on the left, right and far side (the near side is open: guests come up towards the gate).
+    const metal = mat(0x56616b);
+    const railY = 0.42;
+    const len = STAIR_BOTTOM_Z - STAIR_TOP_Z;
+    for (const x of [hx0, hx1]) {
+      part(0.035, 0.035, len, metal, x, railY, (STAIR_TOP_Z + STAIR_BOTTOM_Z) / 2);
+      for (const z of [STAIR_TOP_Z, STAIR_TOP_Z + len / 2, STAIR_BOTTOM_Z]) part(0.04, railY, 0.04, metal, x, railY / 2 + 0.02, z);
+    }
+    part(hx1 - hx0, 0.035, 0.035, metal, LANE_X, railY, STAIR_BOTTOM_Z);
+    // Sign on a post at the top left corner (away from the camera, so it doesn't hide the stairs): a blue plate with
+    // a white "stairs" mark.
+    const sx = hx0 - 0.15;
+    const sz = STAIR_TOP_Z - 0.15;
+    part(0.05, 0.9, 0.05, metal, sx, 0.47, sz);
+    const plate = part(0.36, 0.26, 0.04, mat(0x39689e), sx, 0.95, sz);
+    plate.rotation.y = Math.PI / 4;
+    for (let k = 0; k < 3; k++) {
+      const s = part(0.07, 0.05 + k * 0.05, 0.045, mat(0xf3f0e4), 0, 0, 0);
+      plate.add(s);
+      s.position.set(-0.08 + k * 0.08, -0.06 + k * 0.025, 0);
+    }
+  }
+
   private buildGate(): void {
     const g = new THREE.Group();
     g.position.set(ENTRANCE_X + 0.5, 0, GRID_SIZE);
     this.scene.add(g);
+    // Cozy style: everything rounded and chunky.
+    const roundBox = (w: number, h: number, d: number) => new RoundedBoxGeometry(w, h, d, 3, Math.min(w, h, d) * 0.3);
     const part = (geo: THREE.BufferGeometry, color: number, x: number, y: number, z: number) => {
       const m = new THREE.Mesh(geo, mat(color));
       m.position.set(x, y, z);
@@ -390,21 +594,56 @@ export class ParkView {
       g.add(m);
       return m;
     };
-    for (const x of [-1.4, 1.4]) {
-      part(new THREE.BoxGeometry(0.4, 0.2, 0.4), 0xd8cfc0, x, 0.1, 0);
-      part(new THREE.BoxGeometry(0.3, 2.2, 0.3), 0xc0392b, x, 1.2, 0);
-      part(new THREE.ConeGeometry(0.3, 0.5, 4), 0x2d6fb3, x, 2.55, 0).rotation.y = Math.PI / 4;
-      part(new THREE.BoxGeometry(0.06, 0.25, 0.02), 0xf1c40f, x, 2.95, 0);
+    // Two stone pillars with masonry bands and a lantern on top; a planter with a bush in front of each.
+    const STONE = 0xe2d6c0;
+    const STONE_DARK = 0xc2b49a;
+    const lamp = nightLit(new THREE.MeshToonMaterial({ color: 0xf2d27a, emissive: 0x6b5520, gradientMap: mat(0).gradientMap }));
+    for (const x of [-GATE_HALF, GATE_HALF]) {
+      part(roundBox(0.62, 0.18, 0.62), STONE_DARK, x, 0.09, 0);
+      part(roundBox(0.48, 2.0, 0.48), STONE, x, 1.18, 0);
+      for (const y of [0.75, 1.45]) part(roundBox(0.5, 0.04, 0.5), STONE_DARK, x, y, 0);
+      part(roundBox(0.6, 0.12, 0.6), STONE_DARK, x, 2.24, 0);
+      part(roundBox(0.06, 0.16, 0.06), 0x3b3a36, x, 2.38, 0);
+      const light = new THREE.Mesh(new THREE.SphereGeometry(0.13, 18, 12), lamp);
+      light.position.set(x, 2.58, 0);
+      g.add(light);
+      part(new THREE.ConeGeometry(0.19, 0.18, 18), 0x2f4a3a, x, 2.8, 0);
+      part(roundBox(0.44, 0.28, 0.44), 0xc98e57, x, 0.14, 0.62);
+      part(new THREE.SphereGeometry(0.25, 18, 12), 0x6cb86a, x, 0.44, 0.62);
     }
-    part(new THREE.BoxGeometry(3.2, 0.5, 0.25), 0xf1c40f, 0, 2.2, 0);
-    part(new THREE.BoxGeometry(3.3, 0.08, 0.3), 0xc0392b, 0, 2.48, 0);
-    part(new THREE.BoxGeometry(3.3, 0.08, 0.3), 0xc0392b, 0, 1.94, 0);
-    for (let i = 0; i < 7; i++) part(new THREE.BoxGeometry(0.12, 0.12, 0.27), i % 2 ? 0xc0392b : 0x2d6fb3, -1.2 + i * 0.4, 2.2, 0);
-    for (const side of [-1, 1] as const) this.buildBooth(side);
-    const road = new THREE.Mesh(new THREE.BoxGeometry(3, 0.04, 8), mat(0xc9b285));
-    road.position.set(ENTRANCE_X + 0.5, 0.02, GRID_SIZE + 4);
-    road.receiveShadow = true;
-    this.scene.add(road);
+    // Curved double arch between the pillars. The arches start at the pillars' inner faces, below the caps (so
+    // they never run into the lanterns), and each end sits in a gold collar on the stone.
+    const inner = GATE_HALF - 0.24;
+    const arc = (y0: number, rise: number, r: number) => {
+      const curve = new THREE.QuadraticBezierCurve3(
+        new THREE.Vector3(-inner, y0, 0),
+        new THREE.Vector3(0, y0 + rise * 2, 0),
+        new THREE.Vector3(inner, y0, 0),
+      );
+      part(new THREE.TubeGeometry(curve, 40, r, 14), 0x3f9aa0, 0, 0, 0);
+      for (const x of [-inner, inner]) {
+        part(new THREE.CylinderGeometry(r + 0.03, r + 0.03, 0.05, 18).rotateZ(Math.PI / 2), GOLD_TRIM, x + Math.sign(x) * -0.02, y0, 0);
+      }
+      return (x: number) => {
+        const k = (x + inner) / (2 * inner);
+        return y0 + rise * 2 * 2 * k * (1 - k);
+      };
+    };
+    arc(2.08, 0.78, 0.075);
+    const lower = arc(1.9, 0.62, 0.05);
+    // Name board hanging from the lower arch on two short chains; the name is painted on both faces.
+    const text = nightLit(new THREE.MeshToonMaterial({ map: makeSignTexture(t('park.name')), gradientMap: mat(0).gradientMap }));
+    const frame = mat(0x8a5a35);
+    const boardTop = 1.9;
+    const board = new THREE.Mesh(roundBox(SIGN_W, SIGN_H, 0.08), [frame, frame, frame, frame, text, text]);
+    board.position.set(0, boardTop - SIGN_H / 2, 0);
+    board.castShadow = true;
+    g.add(board);
+    for (const x of [-0.8, 0.8]) {
+      const h = lower(x) - boardTop;
+      part(roundBox(0.025, h, 0.025), 0x3b3a36, x, boardTop + h / 2, 0);
+    }
+    this.buildBooth(BOOTH_SIDE);
   }
 
   /** Ticket booth beside the road, window facing the lane; the cashier is drawn by Crowd. */
@@ -414,26 +653,29 @@ export class ParkView {
     g.rotation.y = side > 0 ? -Math.PI / 2 : Math.PI / 2; // local +z = towards the lane
     this.scene.add(g);
     const part = (w: number, h: number, d: number, color: number, x: number, y: number, z: number) => {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(color));
+      const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 3, Math.min(w, h, d) * 0.3), color === white ? wood(color) : mat(color));
       m.position.set(x, y + h / 2, z);
       m.castShadow = true;
       m.receiveShadow = true;
       g.add(m);
       return m;
     };
-    const red = 0xc0392b;
-    const white = 0xfaf6ee;
+    const red = 0xe05a4a;
+    const white = 0xfff0dc;
+    // Side walls span the full depth; everything between them is exactly as wide as the gap (0.68), so no two faces
+    // lie in the same plane (that flickers as red/white triangles).
+    const inner = 0.68;
     part(0.8, 0.05, 0.7, 0x9a8f80, 0, 0, 0);
-    part(0.8, 0.9, 0.06, white, 0, 0.05, -0.32); // back wall
+    part(inner, 0.9, 0.06, white, 0, 0.05, -0.32); // back wall
     part(0.06, 0.9, 0.7, white, -0.37, 0.05, 0);
     part(0.06, 0.9, 0.7, white, 0.37, 0.05, 0);
-    part(0.8, 0.42, 0.08, red, 0, 0.05, 0.31); // counter under the window
-    part(0.84, 0.04, 0.16, 0xf1c40f, 0, 0.47, 0.33);
-    part(0.8, 0.14, 0.06, white, 0, 0.82, 0.32); // above the window
+    part(inner, 0.42, 0.08, red, 0, 0.05, 0.31); // counter under the window
+    part(0.84, 0.04, 0.16, 0xffc93c, 0, 0.47, 0.33);
+    part(inner, 0.14, 0.06, white, 0, 0.82, 0.32); // above the window
     for (let i = 0; i < 6; i++) {
       part(0.15, 0.05, 0.9, i % 2 ? white : red, -0.375 + i * 0.15, 0.96, 0.05).rotation.x = 0.12;
     }
-    part(0.5, 0.18, 0.04, 0xf1c40f, 0, 1.05, 0.4); // sign
+    part(0.5, 0.18, 0.04, 0xffc93c, 0, 1.05, 0.4); // sign
     part(0.18, 0.08, 0.02, red, 0, 1.1, 0.425); // ticket on the sign
   }
 
@@ -442,9 +684,30 @@ export class ParkView {
     let q = 0;
     let rails = 0;
     let posts = 0;
+    let curbs = 0;
     const w = this.world;
     const cells = w.cells;
+    // Openings of each queue line: tile → neighbor cells it is open towards.
+    const open = new Map<number, number[]>();
+    const link = (a: number, b: number) => {
+      if (!open.has(a)) open.set(a, []);
+      open.get(a)!.push(b);
+    };
+    for (const b of w.buildings.values()) {
+      const chain = w.queueChain(b);
+      if (!chain.length || cells[chain[0]] !== QUEUE) continue;
+      const inside = w.neighbors(chain[0]).find((n) => w.owner[n] === b.id);
+      if (inside !== undefined) link(chain[0], inside);
+      for (let k = 0; k + 1 < chain.length; k++) {
+        link(chain[k], chain[k + 1]);
+        link(chain[k + 1], chain[k]);
+      }
+      const join = w.queueJoin(b);
+      if (join >= 0) link(chain[chain.length - 1], join);
+    }
     const rot = new THREE.Matrix4().makeRotationY(Math.PI / 2);
+    // The edge strip is 1 × 0.1; squeezed to 0.1 × 0.1 it fills an inner corner.
+    const cornerScale = new THREE.Matrix4().makeScale(0.1, 1, 1);
     for (let i = 0; i < cells.length; i++) {
       if (cells[i] !== PATH && cells[i] !== QUEUE) continue;
       const x = i % GRID_SIZE;
@@ -452,26 +715,51 @@ export class ParkView {
       this.m4.makeTranslation(x + 0.5, 0.025, y + 0.5);
       if (cells[i] === PATH) {
         this.paths.setMatrixAt(n++, this.m4);
+        // Edge lines on sides towards grass or a building — not towards other paths/queues or a door onto this cell.
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const nx = x + dx;
+          const ny = y + dy;
+          if (!w.inBounds(nx, ny)) {
+            if (i === w.entrance) continue; // the park gate
+          } else {
+            const c = cells[w.idx(nx, ny)];
+            if (c === PATH || c === QUEUE) continue;
+            if (c === BUILDING) {
+              const b = w.buildingAt(nx, ny)!;
+              const e = w.entranceAt(b.def, b.x, b.y, b.rot);
+              const ex = w.exitAt(b.def, b.x, b.y, b.rot);
+              if ((e && e.x === x && e.y === y) || (ex && ex.x === x && ex.y === y)) continue;
+            }
+          }
+          if (curbs >= MAX_CURBS) continue;
+          // Just on top of the tile (top at 0.05): painted, not raised.
+          this.m4.makeTranslation(x + 0.5 + dx * 0.45, 0.052, y + 0.5 + dy * 0.45);
+          if (dx !== 0) this.m4.multiply(rot);
+          this.curbs.setMatrixAt(curbs++, this.m4);
+        }
+        // Inner corners: where the path turns around a corner of grass, the edge lines of the two neighbouring cells
+        // stop short of each other; a small square at this cell's corner joins them.
+        for (const [dx, dy] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+          const walk = (cx: number, cy: number) => w.inBounds(cx, cy) && (cells[w.idx(cx, cy)] === PATH || cells[w.idx(cx, cy)] === QUEUE);
+          if (!walk(x + dx, y) || !walk(x, y + dy) || walk(x + dx, y + dy) || curbs >= MAX_CURBS) continue;
+          if (cells[w.idx(x + dx, y)] !== PATH || cells[w.idx(x, y + dy)] !== PATH) continue;
+          this.m4.makeTranslation(x + 0.5 + dx * 0.45, 0.052, y + 0.5 + dy * 0.45).multiply(cornerScale);
+          this.curbs.setMatrixAt(curbs++, this.m4);
+        }
         continue;
       }
       this.queues.setMatrixAt(q++, this.m4);
-      // Railings on every side except towards the next queue tile, the ride it leads into, and — at the ends of
-      // the line — the path guests join from.
-      const neighbors = w.neighbors(i);
-      const queueSides = neighbors.filter((nb) => cells[nb] === QUEUE).length;
+      // Railings on every side except the openings of the line: between its consecutive tiles, into the ride, and
+      // the one path cell where guests join. Queue tiles that belong to no line stay open towards other queue tiles.
+      const opens = open.get(i);
       for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
         const nx = x + dx;
         const ny = y + dy;
         let rail = true;
         if (w.inBounds(nx, ny)) {
-          const c = cells[w.idx(nx, ny)];
-          if (c === QUEUE) rail = false;
-          else if (c === PATH) rail = queueSides > 1;
-          else if (c === BUILDING) {
-            const b = w.buildingAt(nx, ny)!;
-            const e = w.entranceAt(b.def, b.x, b.y, b.rot);
-            rail = !(e && e.x === x && e.y === y);
-          }
+          const n = w.idx(nx, ny);
+          if (opens) rail = !opens.includes(n);
+          else rail = cells[n] !== QUEUE;
         }
         if (!rail || rails >= MAX_RAILS) continue;
         const ex = x + 0.5 + dx * 0.46;
@@ -493,8 +781,101 @@ export class ParkView {
     this.rails.instanceMatrix.needsUpdate = true;
     this.posts.count = posts;
     this.posts.instanceMatrix.needsUpdate = true;
+    this.curbs.count = curbs;
+    this.curbs.instanceMatrix.needsUpdate = true;
     // Bounds are cached for frustum culling: recompute them, or tiles added later outside the old bounds vanish.
-    for (const m of [this.paths, this.queues, this.rails, this.posts]) m.computeBoundingSphere();
+    for (const m of [this.paths, this.queues, this.rails, this.posts, this.curbs]) m.computeBoundingSphere();
+  }
+
+  /**
+   * Light for the time of day: bright warm-white sun by day, orange at dusk and dawn, dim blue moonlight at night.
+   * Glowing things (bulbs, windows, lamp heads) and the pools of lamp light get brighter as it gets dark.
+   */
+  private updateDaylight(): void {
+    const d = darkness(this.world.time);
+    if (d === this.shownDarkness) return;
+    this.shownDarkness = d;
+    const warm = 4 * d * (1 - d); // peaks halfway through dusk and dawn
+    this.sun.color.copy(DAY_SUN).lerp(MOON, d).lerp(DUSK_SUN, warm * 0.7);
+    this.sun.intensity = 2.2 + (0.5 - 2.2) * d;
+    this.hemi.intensity = 1.4 + (0.65 - 1.4) * d;
+    this.hemi.color.copy(DAY_SKY).lerp(NIGHT_SKY, d);
+    this.hemi.groundColor.copy(DAY_GROUND).lerp(NIGHT_GROUND, d);
+    (this.scene.background as THREE.Color).copy(DAY_BACKGROUND).lerp(NIGHT_BACKGROUND, d);
+    this.lampHeadMat.emissiveIntensity = 0.3 + 1.8 * d;
+    // Lamps and lit rides light their surroundings as it gets dark.
+    NIGHT_LIGHT.lampStrength.value = NIGHT_LIGHT_STRENGTH * Math.min(1, d / DARK);
+  }
+
+  private shownDarkness = -1;
+
+  /**
+   * Path lamps at the far corner of their cell, and the night light map: warm light around every lamp (and old lamp
+   * decorations), every ride (lit up at night: bulbs, signs) and, softer, every shop and toilet. Light falls off
+   * quickly with distance; where lights overlap the brighter one counts (no over-bright smears).
+   */
+  private rebuildLamps(): void {
+    const w = this.world;
+    let n = 0;
+    const T = LIGHT_TEXELS;
+    const size = GRID_SIZE * T;
+    const map = NIGHT_LIGHT.lampMap.value;
+    const data = map.image.data as Uint8Array;
+    const acc = new Float32Array(size * size * 3);
+    const tint = new THREE.Color();
+    const light = (cx: number, cz: number, radius: number, strength: number, color: number) => {
+      tint.setHex(color);
+      const r = radius * T;
+      const x0 = Math.max(0, Math.floor(cx * T - r));
+      const x1 = Math.min(size - 1, Math.ceil(cx * T + r));
+      const z0 = Math.max(0, Math.floor(cz * T - r));
+      const z1 = Math.min(size - 1, Math.ceil(cz * T + r));
+      for (let z = z0; z <= z1; z++) {
+        for (let x = x0; x <= x1; x++) {
+          const d = Math.hypot(x + 0.5 - cx * T, z + 0.5 - cz * T) / r;
+          // Bright near the light, fading fast: pools of light with darkness between them.
+          if (d >= 1) continue;
+          const k = strength * (1 - d) ** 3;
+          const o = (z * size + x) * 3;
+          acc[o] = Math.max(acc[o], k * tint.r);
+          acc[o + 1] = Math.max(acc[o + 1], k * tint.g);
+          acc[o + 2] = Math.max(acc[o + 2], k * tint.b);
+        }
+      }
+    };
+    for (let i = 0; i < w.lamps.length && n < 5_000; i++) {
+      if (!w.lamps[i]) continue;
+      const x = (i % GRID_SIZE) + 0.5 + LAMP_OFFSET;
+      const z = Math.floor(i / GRID_SIZE) + 0.5 + LAMP_OFFSET;
+      this.m4.makeTranslation(x, 0.05 + 0.39, z);
+      this.lampPoles.setMatrixAt(n, this.m4);
+      this.m4.makeTranslation(x, 0.05 + 0.84, z);
+      this.lampHeads.setMatrixAt(n, this.m4);
+      this.m4.makeTranslation(x, 0.05 + 0.94, z);
+      this.lampCaps.setMatrixAt(n, this.m4);
+      n++;
+      light(x, z, LAMP_LIGHT_RADIUS, 1, LAMP_LIGHT);
+    }
+    for (const b of w.buildings.values()) {
+      const f = footprint(b.def, b.rot);
+      const cx = b.x + f.w / 2;
+      const cz = b.y + f.h / 2;
+      if (b.def.id === 'lamp') light(cx, cz, LAMP_LIGHT_RADIUS, 1, LAMP_LIGHT);
+      else if (b.def.category === 'ride') light(cx, cz, Math.max(f.w, f.h) / 2 + RIDE_LIGHT_REACH, 1, RIDE_LIGHT[b.def.id] ?? LAMP_LIGHT);
+      else if (b.def.category === 'shop' || b.def.category === 'facility') light(cx, cz, Math.max(f.w, f.h) / 2 + 1, 0.55, LAMP_LIGHT);
+    }
+    for (let i = 0, o = 0; i < size * size; i++, o += 3) {
+      data[i * 4] = Math.min(255, Math.round(acc[o] * 255));
+      data[i * 4 + 1] = Math.min(255, Math.round(acc[o + 1] * 255));
+      data[i * 4 + 2] = Math.min(255, Math.round(acc[o + 2] * 255));
+      data[i * 4 + 3] = 255;
+    }
+    map.needsUpdate = true;
+    for (const m of [this.lampPoles, this.lampHeads, this.lampCaps]) {
+      m.count = n;
+      m.instanceMatrix.needsUpdate = true;
+      m.computeBoundingSphere();
+    }
   }
 
   /** Litter pieces, vomit puddles and bins (with spilled litter around full ones). */
@@ -509,6 +890,7 @@ export class ParkView {
     let litter = 0;
     let vomit = 0;
     let bins = 0;
+    let benches = 0;
     // Deterministic scatter so pieces don't jump around on every redraw.
     const hash = (i: number, k: number) => {
       const h = Math.sin(i * 12.9898 + k * 78.233) * 43758.5453;
@@ -523,7 +905,7 @@ export class ParkView {
       litter++;
     };
     for (let i = 0; i < w.cells.length; i++) {
-      if (!w.litter[i] && !w.vomit[i] && !w.bins[i]) continue;
+      if (!w.litter[i] && !w.vomit[i] && !w.bins[i] && !w.benches[i]) continue;
       const x = (i % GRID_SIZE) + 0.5;
       const z = Math.floor(i / GRID_SIZE) + 0.5;
       for (let k = 0; k < w.litter[i]; k++) piece(x + (hash(i, k) - 0.5) * 0.75, z + (hash(i, k + 1) - 0.5) * 0.75, i, k);
@@ -542,16 +924,69 @@ export class ParkView {
         bins++;
         if (w.binFill[i] >= BIN_CAPACITY) for (let k = 0; k < 4; k++) piece(bx + (hash(i, 20 + k) - 0.5) * 0.4, bz + (hash(i, 30 + k) - 0.5) * 0.4, i, 40 + k);
       }
+      if (w.benches[i]) {
+        // Bench along the left side of the cell (bins stand at the right), facing the middle of the path.
+        const bx = x + BENCH_OFFSET;
+        this.m4.makeTranslation(bx, 0.11, z);
+        this.benchLegs.setMatrixAt(benches, this.m4);
+        this.m4.makeTranslation(bx, BENCH_SEAT_Y - 0.0175, z);
+        this.benchSeats.setMatrixAt(benches, this.m4);
+        this.m4.makeTranslation(bx - 0.085, BENCH_SEAT_Y + 0.065, z);
+        this.benchBacks.setMatrixAt(benches, this.m4);
+        benches++;
+      }
     }
     this.litterMesh.count = litter;
     this.vomitMesh.count = vomit;
     this.binBodies.count = bins;
     this.binLids.count = bins;
-    for (const m of [this.litterMesh, this.vomitMesh, this.binBodies, this.binLids]) {
+    for (const m of [this.benchSeats, this.benchBacks, this.benchLegs]) m.count = benches;
+    for (const m of [this.litterMesh, this.vomitMesh, this.binBodies, this.binLids, this.benchSeats, this.benchBacks, this.benchLegs]) {
       m.instanceMatrix.needsUpdate = true;
       m.computeBoundingSphere();
     }
     if (this.litterMesh.instanceColor) this.litterMesh.instanceColor.needsUpdate = true;
+  }
+
+  /** Set after the first sync: from then on new models are new buildings (they get the pop animation). */
+  private modelsReady = false;
+  private readonly puffs: { group: THREE.Group; age: number }[] = [];
+  private readonly puffMat = new THREE.MeshBasicMaterial({ color: 0xfff6e6, transparent: true, opacity: 0.85, depthWrite: false });
+
+  /** A ring of soft dust balls around a new building's footprint; they swell, rise and fade (updatePuffs). */
+  private addPuff(x: number, z: number, size: number): void {
+    const group = new THREE.Group();
+    group.position.set(x, 0.1, z);
+    const n = 10 + Math.round(size * 2);
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      const ball = new THREE.Mesh(new THREE.SphereGeometry(0.12 + Math.random() * 0.08, 10, 8), this.puffMat);
+      ball.position.set(Math.cos(a) * size * 0.5, 0, Math.sin(a) * size * 0.5);
+      ball.userData.dir = new THREE.Vector3(Math.cos(a), 0.4 + Math.random() * 0.4, Math.sin(a));
+      group.add(ball);
+    }
+    this.scene.add(group);
+    this.puffs.push({ group, age: 0 });
+  }
+
+  private updatePuffs(dt: number): void {
+    for (let i = this.puffs.length - 1; i >= 0; i--) {
+      const p = this.puffs[i];
+      p.age += dt;
+      const k = p.age / 0.8;
+      if (k >= 1) {
+        this.scene.remove(p.group);
+        for (const c of p.group.children) (c as THREE.Mesh).geometry.dispose();
+        this.puffs.splice(i, 1);
+        continue;
+      }
+      for (const c of p.group.children) {
+        c.position.addScaledVector(c.userData.dir as THREE.Vector3, dt * 0.9);
+        c.scale.setScalar(1 + k * 1.2);
+      }
+      // All puffs share one material: fade by the youngest one's age is good enough.
+      this.puffMat.opacity = 0.85 * (1 - k);
+    }
   }
 
   private syncModels(): void {
@@ -561,6 +996,7 @@ export class ParkView {
       this.scene.remove(p.pivot);
       if (p.arrow) this.scene.remove(p.arrow);
       if (p.exitArrow) this.scene.remove(p.exitArrow);
+      p.badge?.remove();
       disposeModel(m);
       this.models.delete(id);
       this.placed.delete(id);
@@ -577,10 +1013,17 @@ export class ParkView {
         if (arrow) this.scene.add(arrow);
         const exitArrow = b.def.exit ? new THREE.Mesh(ARROW_GEOMETRY, ARROW_OK) : null;
         if (exitArrow) this.scene.add(exitArrow);
+        const top = b.def.category === 'ride' ? new THREE.Box3().setFromObject(m.object).max.y : -1;
         const f0 = footprint(b.def, b.rot);
         pivot.position.set(b.x + f0.w / 2, 0, b.y + f0.h / 2);
         pivot.rotation.y = -b.rot * (Math.PI / 2);
-        p = { pivot, arrow, exitArrow, goal: pivot.position.clone(), goalRot: pivot.rotation.y, lift: 0, liftVel: 0, liftGoal: 0 };
+        // Buildings that appear after the park has loaded were just built: they pop up with a puff of dust.
+        const pop = this.modelsReady ? 0 : 1;
+        if (!pop) {
+          pivot.scale.setScalar(0.01);
+          this.addPuff(pivot.position.x, pivot.position.z, Math.max(f0.w, f0.h));
+        }
+        p = { pivot, arrow, exitArrow, top, badge: null, goal: pivot.position.clone(), goalRot: pivot.rotation.y, pop, lift: 0, liftVel: 0, liftGoal: 0 };
         this.models.set(b.id, m);
         this.placed.set(b.id, p);
       }
@@ -595,7 +1038,7 @@ export class ParkView {
       const rect = { x: at.x, y: at.y, w: f.w, h: f.h };
       if (p.arrow) {
         const e = this.world.entranceAt(b.def, at.x, at.y, at.rot)!;
-        const ok = this.walkable(e.x, e.y);
+        const ok = this.world.entranceWorks(b.def, e.x, e.y);
         this.placeArrow(p.arrow, e.x, e.y, rect, ok);
         // Broken entrances are always marked; working ones only while building.
         p.arrow.visible = !ok || this.buildMode || !!moving;
@@ -618,7 +1061,7 @@ export class ParkView {
     const f = this.gridFocus.x < -100 ? new THREE.Vector2(this.rig.target.x, this.rig.target.z) : this.gridFocus;
     u.center.value.lerp(f, 1 - Math.exp(-dt * 18));
     u.radius.value = this.gridRadius;
-    u.lineWidth.value = (this.rig.viewSize / this.target.height) * 0.75;
+    u.lineWidth.value = (this.rig.viewSize / this.renderer.domElement.height) * 1.5;
   }
 
   /** Eases buildings to their goals: follows the finger, flies back, bounces when lifted and dropped. */
@@ -626,6 +1069,14 @@ export class ParkView {
     const k = 1 - Math.exp(-dt * 20);
     for (const [id, p] of this.placed) {
       const pos = p.pivot.position;
+      if (p.pop < 1) {
+        // Springy pop: overshoots a little and settles (easeOutBack).
+        p.pop = Math.min(1, p.pop + dt * 2.2);
+        const c = 2.2;
+        const x = p.pop - 1;
+        p.pivot.scale.setScalar(Math.max(0.01, 1 + (c + 1) * x * x * x + c * x * x));
+        p.pivot.updateMatrixWorld(true);
+      }
       const settled =
         Math.abs(pos.x - p.goal.x) < 1e-3 && Math.abs(pos.z - p.goal.z) < 1e-3 &&
         Math.abs(p.pivot.rotation.y - p.goalRot) < 1e-3 && Math.abs(p.lift - p.liftGoal) < 1e-3 && Math.abs(p.liftVel) < 1e-3 &&
@@ -692,6 +1143,135 @@ export class ParkView {
     }
   }
 
+  /**
+   * A 🔧 badge hangs over every broken ride: red and pulsing while it waits for a mechanic, yellow with a progress
+   * bar while a mechanic repairs it.
+   */
+  private updateBadges(): void {
+    const w = this.container.clientWidth;
+    const h = this.container.clientHeight;
+    for (const [id, p] of this.placed) {
+      if (p.top < 0) continue;
+      const broken = this.world.buildings.get(id)?.phase === 'broken';
+      if (!broken) {
+        if (p.badge) p.badge.hidden = true;
+        continue;
+      }
+      if (!p.badge) {
+        p.badge = document.createElement('div');
+        p.badge.className = 'ride-badge';
+        p.badge.innerHTML = '<span class="ride-badge-icon">🔧</span><i class="ride-badge-bar"><b></b></i>';
+        this.popupLayer.appendChild(p.badge);
+      }
+      const mech = this.sim.workers.find((m) => m.kind === 'mechanic' && m.job === id && m.work > 0);
+      p.badge.hidden = false;
+      p.badge.classList.toggle('repairing', !!mech);
+      if (mech) (p.badge.querySelector('b') as HTMLElement).style.width = `${Math.round((1 - mech.work / REPAIR_TIME) * 100)}%`;
+      this.badgePos.set(p.pivot.position.x, p.top + p.lift + 0.3, p.pivot.position.z).project(this.rig.camera);
+      const x = Math.round(((this.badgePos.x + 1) / 2) * w);
+      const y = Math.round(((1 - this.badgePos.y) / 2) * h);
+      p.badge.style.transform = `translate(${x}px, ${y}px) translate(-50%, -100%)`;
+    }
+  }
+
+  private readonly badgePos = new THREE.Vector3();
+
+  // ---------- selected guest: marker over the head, camera follow, picking by tap ----------
+
+  /** Guest shown in the guest window (a marker hangs over them), or null; `followGuest` = the camera follows. */
+  selectedGuest: number | null = null;
+  followGuest = false;
+  private marker: HTMLElement | null = null;
+
+  private updateGuestMarker(dt: number, time: number): void {
+    const g = this.selectedGuest !== null ? this.sim.guest(this.selectedGuest) : undefined;
+    const visible = !!g && this.crowd.headOf(g, time, this.headPos);
+    if (!this.marker) {
+      this.marker = document.createElement('div');
+      this.marker.className = 'guest-marker';
+      this.marker.textContent = '▼';
+      this.popupLayer.appendChild(this.marker);
+    }
+    this.marker.hidden = !visible;
+    if (!g || !visible) return;
+    if (this.followGuest) {
+      // Ease the camera towards the guest.
+      const k = 1 - Math.exp(-dt * 6);
+      this.rig.target.x += (this.headPos.x - this.rig.target.x) * k;
+      this.rig.target.z += (this.headPos.z - this.rig.target.z) * k;
+    }
+    this.headPos.y += 0.12 + Math.abs(Math.sin(time * 4)) * 0.08;
+    this.headPos.project(this.rig.camera);
+    const x = Math.round(((this.headPos.x + 1) / 2) * this.container.clientWidth);
+    const y = Math.round(((1 - this.headPos.y) / 2) * this.container.clientHeight);
+    this.marker.style.transform = `translate(${x}px, ${y}px) translate(-50%, -100%)`;
+  }
+
+  /** The guest drawn nearest to a screen point (within a finger's reach), or null. */
+  pickGuest(clientX: number, clientY: number): Guest | null {
+    const rect = this.container.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const w = this.container.clientWidth;
+    const h = this.container.clientHeight;
+    const time = this.lastTime;
+    let best: Guest | null = null;
+    let bestD = PICK_RADIUS * PICK_RADIUS;
+    const p = new THREE.Vector3();
+    for (const g of this.sim.guests) {
+      if (g.state === 'departing' || g.state === 'gone' || !this.crowd.headOf(g, time, p)) continue;
+      // Aim at the middle of the body: between the head point and the feet.
+      p.y *= 0.55;
+      p.project(this.rig.camera);
+      const dx = ((p.x + 1) / 2) * w - px;
+      const dy = ((1 - p.y) / 2) * h - py;
+      const d = dx * dx + dy * dy;
+      if (d < bestD) {
+        bestD = d;
+        best = g;
+      }
+    }
+    return best;
+  }
+
+  /** Emote bubbles over guests' heads: pop up, follow the guest, fade out. */
+  private readonly emoteBubbles: { el: HTMLElement; guest: number; age: number }[] = [];
+  private readonly headPos = new THREE.Vector3();
+
+  private addEmote(guest: number, emote: Emote): void {
+    // A guest shows one bubble at a time; too many at once would hide the park.
+    const same = this.emoteBubbles.findIndex((b) => b.guest === guest);
+    if (same >= 0) this.emoteBubbles.splice(same, 1)[0].el.remove();
+    if (this.emoteBubbles.length >= MAX_EMOTES) this.emoteBubbles.shift()!.el.remove();
+    const el = document.createElement('div');
+    el.className = `emote emote-${EMOTE_MOOD[emote]}`;
+    el.textContent = EMOTE_ICON[emote];
+    this.popupLayer.appendChild(el);
+    this.emoteBubbles.push({ el, guest, age: 0 });
+  }
+
+  private updateEmotes(dt: number, time: number): void {
+    const w = this.container.clientWidth;
+    const h = this.container.clientHeight;
+    for (let i = this.emoteBubbles.length - 1; i >= 0; i--) {
+      const b = this.emoteBubbles[i];
+      b.age += dt;
+      const g = this.sim.guest(b.guest);
+      if (b.age > EMOTE_LIFE || !g || !this.crowd.headOf(g, time, this.headPos)) {
+        b.el.remove();
+        this.emoteBubbles.splice(i, 1);
+        continue;
+      }
+      this.headPos.project(this.rig.camera);
+      const x = Math.round(((this.headPos.x + 1) / 2) * w);
+      const y = Math.round(((1 - this.headPos.y) / 2) * h);
+      // Pop in with a small overshoot, fade out at the end.
+      const s = b.age < 0.15 ? 0.4 + (b.age / 0.15) * 0.75 : b.age < 0.25 ? 1.15 - ((b.age - 0.15) / 0.1) * 0.15 : 1;
+      b.el.style.transform = `translate(${x}px, ${y - b.age * 6}px) translate(-50%, -100%) scale(${s.toFixed(2)})`;
+      b.el.style.opacity = String(Math.min(1, (EMOTE_LIFE - b.age) * 3));
+    }
+  }
+
   private addPopup(x: number, z: number, amount: number): void {
     if (this.popups.length > 40) this.popups.shift()?.el.remove();
     const el = document.createElement('div');
@@ -722,31 +1302,73 @@ export class ParkView {
   }
 }
 
-/** Grass: checkerboard cells with pixel speckles. */
+/** Seeded random for textures: the same picture every time. */
+function seeded(seed: number): () => number {
+  return () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+}
+
+/**
+ * Grass, painted: a juicy but soft green tile (4×4 cells) with gentle light/dark patches, fine little tufts and a few
+ * tiny flowers; repeated over the island. No cell pattern — the build grid draws cells when needed.
+ */
 function makeGroundTexture(): THREE.Texture {
-  const T = GROUND_TEXELS;
-  const size = GRID_SIZE * T;
+  const size = GRASS_TILE_PX;
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = size;
   const ctx = canvas.getContext('2d')!;
-  const img = ctx.createImageData(size, size);
-  let seed = 12345;
-  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      let [r, g, b] = (Math.floor(x / T) + Math.floor(y / T)) % 2 ? [118, 190, 96] : [111, 183, 90];
-      const n = rnd();
-      if (n < 0.08) [r, g, b] = [r + 18, g + 16, b + 8];
-      else if (n < 0.14) [r, g, b] = [r - 16, g - 18, b - 10];
-      const i = (y * size + x) * 4;
-      img.data[i] = r;
-      img.data[i + 1] = g;
-      img.data[i + 2] = b;
-      img.data[i + 3] = 255;
-    }
+  const rnd = seeded(12345);
+  ctx.fillStyle = '#7fb24f';
+  ctx.fillRect(0, 0, size, size);
+  // Soft patches, drawn wrapped around the edges so the tile repeats without seams.
+  const wrapped = (x: number, y: number, r: number, draw: (x: number, y: number) => void) => {
+    for (const dx of [-size, 0, size]) for (const dy of [-size, 0, size]) if (x + dx > -r && x + dx < size + r && y + dy > -r && y + dy < size + r) draw(x + dx, y + dy);
+  };
+  for (let i = 0; i < 60; i++) {
+    const x = rnd() * size;
+    const y = rnd() * size;
+    const r = 40 + rnd() * 90;
+    const light = rnd() < 0.5;
+    wrapped(x, y, r, (cx, cy) => {
+      const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+      g.addColorStop(0, light ? 'rgba(150, 196, 96, 0.16)' : 'rgba(98, 146, 62, 0.14)');
+      g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+    });
   }
-  ctx.putImageData(img, 0, 0);
-  return pixelTexture(canvas);
+  // Fine tufts: short curved blades, darker and lighter.
+  ctx.lineCap = 'round';
+  ctx.lineWidth = 1.2;
+  for (let i = 0; i < 9000; i++) {
+    const x = rnd() * size;
+    const y = rnd() * size;
+    const h = 3 + rnd() * 4;
+    ctx.strokeStyle = rnd() < 0.55 ? 'rgba(96, 140, 60, 0.28)' : 'rgba(166, 204, 108, 0.28)';
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(x + (rnd() - 0.5) * 3, y - h * 0.6, x + (rnd() - 0.5) * 4, y - h);
+    ctx.stroke();
+  }
+  // A few tiny flowers.
+  const flowers = ['#fff7e6', '#ffe27a', '#ffb3c7'];
+  for (let i = 0; i < 10; i++) {
+    const x = 6 + rnd() * (size - 12);
+    const y = 6 + rnd() * (size - 12);
+    ctx.fillStyle = flowers[Math.floor(rnd() * flowers.length)];
+    for (const [dx, dy] of [[0, -2.2], [2.2, 0], [0, 2.2], [-2.2, 0]]) {
+      ctx.beginPath();
+      ctx.arc(x + dx, y + dy, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#f2b33d';
+    ctx.beginPath();
+    ctx.arc(x, y, 1.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const tex = paintedTexture(canvas);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(GRID_SIZE / GRASS_TILE, GRID_SIZE / GRASS_TILE);
+  return tex;
 }
 
 /** Build grid: thin light cell lines with brighter corner dots, fading out around a focus point. */
@@ -785,79 +1407,164 @@ function gridMaterial(): THREE.ShaderMaterial {
   });
 }
 
-/** Queue tile: blue-grey paving with a darker border, so lines stand out from paths. */
+/**
+ * Queue tile: light grey-blue square paving (cool, so lines stand out from the warm cobbled paths), with soft
+ * rounded edges on every slab and a light top highlight.
+ */
 function makeQueueTexture(): THREE.Texture {
-  const S = 16;
+  const S = 128;
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = S;
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#a9b8c8';
+  const rnd = seeded(99);
+  ctx.fillStyle = '#9ea9b4';
   ctx.fillRect(0, 0, S, S);
-  ctx.fillStyle = '#bccad8';
-  for (let i = 0; i < 12; i++) ctx.fillRect((i * 5) % S, (i * 9) % S, 1, 1);
-  ctx.fillStyle = '#8496aa';
-  ctx.fillRect(0, 0, S, 1);
-  ctx.fillRect(0, 0, 1, S);
-  ctx.fillRect(0, 8, S, 1);
-  return pixelTexture(canvas);
+  const n = 2;
+  const t = S / n;
+  const tones = ['#d9e0e6', '#d2dae1', '#dfe5ea', '#cdd6de'];
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      const x = i * t + 3;
+      const y = j * t + 3;
+      ctx.fillStyle = 'rgba(80, 95, 110, 0.3)';
+      ctx.beginPath();
+      ctx.roundRect(x + 1, y + 2, t - 6, t - 6, 8);
+      ctx.fill();
+      ctx.fillStyle = tones[Math.floor(rnd() * tones.length)];
+      ctx.beginPath();
+      ctx.roundRect(x, y, t - 6, t - 6, 8);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+      ctx.beginPath();
+      ctx.roundRect(x + 5, y + 4, t - 16, 4, 2);
+      ctx.fill();
+    }
+  }
+  return paintedTexture(canvas);
 }
 
-/** Path tile: sandy paving stones in a brick pattern. */
-function makePathTexture(): THREE.Texture {
-  const S = 16;
+/** The park's name on the hanging gate sign: dark teal letters on cream inside a wooden frame, a wave line below. */
+function makeSignTexture(name: string): THREE.Texture {
+  const W = 512;
+  const H = Math.round((W * SIGN_H) / SIGN_W);
   const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = S;
+  canvas.width = W;
+  canvas.height = H;
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#d9c49a';
-  ctx.fillRect(0, 0, S, S);
-  ctx.fillStyle = '#e6d4ad';
-  for (let i = 0; i < 14; i++) ctx.fillRect((i * 7) % S, (i * 11) % S, 1, 1);
-  ctx.fillStyle = '#b39c72';
-  for (const y of [0, 8]) ctx.fillRect(0, y, S, 1);
-  ctx.fillRect(0, 0, 1, 8);
-  ctx.fillRect(8, 8, 1, 8);
-  return pixelTexture(canvas);
-}
-
-function pixelTexture(canvas: HTMLCanvasElement): THREE.Texture {
+  ctx.fillStyle = '#8a5a35';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#efe6cc';
+  ctx.fillRect(10, 10, W - 20, H - 20);
+  ctx.fillStyle = '#2c5a60';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  let size = 64;
+  do ctx.font = `900 ${size--}px "Arial Black", Impact, system-ui, sans-serif`;
+  while (ctx.measureText(name).width > W - 60 && size > 20);
+  ctx.fillText(name, W / 2, H / 2 - 6);
+  // A small wave under the name: it's an island.
+  ctx.strokeStyle = '#5b8ea6';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  for (let x = 120; x <= W - 120; x += 4) {
+    const y = H - 24 + Math.sin((x - 120) / 14) * 4;
+    if (x === 120) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.magFilter = THREE.NearestFilter;
-  tex.minFilter = THREE.NearestFilter;
-  tex.generateMipmaps = false;
+  tex.anisotropy = 4;
   return tex;
 }
 
-function outlineMaterial(target: THREE.WebGLRenderTarget): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
-    uniforms: {
-      tColor: { value: target.texture },
-      tDepth: { value: target.depthTexture },
-      texel: { value: new THREE.Vector2(1, 1) },
-      threshold: { value: 0.001 },
-    },
-    vertexShader: /* glsl */ `
-      varying vec2 vUv;
-      void main() {
-        vUv = uv;
-        gl_Position = vec4(position.xy, 0.0, 1.0);
-      }`,
-    fragmentShader: /* glsl */ `
-      uniform sampler2D tColor;
-      uniform sampler2D tDepth;
-      uniform vec2 texel;
-      uniform float threshold;
-      varying vec2 vUv;
-      float depthAt(vec2 o) { return texture2D(tDepth, vUv + o * texel).x; }
-      void main() {
-        vec4 c = texture2D(tColor, vUv);
-        float d = depthAt(vec2(0.0));
-        // This pixel is the silhouette edge of a nearer object if a neighbour is much farther away.
-        float far = max(max(depthAt(vec2(1.0, 0.0)), depthAt(vec2(-1.0, 0.0))),
-                        max(depthAt(vec2(0.0, 1.0)), depthAt(vec2(0.0, -1.0))));
-        float edge = step(threshold, far - d);
-        gl_FragColor = vec4(mix(c.rgb, c.rgb * 0.42, edge), 1.0);
-        #include <colorspace_fragment>
-      }`,
-  });
+/** Water: friendly blue with soft lighter ripples; tiled over the sea, scrolled slowly every frame. */
+function makeWaterTexture(): THREE.Texture {
+  const S = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = S;
+  const ctx = canvas.getContext('2d')!;
+  const rnd = seeded(4242);
+  ctx.fillStyle = '#58a9cc';
+  ctx.fillRect(0, 0, S, S);
+  for (let i = 0; i < 40; i++) {
+    const x = rnd() * S;
+    const y = rnd() * S;
+    const r = 10 + rnd() * 24;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, rnd() < 0.5 ? 'rgba(120, 196, 226, 0.4)' : 'rgba(64, 150, 192, 0.35)');
+    g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  ctx.strokeStyle = 'rgba(214, 240, 250, 0.4)';
+  ctx.lineWidth = 2;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 7; i++) {
+    const x = rnd() * S;
+    const y = rnd() * S;
+    const w = 8 + rnd() * 14;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(x + w / 2, y - 3, x + w, y);
+    ctx.stroke();
+  }
+  const tex = paintedTexture(canvas);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  // UVs are world units (the sea is a shape in world coordinates): one tile per 4 units.
+  tex.repeat.set(0.25, 0.25);
+  return tex;
 }
+
+/**
+ * Path tile: warm cobblestones — rounded stones with a light top edge and soft shadow, in sandy mortar. Stones line
+ * up across tile borders, so neighbouring tiles read as one street. `repeat` tiles it over a bigger surface.
+ */
+function makePathTexture(repeatX = 1, repeatY = 1): THREE.Texture {
+  const S = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = S;
+  const ctx = canvas.getContext('2d')!;
+  const rnd = seeded(7);
+  ctx.fillStyle = '#b49b77';
+  ctx.fillRect(0, 0, S, S);
+  const rows = 4;
+  const rh = S / rows;
+  const tones = ['#e6d2a8', '#dcc59a', '#eddcb6', '#d6bd91', '#e2c9a0'];
+  for (let r = 0; r < rows; r++) {
+    const offset = r % 2 ? rh / 2 : 0;
+    for (let c = -1; c < rows; c++) {
+      const x = c * rh + offset + 2;
+      const y = r * rh + 2;
+      const w = rh - 4;
+      const h = rh - 4;
+      ctx.fillStyle = 'rgba(90, 70, 45, 0.35)';
+      ctx.beginPath();
+      ctx.roundRect(x + 1, y + 2, w, h, 9);
+      ctx.fill();
+      ctx.fillStyle = tones[Math.floor(rnd() * tones.length)];
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, 9);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 248, 230, 0.45)';
+      ctx.beginPath();
+      ctx.roundRect(x + 4, y + 3, w - 8, 4, 2);
+      ctx.fill();
+    }
+  }
+  const tex = paintedTexture(canvas);
+  if (repeatX !== 1 || repeatY !== 1) {
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(repeatX, repeatY);
+  }
+  return tex;
+}
+
+/** Smooth painted texture: mipmapped and filtered (the game no longer uses pixel-art rendering). */
+function paintedTexture(canvas: HTMLCanvasElement): THREE.Texture {
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  return tex;
+}
+

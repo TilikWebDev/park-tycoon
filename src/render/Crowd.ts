@@ -1,3 +1,4 @@
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import * as THREE from 'three';
 import { footprint } from '../game/buildings';
 import { GRID_SIZE } from '../game/config';
@@ -6,15 +7,19 @@ import {
   ARRIVE_WALK,
   BOOTH_X,
   BOOTH_Z,
+  BOOTH_SIDE,
   boothSide,
   DEPART_TIME,
   GATE_Z,
   LANE_X,
   PAY_TIME,
   PAY_X,
-  ROAD_END_Z,
+  arrivalPath,
+  departurePath,
+  pathLength,
+  type Point3,
 } from '../game/gate';
-import { ENTER_TIME, EXIT_TIME, type Guest, type Simulation, type Worker } from '../game/Simulation';
+import { BENCH_OFFSET, BENCH_SEAT_Y, ENTER_TIME, EXIT_TIME, type Guest, type Simulation, type Worker } from '../game/Simulation';
 import type { Building, World } from '../game/World';
 import { toonMaterial, type Model } from './models';
 
@@ -31,9 +36,9 @@ const KID_HEAD = 1.22;
 type Limb = 'legL' | 'legR' | 'armL' | 'armR';
 /**
  * body: fixed to the body (limbs swing around their pivot); head: scaled around the neck; balloon: sways in the hand;
- * broom: held in the right hand, swept side to side.
+ * tool: held in the right hand (a janitor's broom swept side to side, a mechanic's wrench).
  */
-type Group = 'body' | 'head' | 'balloon' | 'broom';
+type Group = 'body' | 'head' | 'balloon' | 'tool';
 
 /** What a person looks like. Guests and workers both map to it. */
 interface Look {
@@ -48,8 +53,11 @@ interface Look {
   cap: number;
   /** 0 = none. */
   balloon: number;
-  /** Janitors carry a broom. */
-  broom?: boolean;
+  /** Janitors carry a broom, mechanics a wrench. */
+  tool?: 'broom' | 'wrench';
+  /** Park staff uniform: a vest over the shirt with a reflective stripe; the color tells the job. */
+  vest?: number;
+  stripe?: number;
 }
 
 interface PartDef {
@@ -68,35 +76,62 @@ const box = (w: number, h: number, d: number, ox = 0, oy = 0, oz = 0) => new THR
 const EYES = 0x1b1b1b;
 const STRING = 0xeeeeee;
 
+/** Rounded shapes for the cozy style: capsule, scaled ball, rounded box, hair cap (top part of a sphere). */
+const caps = (r: number, len: number, ox = 0, oy = 0, oz = 0) => new THREE.CapsuleGeometry(r, len, 4, 12).translate(ox, oy, oz);
+const sph = (r: number, ox = 0, oy = 0, oz = 0, sx = 1, sy = 1, sz = 1) =>
+  new THREE.SphereGeometry(r, 18, 12).scale(sx, sy, sz).translate(ox, oy, oz);
+const rb = (w: number, h: number, d: number, ox = 0, oy = 0, oz = 0, r = Math.min(w, h, d) * 0.3) =>
+  new RoundedBoxGeometry(w, h, d, 3, r).translate(ox, oy, oz);
+const hairCap = (r: number, cover: number, ox = 0, oy = 0, oz = 0) =>
+  new THREE.SphereGeometry(r, 18, 10, 0, Math.PI * 2, 0, Math.PI * cover).translate(ox, oy, oz);
+
+const CHEEKS = 0xff9aa2;
+const MOUTH = 0x8a3b3b;
+
 const PARTS: PartDef[] = [
-  // Legs and shoes swing from the hip.
-  { geo: box(0.07, 0.19, 0.08, 0, -0.095, 0), color: (l) => l.pants, group: 'body', at: [-0.05, HIP, 0], limb: 'legL' },
-  { geo: box(0.07, 0.19, 0.08, 0, -0.095, 0), color: (l) => l.pants, group: 'body', at: [0.05, HIP, 0], limb: 'legR' },
-  { geo: box(0.075, 0.035, 0.11, 0, -0.2025, 0.015), color: (l) => l.shoes, group: 'body', at: [-0.05, HIP, 0], limb: 'legL' },
-  { geo: box(0.075, 0.035, 0.11, 0, -0.2025, 0.015), color: (l) => l.shoes, group: 'body', at: [0.05, HIP, 0], limb: 'legR' },
-  // Torso with a waistband in the pants color.
-  { geo: box(0.2, 0.2, 0.12, 0, 0.1, 0), color: (l) => l.shirt, group: 'body', at: [0, HIP, 0] },
-  { geo: box(0.205, 0.03, 0.125, 0, 0.015, 0), color: (l) => l.pants, group: 'body', at: [0, HIP, 0] },
-  // Sleeves and hands swing from the shoulder.
-  { geo: box(0.055, 0.12, 0.065, 0, -0.06, 0), color: (l) => l.shirt, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL' },
-  { geo: box(0.055, 0.12, 0.065, 0, -0.06, 0), color: (l) => l.shirt, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR' },
-  { geo: box(0.045, 0.065, 0.05, 0, -0.1525, 0), color: (l) => l.skin, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL' },
-  { geo: box(0.045, 0.065, 0.05, 0, -0.1525, 0), color: (l) => l.skin, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR' },
-  // Head, eyes, hair styles and cap, scaled around the neck.
-  { geo: box(0.17, 0.17, 0.17, 0, 0.095, 0), color: (l) => l.skin, group: 'head', at: [0, NECK, 0] },
-  { geo: box(0.026, 0.036, 0.01, -0.042, 0.1, 0.087), color: () => EYES, group: 'head', at: [0, NECK, 0] },
-  { geo: box(0.026, 0.036, 0.01, 0.042, 0.1, 0.087), color: () => EYES, group: 'head', at: [0, NECK, 0] },
-  { geo: box(0.18, 0.045, 0.18, 0, 0.19, -0.005), color: (l) => l.hair, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle < 2 },
-  { geo: box(0.18, 0.1, 0.04, 0, 0.14, -0.075), color: (l) => l.hair, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle === 0 },
-  { geo: box(0.19, 0.24, 0.05, 0, 0.08, -0.08), color: (l) => l.hair, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle === 1 },
-  { geo: box(0.186, 0.055, 0.186, 0, 0.2, 0), color: (l) => l.cap, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle === 3 },
-  { geo: box(0.16, 0.016, 0.09, 0, 0.18, 0.125), color: (l) => l.cap, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle === 3 },
+  // Legs (capsules) and round shoes swing from the hip.
+  { geo: caps(0.036, 0.13, 0, -0.1, 0), color: (l) => l.pants, group: 'body', at: [-0.05, HIP, 0], limb: 'legL' },
+  { geo: caps(0.036, 0.13, 0, -0.1, 0), color: (l) => l.pants, group: 'body', at: [0.05, HIP, 0], limb: 'legR' },
+  { geo: sph(0.045, 0, -0.2, 0.018, 1, 0.6, 1.45), color: (l) => l.shoes, group: 'body', at: [-0.05, HIP, 0], limb: 'legL' },
+  { geo: sph(0.045, 0, -0.2, 0.018, 1, 0.6, 1.45), color: (l) => l.shoes, group: 'body', at: [0.05, HIP, 0], limb: 'legR' },
+  // Soft rounded torso with a waistband in the pants color.
+  { geo: rb(0.21, 0.21, 0.145, 0, 0.1, 0, 0.065), color: (l) => l.shirt, group: 'body', at: [0, HIP, 0] },
+  { geo: rb(0.216, 0.04, 0.152, 0, 0.02, 0, 0.018), color: (l) => l.pants, group: 'body', at: [0, HIP, 0] },
+  // Sleeves and round hands swing from the shoulder.
+  { geo: caps(0.032, 0.1, 0, -0.06, 0), color: (l) => l.shirt, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL' },
+  { geo: caps(0.032, 0.1, 0, -0.06, 0), color: (l) => l.shirt, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR' },
+  { geo: sph(0.03, 0, -0.15, 0), color: (l) => l.skin, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL' },
+  { geo: sph(0.03, 0, -0.15, 0), color: (l) => l.skin, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR' },
+  // Round head with a simple friendly face: oval eyes, pink cheeks, a small smile. Scaled around the neck.
+  { geo: sph(0.105, 0, 0.1, 0), color: (l) => l.skin, group: 'head', at: [0, NECK, 0] },
+  { geo: sph(0.016, -0.038, 0.115, 0.098, 1, 1.35, 0.6), color: () => EYES, group: 'head', at: [0, NECK, 0] },
+  { geo: sph(0.016, 0.038, 0.115, 0.098, 1, 1.35, 0.6), color: () => EYES, group: 'head', at: [0, NECK, 0] },
+  { geo: sph(0.017, -0.062, 0.078, 0.082, 1, 0.75, 0.5), color: () => CHEEKS, group: 'head', at: [0, NECK, 0] },
+  { geo: sph(0.017, 0.062, 0.078, 0.082, 1, 0.75, 0.5), color: () => CHEEKS, group: 'head', at: [0, NECK, 0] },
+  {
+    geo: new THREE.TorusGeometry(0.022, 0.006, 6, 10, Math.PI).rotateZ(Math.PI).translate(0, 0.074, 0.1),
+    color: () => MOUTH,
+    group: 'head',
+    at: [0, NECK, 0],
+  },
+  // Hair: a cap over the top and back (short), plus a long fall for long hair; baseball cap with a brim.
+  { geo: hairCap(0.112, 0.52, 0, 0.1, -0.01).rotateX(-0.35), color: (l) => l.hair, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle < 2 },
+  { geo: rb(0.2, 0.22, 0.07, 0, 0.07, -0.065, 0.035), color: (l) => l.hair, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle === 1 },
+  { geo: hairCap(0.114, 0.47, 0, 0.11, 0), color: (l) => l.cap, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle === 3 },
+  { geo: sph(0.09, 0, 0.16, 0.1, 1, 0.16, 0.85), color: (l) => l.cap, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle === 3 },
+  // Staff vest over the torso, with a reflective band across it.
+  { geo: rb(0.224, 0.175, 0.16, 0, 0.098, 0, 0.06), color: (l) => l.vest ?? 0, group: 'body', at: [0, HIP, 0], show: (l) => l.vest !== undefined },
+  { geo: rb(0.23, 0.032, 0.166, 0, 0.1, 0, 0.014), color: (l) => l.stripe ?? 0, group: 'body', at: [0, HIP, 0], show: (l) => l.vest !== undefined },
   // Janitor's broom in the right hand, leaning forward to the ground.
-  { geo: box(0.022, 0.48, 0.022, 0, -0.1, 0).rotateX(-0.5), color: () => 0x8b5a2b, group: 'broom', at: [0.13, SHOULDER - 0.15, 0.03], show: (l) => !!l.broom },
-  { geo: box(0.15, 0.05, 0.07, 0, -0.34, 0).rotateX(-0.5), color: () => 0xd9b44a, group: 'broom', at: [0.13, SHOULDER - 0.15, 0.03], show: (l) => !!l.broom },
+  { geo: box(0.022, 0.48, 0.022, 0, -0.1, 0).rotateX(-0.5), color: () => 0x8b5a2b, group: 'tool', at: [0.13, SHOULDER - 0.15, 0.03], show: (l) => l.tool === 'broom' },
+  { geo: box(0.15, 0.05, 0.07, 0, -0.34, 0).rotateX(-0.5), color: () => 0xd9b44a, group: 'tool', at: [0.13, SHOULDER - 0.15, 0.03], show: (l) => l.tool === 'broom' },
+  // Mechanic's wrench in the right hand (handle + open jaw), and a toolbox in the left.
+  { geo: box(0.025, 0.14, 0.025, 0, -0.22, 0.035), color: () => 0xb8c0c8, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR', show: (l) => l.tool === 'wrench' },
+  { geo: box(0.07, 0.035, 0.03, 0, -0.3, 0.035), color: () => 0xb8c0c8, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR', show: (l) => l.tool === 'wrench' },
+  { geo: box(0.06, 0.08, 0.14, 0, -0.2, 0), color: () => 0xd63c2f, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL', show: (l) => l.tool === 'wrench' },
   // Balloon on a string from the right hand.
   { geo: box(0.008, 0.5, 0.008, 0, 0.25, 0), color: () => STRING, group: 'balloon', at: [0.14, 0.25, 0.04], show: (l) => !!l.balloon },
-  { geo: new THREE.IcosahedronGeometry(0.1, 1).scale(1, 1.15, 1).translate(0, 0.6, 0), color: (l) => l.balloon, group: 'balloon', at: [0.14, 0.25, 0.04], show: (l) => !!l.balloon },
+  { geo: new THREE.SphereGeometry(0.1, 18, 14).scale(1, 1.15, 1).translate(0, 0.6, 0), color: (l) => l.balloon, group: 'balloon', at: [0.14, 0.25, 0.04], show: (l) => !!l.balloon },
 ];
 
 /** One person to draw: where, facing, and the swing of each limb (radians around the hip/shoulder, + = backwards). */
@@ -112,6 +147,12 @@ interface Pose {
 }
 
 const SKINS = [0xf5d0b0, 0xe8b48f, 0xc68c63, 0x9a6440];
+
+/** Park staff uniform (operators, vendors, cashiers); hired staff change the colors for their job. */
+const PARK_UNIFORM: Look = {
+  kid: false, shirt: 0xfaf6ee, pants: 0x22304a, skin: SKINS[0], hair: 0x2b1d14, shoes: 0x1b1b1b, hairStyle: 3,
+  cap: 0xc0392b, balloon: 0, vest: 0xc0392b, stripe: 0xf1c40f,
+};
 
 /**
  * Draws people as little pixel figures (instanced boxes per body part):
@@ -135,7 +176,8 @@ export class Crowd {
   private readonly pos = { x: 0, y: 0 };
   private readonly pose: Pose = { x: 0, y: 0, z: 0, yaw: 0, limbs: { legL: 0, legR: 0, armL: 0, armR: 0 }, bob: 0, sway: 0, visible: true };
   private readonly route = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
-  private readonly staffLook: Look = { kid: false, shirt: 0, pants: 0x2c3e50, skin: 0, hair: 0x2b1d14, shoes: 0x1b1b1b, hairStyle: 3, cap: 0xffffff, balloon: 0 };
+  /** Ride operators and vendors: the park uniform — white shirt, red vest with a yellow band, red cap. */
+  private readonly staffLook: Look = { ...PARK_UNIFORM, skin: 0, hair: 0x2b1d14 };
   private count = 0;
 
   constructor(
@@ -166,8 +208,8 @@ export class Crowd {
       if (!b || !model.staff) continue;
       model.staff.forEach((a, i) => this.draw(this.staffPose(b, a, i, time), this.lookOf(b, i)));
     }
-    for (const side of [-1, 1] as const) this.draw(this.cashierPose(side, time), this.cashierLook(side));
-    for (const w of this.sim.workers) this.draw(this.workerPose(w, time), this.janitor);
+    this.draw(this.cashierPose(BOOTH_SIDE, time), this.cashierLook(BOOTH_SIDE));
+    for (const w of this.sim.workers) this.draw(this.workerPose(w, time), w.kind === 'mechanic' ? this.mechanic : this.janitor);
     for (const { mesh } of this.parts) {
       mesh.count = this.count;
       mesh.instanceMatrix.needsUpdate = true;
@@ -190,7 +232,7 @@ export class Crowd {
       const [ax, ay, az] = def.at;
       if (def.group === 'head') this.local.makeScale(head, head, head).setPosition(ax, ay + p.bob, az);
       else if (def.group === 'balloon') this.local.makeRotationZ(p.sway).setPosition(ax, ay + p.bob, az);
-      else if (def.group === 'broom') this.local.makeRotationY(p.sway).setPosition(ax, ay + p.bob, az);
+      else if (def.group === 'tool') this.local.makeRotationY(p.sway).setPosition(ax, ay + p.bob, az);
       else this.local.makeRotationX(def.limb ? p.limbs[def.limb] : 0).setPosition(ax, ay + p.bob, az);
       this.out.multiplyMatrices(this.base, this.local);
       mesh.setMatrixAt(n, this.out);
@@ -215,6 +257,13 @@ export class Crowd {
 
   // ---------- guests ----------
 
+  /** Point just above the guest's head as drawn now, for the emote bubble; false if the guest isn't drawn. */
+  headOf(g: Guest, time: number, out: THREE.Vector3): boolean {
+    const p = this.guestPose(g, time);
+    out.set(p.x, p.y + (NECK + 0.3) * (g.kid ? KID_SCALE : 1), p.z);
+    return p.visible;
+  }
+
   private guestPose(g: Guest, time: number): Pose {
     const p = this.pose;
     p.visible = true;
@@ -223,6 +272,17 @@ export class Crowd {
     this.setLimbs(p, 0, 0, 0, g.balloon ? -0.5 : 0);
     if (g.state === 'arriving' || g.state === 'departing') {
       this.outside(g, p, time);
+      return p;
+    }
+    if (g.state === 'sitting') {
+      // On the bench at the left of the cell, one of two seats, facing the middle of the path; legs forward.
+      const scale = g.kid ? KID_SCALE : 1;
+      p.x = (g.bench % GRID_SIZE) + 0.5 + BENCH_OFFSET + 0.02;
+      p.z = Math.floor(g.bench / GRID_SIZE) + 0.5 + (g.seat ? 0.13 : -0.13);
+      p.y = BENCH_SEAT_Y - HIP * scale;
+      p.yaw = Math.PI / 2;
+      p.sway = 0;
+      this.setLimbs(p, -Math.PI / 2, -Math.PI / 2, -0.3, -0.3);
       return p;
     }
     const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
@@ -380,25 +440,28 @@ export class Crowd {
     this.yaws.set(g.id, p.yaw);
     this.walking(p, g, time);
     p.visible = !(model.hidden && k > 0.92);
+    // Still in the seat (a Ferris wheel rider waiting for their cabin to come down): sitting, facing forward.
+    if (sitting && k >= 0.999) {
+      p.yaw = seatYaw;
+      this.setLimbs(p, -Math.PI / 2, -Math.PI / 2, -0.5, g.balloon ? -1.2 : -0.5);
+      p.bob = 0;
+    }
   }
 
   // ---------- outside the park: road, ticket booth, gate ----------
 
-  /** Arriving: road → booth window (pays, hand forward) → gate → first path cell. Departing: gate → down the road. */
+  /**
+   * Outside the park. Arriving: out of the tunnel, up the stairs, to the booth window (pays, hand forward), through
+   * the gate. Departing: through the gate, down the stairs into the tunnel. Up the stairs on the right half, down on
+   * the left, so the two streams don't walk through each other.
+   */
   private outside(g: Guest, p: Pose, time: number): void {
     const side = boothSide(g.id);
-    const road = this.route[0].set(LANE_X + side * 0.3, PATH_TOP, ROAD_END_Z);
+    const lane = 0.12 + Math.abs(g.offX) * 0.6;
+    if (g.state === 'departing') return this.alongPath(p, g, departurePath(-lane), g.timer / DEPART_TIME, time);
+    if (g.timer < ARRIVE_WALK) return this.alongPath(p, g, arrivalPath(lane), g.timer / ARRIVE_WALK, time);
     const booth = this.route[1].set(LANE_X + side * PAY_X, PATH_TOP, BOOTH_Z);
-    const inside = this.route[2].set(LANE_X + g.offX * 0.5, PATH_TOP, GATE_Z - 0.5);
-    let from: THREE.Vector3;
-    let to: THREE.Vector3;
-    let t: number;
-    if (g.state === 'departing') {
-      road.x = LANE_X - side * 0.3;
-      [from, to, t] = [inside, road, g.timer / DEPART_TIME];
-    } else if (g.timer < ARRIVE_WALK) {
-      [from, to, t] = [road, booth, g.timer / ARRIVE_WALK];
-    } else if (g.timer < ARRIVE_WALK + PAY_TIME) {
+    if (g.timer < ARRIVE_WALK + PAY_TIME) {
       // At the window: facing the booth, handing over the money.
       p.x = booth.x;
       p.y = PATH_TOP;
@@ -406,21 +469,46 @@ export class Crowd {
       p.yaw = side > 0 ? Math.PI / 2 : -Math.PI / 2;
       this.setLimbs(p, 0, 0, g.balloon ? -0.5 : 0, -1.3 + Math.sin(time * 6 + g.id) * 0.2);
       return;
-    } else {
-      [from, to, t] = [booth, inside, (g.timer - ARRIVE_WALK - PAY_TIME) / (ARRIVE_TOTAL - ARRIVE_WALK - PAY_TIME)];
     }
-    t = Math.min(1, Math.max(0, t));
-    p.x = from.x + (to.x - from.x) * t;
+    const inside = this.route[2].set(LANE_X + g.offX * 0.5, PATH_TOP, GATE_Z - 0.5);
+    const t = Math.min(1, Math.max(0, (g.timer - ARRIVE_WALK - PAY_TIME) / (ARRIVE_TOTAL - ARRIVE_WALK - PAY_TIME)));
+    p.x = booth.x + (inside.x - booth.x) * t;
     p.y = PATH_TOP;
-    p.z = from.z + (to.z - from.z) * t;
-    p.yaw = Math.atan2(to.x - from.x, to.z - from.z);
+    p.z = booth.z + (inside.z - booth.z) * t;
+    p.yaw = Math.atan2(inside.x - booth.x, inside.z - booth.z);
     this.walking(p, g, time);
   }
 
-  private readonly janitor: Look = { kid: false, shirt: 0x2e8b57, pants: 0x1f3a2a, skin: SKINS[1], hair: 0x2b1d14, shoes: 0x1b1b1b, hairStyle: 3, cap: 0x3cb371, balloon: 0, broom: true };
+  /** Walks the guest along a polyline (points in world units, y = height above the path level), t = 0..1. */
+  private alongPath(p: Pose, g: Guest, pts: Point3[], t: number, time: number): void {
+    let d = Math.min(1, Math.max(0, t)) * pathLength(pts);
+    let i = 1;
+    for (; i < pts.length - 1; i++) {
+      const seg = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y, pts[i].z - pts[i - 1].z);
+      if (d <= seg) break;
+      d -= seg;
+    }
+    const a = pts[i - 1];
+    const b = pts[i];
+    const seg = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z) || 1;
+    const k = Math.min(1, d / seg);
+    p.x = a.x + (b.x - a.x) * k;
+    p.y = PATH_TOP + a.y + (b.y - a.y) * k;
+    p.z = a.z + (b.z - a.z) * k;
+    p.yaw = Math.atan2(b.x - a.x, b.z - a.z);
+    this.walking(p, g, time);
+  }
+
+  /** Janitors: green work clothes, lime safety vest, green cap. Mechanics: navy overalls, orange vest, yellow hard hat. */
+  private readonly janitor: Look = {
+    ...PARK_UNIFORM, shirt: 0x2e8b57, pants: 0x1f3a2a, skin: SKINS[1], cap: 0x2e8b57, vest: 0xb5e61d, stripe: 0xe8eef2, tool: 'broom',
+  };
+  private readonly mechanic: Look = {
+    ...PARK_UNIFORM, shirt: 0x2c4a7a, pants: 0x2c4a7a, skin: SKINS[2], cap: 0xf2c94c, vest: 0xf28c28, stripe: 0xe8eef2, tool: 'wrench',
+  };
   private readonly wPos = { x: 0, y: 0 };
 
-  /** Janitor walking the paths with a broom, or sweeping on the spot. */
+  /** Worker walking the paths; a janitor sweeping on the spot, a mechanic hammering away at a ride. */
   private workerPose(w: Worker, time: number): Pose {
     const p = this.pose;
     this.sim.workerPosition(w, this.wPos);
@@ -438,7 +526,17 @@ export class Crowd {
       const s = Math.sin(time * 11 * w.speed + w.id) * 0.6;
       this.setLimbs(p, s, -s, -s * 0.8, -0.35);
       p.bob = Math.abs(Math.sin(time * 11 * w.speed + w.id)) * 0.02;
-    } else if (w.sweep > 0) {
+    } else if (w.work > 0 && w.kind === 'mechanic') {
+      // Face the ride and work on it with the wrench.
+      const b = this.world.buildings.get(w.job);
+      if (b) {
+        const f = footprint(b.def, b.rot);
+        this.yaws.set(-w.id, Math.atan2(b.x + f.w / 2 - p.x, b.y + f.h / 2 - p.z));
+      }
+      const s = Math.sin(time * 12 + w.id);
+      this.setLimbs(p, 0, 0, -0.35, -1.3 + s * 0.45);
+      p.bob = -Math.abs(s) * 0.01;
+    } else if (w.work > 0) {
       const s = Math.sin(time * 9 + w.id);
       this.setLimbs(p, 0, 0, -0.9 + s * 0.2, -0.7 - s * 0.2);
       p.sway = s * 0.6;
@@ -447,7 +545,7 @@ export class Crowd {
     return p;
   }
 
-  private readonly cashier: Look = { kid: false, shirt: 0xc0392b, pants: 0x2c3e50, skin: SKINS[1], hair: 0x2b1d14, shoes: 0x1b1b1b, hairStyle: 3, cap: 0xffffff, balloon: 0 };
+  private readonly cashier: Look = { ...PARK_UNIFORM, skin: SKINS[1] };
 
   private cashierLook(side: -1 | 1): Look {
     this.cashier.skin = SKINS[side > 0 ? 0 : 2];
@@ -481,7 +579,6 @@ export class Crowd {
 
   private lookOf(b: Building, i: number): Look {
     const l = this.staffLook;
-    l.shirt = b.def.color;
     l.skin = SKINS[(b.id * 7 + i * 3) % SKINS.length];
     return l;
   }

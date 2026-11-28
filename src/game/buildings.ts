@@ -1,11 +1,14 @@
-export type Need = 'fun' | 'hunger' | 'thirst' | 'bladder';
-export const NEEDS: Need[] = ['fun', 'hunger', 'thirst', 'bladder'];
+/** Guest needs, 0..100 (higher = needs it more). `rest` = tiredness: satisfied by sitting on a bench (not a building). */
+export type Need = 'fun' | 'hunger' | 'thirst' | 'bladder' | 'rest';
+export const NEEDS: Need[] = ['fun', 'hunger', 'thirst', 'bladder', 'rest'];
 
 /** Role in the simulation. */
 export type BuildingCategory = 'ride' | 'shop' | 'facility' | 'decor';
 
 /** Build menu: top-level category and its subgroups. */
 export const MENU = {
+  // Paths, queues and bins are not buildings: the UI fills this menu itself.
+  paths: ['paths'],
   rides: ['gentle', 'thrill', 'coaster'],
   food: ['food', 'drinks'],
   facilities: ['facilities'],
@@ -66,6 +69,16 @@ export interface BuildingDef {
   joy: number;
   color: number;
   icon: string;
+  /**
+   * Rides whose seats go round (Ferris wheel): guests get on and off one at a time at the bottom place, the ride
+   * turning by one place in between (see Simulation `stepLoad`). Seat i = place i.
+   */
+  stepLoad: boolean;
+  /**
+   * Not offered in the build menu: its mechanic isn't in the game yet (AGENTS.md: no objects without their function).
+   * Already placed ones stay (old saves) and still count as scenery.
+   */
+  hidden: boolean;
 }
 
 type Optional =
@@ -80,15 +93,17 @@ type Optional =
   | 'upkeep'
   | 'goods'
   | 'staff'
-  | 'ratings';
+  | 'ratings'
+  | 'stepLoad'
+  | 'hidden';
 type Def = Omit<BuildingDef, Optional> & Partial<Pick<BuildingDef, Optional>>;
 
 const decor = (d: Omit<Def, 'category' | 'menu'>): Def => ({ ...d, category: 'decor', menu: 'decor', entrance: null });
 
 const DEFS: Def[] = [
   { id: 'carousel', exit: [3, 1], ratings: { excitement: 1.8, intensity: 0.9, nausea: 0.4 }, upkeep: 40, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 3, h: 3, cost: 800, price: 3, capacity: 6, duration: 8, satisfies: { fun: 45 }, joy: 8, color: 0xe0457b, icon: '🎠' },
-  { id: 'ferris', exit: [4, 5], ratings: { excitement: 2.6, intensity: 0.6, nausea: 0.3 }, upkeep: 80, staff: 1, entrance: [2, 5], model: { w: 3, h: 3, scale: 1.6 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 5, h: 5, cost: 2500, price: 4, capacity: 8, duration: 14, satisfies: { fun: 70 }, joy: 14, color: 0xf2c94c, icon: '🎡' },
-  { id: 'bumper', exit: [4, -1], ratings: { excitement: 3.9, intensity: 4.2, nausea: 1.6 }, upkeep: 60, staff: 1, entrance: [2, -1], model: { w: 3, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 5, h: 3, cost: 1500, price: 6, capacity: 6, duration: 9, satisfies: { fun: 55 }, joy: 10, color: 0x3b82d6, icon: '🏎️' },
+  { id: 'ferris', stepLoad: true, exit: [4, 5], ratings: { excitement: 2.6, intensity: 0.6, nausea: 0.3 }, upkeep: 80, staff: 1, entrance: [2, 5], model: { w: 3, h: 3, scale: 1.6 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 5, h: 5, cost: 2500, price: 4, capacity: 8, duration: 14, satisfies: { fun: 70 }, joy: 14, color: 0xf2c94c, icon: '🎡' },
+  { id: 'bumper', exit: [2, 4], ratings: { excitement: 3.9, intensity: 4.2, nausea: 1.6 }, upkeep: 60, staff: 1, entrance: [2, -1], model: { w: 3, h: 2.6, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 5, h: 4, cost: 1500, price: 6, capacity: 6, duration: 9, satisfies: { fun: 55 }, joy: 10, color: 0x3b82d6, icon: '🏎️' },
   { id: 'ghost', exit: [3, 1], ratings: { excitement: 4.6, intensity: 3.3, nausea: 1.1 }, upkeep: 70, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 3, h: 3, cost: 1800, price: 7, capacity: 6, duration: 8, satisfies: { fun: 60 }, joy: 12, color: 0x5b4a8a, icon: '👻' },
   { id: 'coaster', exit: [-1, 3], ratings: { excitement: 6.6, intensity: 6.9, nausea: 4.2 }, upkeep: 150, staff: 1, entrance: [-1, 1], model: { w: 5, h: 3, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'coaster', w: 8, h: 5, cost: 6000, price: 10, capacity: 6, duration: 14, satisfies: { fun: 90 }, joy: 20, color: 0xd63c2f, icon: '🎢' },
   { id: 'burger', upkeep: 15, goods: 2, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'food', w: 1, h: 1, cost: 300, price: 5, capacity: 2, duration: 3, satisfies: { hunger: 60 }, joy: 3, color: 0xe67e22, icon: '🍔' },
@@ -100,8 +115,9 @@ const DEFS: Def[] = [
   decor({ id: 'pine', sub: 'plants', w: 1, h: 1, cost: 25, color: 0x2f7040, icon: '🌲' }),
   decor({ id: 'bush', sub: 'plants', w: 1, h: 1, cost: 10, color: 0x4ea844, icon: '🌿' }),
   decor({ id: 'flowers', sub: 'plants', w: 1, h: 1, cost: 15, color: 0xe74c3c, icon: '🌷' }),
-  decor({ id: 'lamp', sub: 'ornaments', w: 1, h: 1, cost: 40, upkeep: 2, color: 0x2d3436, icon: '💡' }),
-  decor({ id: 'bench', sub: 'ornaments', w: 1, h: 1, cost: 30, color: 0x9c6b3f, icon: '🪑' }),
+  // Lamp: needs day and night (light after dark). Bench: needs guest tiredness (sit down to rest). Until then hidden.
+  decor({ id: 'lamp', sub: 'ornaments', w: 1, h: 1, cost: 40, upkeep: 2, color: 0x2d3436, icon: '💡', hidden: true }),
+  decor({ id: 'bench', sub: 'ornaments', w: 1, h: 1, cost: 30, color: 0x9c6b3f, icon: '🪑', hidden: true }),
   decor({ id: 'fountain', sub: 'ornaments', w: 2, h: 2, cost: 400, upkeep: 8, color: 0x5fb8e8, icon: '⛲' }),
 ];
 
@@ -116,6 +132,8 @@ export const BUILDINGS: BuildingDef[] = DEFS.map((d) => ({
   duration: 0,
   satisfies: {},
   joy: 0,
+  hidden: false,
+  stepLoad: false,
   entrance: [Math.floor((d.w - 1) / 2), d.h],
   model: { w: d.w, h: d.h, scale: 1 },
   ...d,

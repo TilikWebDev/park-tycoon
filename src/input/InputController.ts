@@ -132,7 +132,7 @@ export class InputController {
       } else this.mode = 'tap';
       return;
     }
-    if (this.ui.tool === 'path' || this.ui.tool === 'queue' || this.ui.tool === 'bin' || this.ui.tool === 'bulldoze') {
+    if (['path', 'queue', 'bin', 'seat', 'light', 'bulldoze'].includes(this.ui.tool)) {
       this.mode = 'paint';
       this.lastPaint = null;
       this.noMoneyShown = false;
@@ -282,10 +282,18 @@ export class InputController {
       const k = steps ? i / steps : 0;
       const cx = Math.round(from.x + (cell.x - from.x) * k);
       const cy = Math.round(from.y + (cell.y - from.y) * k);
-      if (this.ui.tool === 'path' || this.ui.tool === 'queue' || this.ui.tool === 'bin') {
+      if (['path', 'queue', 'bin', 'seat', 'light'].includes(this.ui.tool)) {
         const tool = this.ui.tool;
         const err =
-          tool === 'path' ? this.world.placePath(cx, cy) : tool === 'queue' ? this.world.placeQueue(cx, cy) : this.world.placeBin(cx, cy);
+          tool === 'path'
+            ? this.world.placePath(cx, cy)
+            : tool === 'queue'
+              ? this.world.placeQueue(cx, cy)
+              : tool === 'bin'
+                ? this.world.placeBin(cx, cy)
+                : tool === 'seat'
+                  ? this.world.placeBench(cx, cy)
+                  : this.world.placeLamp(cx, cy);
         if (err === 'noMoney' && !this.noMoneyShown) {
           this.noMoneyShown = true;
           this.ui.toast(t('err.noMoney'));
@@ -305,6 +313,13 @@ export class InputController {
     }
     const def = BUILDING_BY_ID.get(this.ui.tool);
     if (!def) {
+      // Looking around: a guest under the finger opens the guest window, otherwise the building there.
+      const g = this.ui.tool === 'pan' ? this.view.pickGuest(x, y) : null;
+      if (g) {
+        this.ui.hidePanel();
+        this.ui.showGuest(g);
+        return;
+      }
       const b = this.world.buildingAt(cell.x, cell.y);
       if (b) this.ui.showBuilding(b);
       else this.ui.hidePanel();
@@ -331,9 +346,10 @@ export class InputController {
     if (cell) this.view.setGridFocus(cell.x + 0.5, cell.y + 0.5);
     const tool = this.ui.tool;
     if (!cell || tool === 'pan' || !this.world.inBounds(cell.x, cell.y)) return this.view.setGhost(null);
-    if (tool === 'bin') {
+    if (tool === 'bin' || tool === 'seat' || tool === 'light') {
       const i = this.world.idx(cell.x, cell.y);
-      const ok = this.world.cells[i] === PATH && !this.world.bins[i];
+      const taken = tool === 'bin' ? this.world.bins : tool === 'seat' ? this.world.benches : this.world.lamps;
+      const ok = this.world.cells[i] === PATH && !taken[i];
       return this.view.setGhost({ ...cell, w: 1, h: 1, state: ok ? 'ok' : 'bad' });
     }
     if (tool === 'path' || tool === 'queue') {

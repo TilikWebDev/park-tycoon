@@ -10,6 +10,17 @@ export const START_MONEY = 10_000;
 export const PATH_COST = 10;
 export const QUEUE_COST = 15;
 export const BIN_COST = 30;
+/** A bench on the side of a path: seats two tired guests. */
+export const BENCH_COST = 25;
+export const BENCH_SEATS = 2;
+/** A lamp on the side of a path: lights the paths around it at night; costs electricity every month. */
+export const LAMP_COST = 35;
+export const LAMP_UPKEEP = 2;
+/** A lamp lights cells up to this many cells away (in a square). */
+export const LAMP_REACH = 3;
+/** At night a ride is lit up (bulbs, signs) and lights the paths this many cells around it; shops and toilets 1. */
+export const RIDE_LIGHT_REACH = 2;
+export const SHOP_LIGHT_REACH = 1;
 /** Pieces of litter a bin holds before it overflows. */
 export const BIN_CAPACITY = 20;
 /** Litter pieces per path cell (more are not drawn/counted). */

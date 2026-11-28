@@ -1,13 +1,17 @@
 import { footprint, NEEDS, type Need } from './buildings';
-import { FEE_PRICE_EXPECTATION, willPay } from './economy';
+import { DAY_SECONDS, FEE_PRICE_EXPECTATION, willPay } from './economy';
 import { fairPrice, rideRatings } from './ratings';
 import { GRID_SIZE } from './config';
 import { ARRIVE_TOTAL, ARRIVE_WALK, BOOTH_X, BOOTH_Z, boothSide, DEPART_TIME, LANE_X } from './gate';
+import { INSPECT_TIME, needsInspection, REPAIR_TIME, service, wearAndBreak } from './maintenance';
+import { computeParkRating, visitChance, type ParkRatingParts } from './parkRating';
+import { DARK, darkness } from './daynight';
 import { findPath } from './pathfinding';
-import { PATH, QUEUE, STAFF_KINDS, type Building, type StaffKind, type World } from './World';
+import { PATH, QUEUE, RATING_HISTORY, STAFF_KINDS, type Building, type StaffKind, type World } from './World';
 
 /**
  * arriving (road → ticket booth → gate) → idle → walking → queuing → entering → inside → exiting → idle;
+ * tired guests: idle → walking (to a bench) → sitting → idle;
  * leaving (walks to the gate) → departing (down the road) → gone.
  * While entering/inside/exiting the guest logically stays on the access cell (`cell`) and holds `slot` in the building.
  */
@@ -19,6 +23,7 @@ export type GuestState =
   | 'entering'
   | 'inside'
   | 'exiting'
+  | 'sitting'
   | 'leaving'
   | 'departing'
   | 'gone';
@@ -81,7 +86,43 @@ export interface Guest {
   cooldown: number;
   age: number;
   lastVisited: number | null;
+  /** Simulation time of the last emote (bubbles are rate-limited per guest). */
+  emoteAt: number;
+  /** Bench cell the guest walks to or sits on, -1 if none; `seat` = which seat on it while sitting. */
+  bench: number;
+  seat: number;
+  /** Recent thoughts, newest last (the guest window lists them); `b` = building it is about, -1 if none. */
+  thoughts: Thought[];
+  /** Buildings visited (rides ridden, shops used), newest last; coins spent in the park (entry, tickets, food). */
+  visited: number[];
+  spent: number;
 }
+
+export interface Thought {
+  e: Emote;
+  b: number;
+  /** Simulation time it was (last) thought. */
+  t: number;
+}
+
+/** Every emote, for bit masks in thoughtCounts. */
+const EMOTE_BITS: Emote[] = [
+  'thrilled', 'happy', 'bored', 'scared', 'queasy', 'sick', 'yum', 'relief', 'expensive', 'waitTooLong', 'lineFull',
+  'broken', 'dirty', 'hungry', 'thirsty', 'toilet', 'nothingToDo', 'leaving', 'scenery', 'tired', 'dark', 'picky',
+];
+
+/** How many thoughts and visits a guest remembers for the guest window. */
+const THOUGHTS_KEPT = 6;
+const VISITS_KEPT = 8;
+
+/**
+ * A guest's reaction, shown as a short bubble over their head: how a ride or shop was, or what is wrong.
+ * thrilled/happy/bored/scared/queasy — after a ride; yum/relief — after food / a toilet; the rest — problems.
+ */
+export type Emote =
+  | 'thrilled' | 'happy' | 'bored' | 'scared' | 'queasy' | 'sick' | 'yum' | 'relief'
+  | 'expensive' | 'waitTooLong' | 'lineFull' | 'broken' | 'dirty' | 'hungry' | 'thirsty' | 'toilet' | 'nothingToDo'
+  | 'leaving' | 'scenery' | 'tired' | 'dark' | 'picky';
 
 /** Money earned somewhere in the park, for the "+N" popup. */
 export interface IncomeEvent {
@@ -95,16 +136,47 @@ export const ENTER_TIME = 1.5;
 export const EXIT_TIME = 1.5;
 
 /** Need growth per second (0..100 scale). */
-const NEED_RATE: Record<Need, number> = { fun: 1.2, hunger: 0.6, thirst: 0.8, bladder: 0.5 };
+/**
+ * Need growth per second (0..100 scale). Fun grows slower than it used to (1.2): guests also stroll, eat and sit,
+ * like in tycoon games, instead of rushing to the next ride every half minute.
+ */
+const NEED_RATE: Record<Need, number> = { fun: 0.7, hunger: 0.6, thirst: 0.8, bladder: 0.5, rest: 0.45 };
 /** From this value a guest goes looking for a building that satisfies the need. */
-const NEED_THRESHOLD: Record<Need, number> = { fun: 35, hunger: 55, thirst: 55, bladder: 65 };
+const NEED_THRESHOLD: Record<Need, number> = { fun: 35, hunger: 55, thirst: 55, bladder: 65, rest: 60 };
+/** Where a bench stands in its path cell (x offset from the cell center) and its seat top height; for drawing. */
+export const BENCH_OFFSET = -0.36;
+export const BENCH_SEAT_Y = 0.19;
+/**
+ * How much a need counts when it competes with others. Fun is wanted almost all the time (low threshold), so a
+ * tired guest would never sit down: tiredness weighs more, like in tycoon games where tired guests look for a bench.
+ */
+const NEED_PRIORITY: Record<Need, number> = { fun: 1, hunger: 1, thirst: 1, bladder: 1, rest: 3 };
+/** Bench: seconds a guest sits, tiredness and happiness change per second while sitting. */
+const SIT_TIME = 10;
+const REST_PER_SECOND = 9;
+const SIT_JOY = 0.25;
+/** Tired guests (above this) walk slower. */
+const TIRED_SLOW = 75;
+const TIRED_SPEED = 0.7;
 /** Seconds a guest stays before heading home. */
 const MAX_STAY = 420;
 /** Seconds a guest waits in a queue before giving up. */
 const MAX_WAIT_SHOP = 25;
 const MAX_WAIT_RIDE = 60;
+/** Seconds between park rating updates; how fast ride downtime follows the broken state (per update). */
+const RATING_PERIOD = 3;
+const DOWNTIME_SMOOTHING = 0.08;
+/** Minimum seconds between two minor emotes of one guest. */
+const EMOTE_GAP = 12;
+const NEED_EMOTE: Record<Need, Emote> = { fun: 'nothingToDo', hunger: 'hungry', thirst: 'thirsty', bladder: 'toilet', rest: 'tired' };
 /** Seconds a guest with trash keeps looking for a bin before dropping it. */
 const BIN_SEARCH = 10;
+/** Scenery around a path: from SCENERY_MIN decor cells a guest gains happiness, the full SCENERY_JOY/s at SCENERY_FULL. */
+const SCENERY_MIN = 2;
+const SCENERY_FULL = 8;
+const SCENERY_JOY = 0.25;
+/** Happiness lost per second on an unlit path at night. */
+const DARK_ANNOYANCE = 0.2;
 /** Happiness lost per second per point of dirt around a guest (litter, vomit). */
 const DIRT_ANNOYANCE = 0.12;
 
@@ -117,10 +189,12 @@ export interface Worker {
   progress: number;
   prevCell: number;
   route: number[];
-  /** Cell being cleaned / headed to, or -1. */
+  /** Cell to work at (janitor: the cell to clean; mechanic: next to the ride) / headed to, or -1. */
   task: number;
-  /** Seconds left sweeping; > 0 while sweeping. */
-  sweep: number;
+  /** Mechanic: id of the ride to repair or inspect, or -1. */
+  job: number;
+  /** Seconds of work left (sweeping, repairing); > 0 while working. */
+  work: number;
   /** Seconds until the next search for work (searching the whole park every frame would be wasteful). */
   think: number;
   speed: number;
@@ -136,6 +210,8 @@ export const QUEUE_SPACING = 0.28;
 const PER_TILE = 4;
 /** Places in a line without queue tiles (guests wait at the entrance). */
 const NO_QUEUE_PLACES = 3;
+/** Seconds a step-loading wheel takes to turn by one place. */
+const STEP_TURN_TIME = 0.8;
 /** A ride starts once at least half the seats are taken and MIN_LOAD passed, or MAX_LOAD after the first rider, or when full. */
 const MIN_LOAD = 4;
 const MAX_LOAD = 12;
@@ -145,7 +221,6 @@ const PANTS = [0x2c3e50, 0x34495e, 0x1f4e79, 0x5d4037, 0x6d6d6d, 0x1b1b1b, 0x8d6
 const SKIN = [0xf5d0b0, 0xe8b48f, 0xc68c63, 0x9a6440, 0x6b4428];
 const HAIR = [0x2b1d14, 0x5a3825, 0xc89b52, 0x1b1b1b, 0xa0522d, 0xd8d0c0];
 const SHOES = [0x1b1b1b, 0x5d4037, 0xffffff, 0xc0392b, 0x2c3e50];
-const BALLOONS = [0xff4d6d, 0xffd60a, 0x4cc9f0, 0x80ed99, 0xc77dff, 0xff9f1c];
 /** Share of guests that are children. */
 const KID_SHARE = 0.3;
 
@@ -160,19 +235,35 @@ export class Simulation {
   /** Simulation time, seconds. */
   time = 0;
   /** Last time a guest couldn't find a building for the need. */
-  readonly lastComplaint: Record<Need, number> = { fun: -1e9, hunger: -1e9, thirst: -1e9, bladder: -1e9 };
+  readonly lastComplaint: Record<Need, number> = { fun: -1e9, hunger: -1e9, thirst: -1e9, bladder: -1e9, rest: -1e9 };
   /** Last time a guest refused to pay a price (ride, shop) or stayed away because of the entrance fee. */
   lastTooExpensive = -1e9;
+  /** The building where a guest last refused the price (the notice names it). */
+  lastExpensive: Building | null = null;
   /** Last time no ride matched a guest's taste (intensity), and sickness stats. */
   lastNoRideForMe = -1e9;
   lastSick = -1e9;
   lastQueueFull = -1e9;
-  /** Last time a guest was put off by a dirty path. */
+  /** Last time a guest was put off by a dirty path / by an unlit path at night. */
   lastDirty = -1e9;
+  lastDark = -1e9;
   sickCount = 0;
   lastFeeTooHigh = -1e9;
+  /** Last time a would-be visitor stayed away because of the park rating. */
+  lastLowRating = -1e9;
+  /** Breakdown of the park rating at the last update (the park window shows it). */
+  ratingParts: ParkRatingParts | null = null;
+  private ratingTimer = 0;
+  private ratingDay = -1;
+  /** Last ride that broke down, and how many breakdowns so far (the UI shows a toast for each new one). */
+  lastBreakdown: Building | null = null;
+  breakdownCount = 0;
+  /** Last time a queuing guest gave up because the ride broke down. */
+  lastBrokenQueue = -1e9;
   /** Income since the last read; the view drains it to show popups. */
   readonly income: IncomeEvent[] = [];
+  /** Guest reactions since the last read; the view drains them to show bubbles. */
+  readonly emotes: { guest: number; emote: Emote }[] = [];
 
   private readonly byId = new Map<number, Guest>();
   private nextId = 1;
@@ -189,12 +280,72 @@ export class Simulation {
     for (const g of this.guests) this.updateGuest(g, dt);
     this.syncWorkers();
     for (const w of this.workers) this.updateWorker(w, dt);
+    this.updateRating(dt);
     let j = 0;
     for (const g of this.guests) {
       if (g.state !== 'gone') this.guests[j++] = g;
       else this.byId.delete(g.id);
     }
     this.guests.length = j;
+  }
+
+  /**
+   * Every RATING_PERIOD seconds: ride downtime averages and the park rating; once a game day the rating goes into
+   * the history for the graph.
+   */
+  private updateRating(dt: number): void {
+    this.ratingTimer -= dt;
+    if (this.ratingTimer > 0) return;
+    this.ratingTimer = RATING_PERIOD;
+    const w = this.world;
+    for (const b of w.buildings.values()) {
+      if (b.def.category === 'ride') b.downtime += ((b.phase === 'broken' ? 100 : 0) - b.downtime) * DOWNTIME_SMOOTHING;
+    }
+    let count = 0;
+    let happy = 0;
+    for (const g of this.guests) {
+      // Guests inside the park (not in the passage or at the booth).
+      if (g.state === 'arriving' || g.state === 'departing' || g.state === 'gone') continue;
+      count++;
+      if (g.happiness > 50) happy++;
+    }
+    const { total, parts } = computeParkRating(w, { count, happy });
+    w.parkRating = total;
+    this.ratingParts = parts;
+    const day = Math.floor(w.time / DAY_SECONDS);
+    if (day !== this.ratingDay) {
+      this.ratingDay = day;
+      w.ratingHistory.push(total);
+      if (w.ratingHistory.length > RATING_HISTORY) w.ratingHistory.shift();
+    }
+  }
+
+  /** Share of would-be visitors that actually come, from the park rating (0..1). */
+  visitChance(): number {
+    return visitChance(this.world.parkRating);
+  }
+
+  /**
+   * How many guests in the park had each thought in the last `seconds` (each guest counted once per thought), and
+   * how many guests there are. Notices use it the tycoon way: a problem is reported when a noticeable share of
+   * guests think it, not when one guest does.
+   */
+  thoughtCounts(seconds = 30): { counts: Map<Emote, number>; guests: number } {
+    const counts = new Map<Emote, number>();
+    let guests = 0;
+    for (const g of this.guests) {
+      if (g.state === 'arriving' || g.state === 'departing' || g.state === 'gone') continue;
+      guests++;
+      let seen = 0;
+      for (const th of g.thoughts) {
+        if (this.time - th.t > seconds) continue;
+        const bit = 1 << EMOTE_BITS.indexOf(th.e);
+        if (seen & bit) continue;
+        seen |= bit;
+        counts.set(th.e, (counts.get(th.e) ?? 0) + 1);
+      }
+    }
+    return { counts, guests };
   }
 
   guest(id: number): Guest | undefined {
@@ -244,6 +395,11 @@ export class Simulation {
     if (this.spawnTimer > 0) return;
     this.spawnTimer = Math.max(0.5, 5 / rides) * rand(0.6, 1.4);
     if (this.guests.length >= 10 + rides * 12 + others * 3) return;
+    // A poor park rating keeps visitors away (tycoon style); the first ratings come a moment after opening.
+    if (Math.random() > this.visitChance()) {
+      this.lastLowRating = this.time;
+      return;
+    }
     // An entrance fee above what the park is worth (its rides) scares visitors away.
     const fee = this.world.entranceFee;
     if (fee > 0 && Math.random() > Math.min(1, 1.4 - fee / (5 + rideValue * 0.6))) {
@@ -263,7 +419,7 @@ export class Simulation {
       target: null,
       slot: -1,
       timer: 0,
-      needs: { fun: rand(30, 60), hunger: rand(0, 40), thirst: rand(0, 40), bladder: rand(0, 30) },
+      needs: { fun: rand(30, 60), hunger: rand(0, 40), thirst: rand(0, 40), bladder: rand(0, 30), rest: rand(0, 20) },
       happiness: 75,
       money: Math.round(kid ? rand(20, 60) : rand(40, 120)),
       speed: kid ? rand(1.0, 1.4) : rand(1.2, 1.8),
@@ -275,7 +431,8 @@ export class Simulation {
       shoes: pick(SHOES),
       hairStyle: kid ? pick([0, 1, 3]) : pick([0, 0, 1, 1, 2, 3]),
       cap: pick(SHIRTS),
-      balloon: Math.random() < (kid ? 0.45 : 0.08) ? pick(BALLOONS) : 0,
+      // Balloons will come from a balloon stall (not built yet); nobody brings one.
+      balloon: 0,
       paid: false,
       // Kids like gentle rides; adults range from calm to thrill seekers.
       thrill: kid ? rand(0.8, 3.2) : rand(1.5, 8.5),
@@ -288,6 +445,12 @@ export class Simulation {
       cooldown: 0,
       age: 0,
       lastVisited: null,
+      emoteAt: -1e9,
+      bench: -1,
+      seat: -1,
+      thoughts: [],
+      visited: [],
+      spent: 0,
     };
     if (g.money <= fee) return; // can't afford the entry
     this.guests.push(g);
@@ -297,9 +460,47 @@ export class Simulation {
 
   // ---------- rides ----------
 
+  // ---------- step loading (Ferris wheel): one place at the bottom at a time ----------
+
+  /** Place at the bottom right now, or -1 while the wheel is turning. */
+  bottomSlot(b: Building): number {
+    if (Math.abs(b.turn - b.turnGoal) > 1e-3) return -1;
+    const n = b.def.capacity;
+    return ((Math.round(b.turn) % n) + n) % n;
+  }
+
+  /** Turns the wheel forward to the nearest place (after the bottom one) that matches `want`; false if none. */
+  private turnTo(b: Building, want: (slot: number) => boolean): boolean {
+    const n = b.def.capacity;
+    const now = Math.round(b.turn);
+    for (let k = 1; k < n; k++) {
+      if (want((((now + k) % n) + n) % n)) {
+        b.turnGoal = now + k;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Loading: when the guest at the bottom has sat down, bring the next empty place down. Unloading: when the bottom
+   * place is empty, bring the next occupied one down.
+   */
+  private stepLoad(b: Building, riders: Guest[], dt: number): void {
+    if (b.turn !== b.turnGoal) {
+      b.turn = b.turnGoal > b.turn ? Math.min(b.turnGoal, b.turn + dt / STEP_TURN_TIME) : b.turnGoal;
+      return;
+    }
+    const bottom = this.bottomSlot(b);
+    const occupant = riders.find((g) => g.slot === bottom);
+    if (b.phase === 'loading' && occupant?.state === 'inside') this.turnTo(b, (s) => b.slots[s] === 0);
+    else if (b.phase === 'unloading' && !occupant) this.turnTo(b, (s) => b.slots[s] !== 0);
+  }
+
   private updateRide(b: Building, dt: number): void {
     b.phaseTime += dt;
     const riders = b.slots.map((id) => this.byId.get(id)).filter((g): g is Guest => !!g && g.target === b.id);
+    if (b.def.stepLoad && (b.phase === 'loading' || b.phase === 'unloading')) this.stepLoad(b, riders, dt);
     switch (b.phase) {
       case 'testing':
         // Empty test run of a new ride: afterwards its ratings are known and guests may board.
@@ -315,7 +516,9 @@ export class Simulation {
         if (riders.length === 0) b.phaseTime = 0; // the load timer starts with the first rider
         const full = seated === b.def.capacity;
         const enough = seated >= Math.ceil(b.def.capacity / 2) && b.phaseTime >= MIN_LOAD;
-        if (seated > 0 && boarding === 0 && (full || enough || b.phaseTime >= MAX_LOAD)) {
+        // A step-loading wheel doesn't start while it is still turning to the next place.
+        const still = !b.def.stepLoad || b.turn === b.turnGoal;
+        if (seated > 0 && boarding === 0 && still && (full || enough || b.phaseTime >= MAX_LOAD)) {
           b.phase = 'running';
           b.phaseTime = 0;
         }
@@ -331,7 +534,16 @@ export class Simulation {
             this.income.push({ ...this.center(b), amount: b.pending });
             b.pending = 0;
           }
+          // Riders get off as usual; a broken ride then stands until a mechanic repairs it.
+          if (wearAndBreak(this.world, b, Math.random())) {
+            b.phase = 'broken';
+            b.breakdowns++;
+            this.lastBreakdown = b;
+            this.breakdownCount++;
+          }
         }
+        break;
+      case 'broken':
         break;
       case 'unloading':
         if (riders.length === 0) {
@@ -356,7 +568,8 @@ export class Simulation {
     const busy = g.state === 'entering' || g.state === 'inside' || g.state === 'exiting';
     if (!busy) {
       for (const n of NEEDS) {
-        g.needs[n] = Math.min(100, g.needs[n] + NEED_RATE[n] * dt);
+        // Sitting on a bench is the one time a guest doesn't get more tired.
+        if (n !== 'rest' || g.state !== 'sitting') g.needs[n] = Math.min(100, g.needs[n] + NEED_RATE[n] * dt);
         if (g.needs[n] >= 90) g.happiness -= 1.5 * dt;
       }
     }
@@ -366,6 +579,7 @@ export class Simulation {
       g.nausea = 40;
       g.happiness -= 12;
       this.world.addVomit(g.cell);
+      this.emote(g, 'sick', true);
       this.lastSick = this.time;
       this.sickCount++;
     }
@@ -383,11 +597,13 @@ export class Simulation {
 
     // The path under the guest was demolished: they leave the park.
     if (this.world.cells[g.cell] !== PATH) {
+      this.toIdle(g);
       g.state = 'gone';
       return;
     }
     this.trashAndDirt(g, dt);
     if (g.state !== 'leaving' && (g.happiness <= 15 || g.money < 1 || g.age > MAX_STAY)) {
+      if (g.happiness <= 15) this.emote(g, 'leaving', true);
       this.leave(g);
       return;
     }
@@ -408,7 +624,34 @@ export class Simulation {
       case 'queuing':
         this.queue(g, dt);
         break;
+      case 'sitting':
+        this.sitting(g, dt);
+        break;
     }
+  }
+
+  /** Resting on a bench: tiredness goes away, mood goes up a little; gets up when rested or the bench is gone. */
+  private sitting(g: Guest, dt: number): void {
+    if (!this.world.benches[g.bench]) return this.toIdle(g);
+    g.needs.rest = Math.max(0, g.needs.rest - REST_PER_SECOND * dt);
+    g.happiness = Math.min(100, g.happiness + SIT_JOY * dt);
+    g.timer -= dt;
+    if (g.timer <= 0 || g.needs.rest <= 0) {
+      this.emote(g, 'relief');
+      this.toIdle(g);
+    }
+  }
+
+  /** Sends a tired guest to the nearest bench with a free seat; false if there is none. */
+  private goToBench(g: Guest): boolean {
+    const w = this.world;
+    const route = findPath(w, g.next, (c) => w.freeSeat(c) >= 0);
+    if (!route) return false;
+    g.bench = route.length ? route[0] : g.next;
+    g.target = null;
+    g.route = route;
+    g.state = 'walking';
+    return true;
   }
 
   /** Trash in hand goes into a nearby bin or onto the path; dirt around the guest spoils the mood. */
@@ -427,11 +670,25 @@ export class Simulation {
         }
       }
     }
+    // At night an unlit path is unsettling (lamps light the paths around them).
+    if (darkness(w.time) >= DARK && !w.isLit(g.cell)) {
+      g.happiness -= DARK_ANNOYANCE * dt;
+      this.lastDark = this.time;
+      if (Math.random() < 0.05 * dt) this.emote(g, 'dark');
+    }
     let dirt = w.dirtAt(g.cell);
     for (const n of w.neighbors(g.cell)) dirt += w.dirtAt(n) / 2;
     if (dirt >= 2) {
       g.happiness -= DIRT_ANNOYANCE * dirt * dt;
       this.lastDirty = this.time;
+      if (Math.random() < 0.08 * dt) this.emote(g, 'dirty');
+    } else {
+      // Pretty surroundings (trees, flowers, fountains near the path) cheer guests up, as in tycoon games.
+      const scenery = w.sceneryAt(g.cell);
+      if (scenery >= SCENERY_MIN) {
+        g.happiness = Math.min(100, g.happiness + SCENERY_JOY * Math.min(1, scenery / SCENERY_FULL) * dt);
+        if (Math.random() < 0.04 * dt) this.emote(g, 'scenery');
+      }
     }
   }
 
@@ -446,7 +703,7 @@ export class Simulation {
       for (let n = mine.length; n < this.world.hired[kind]; n++) {
         const e = this.world.entrance;
         this.workers.push({
-          id: this.nextWorkerId++, kind, cell: e, next: e, progress: 0, prevCell: e, route: [], task: -1, sweep: 0, think: 0,
+          id: this.nextWorkerId++, kind, cell: e, next: e, progress: 0, prevCell: e, route: [], task: -1, job: -1, work: 0, think: 0,
           speed: rand(1.3, 1.6), offX: rand(-0.15, 0.15), offY: rand(-0.15, 0.15),
         });
       }
@@ -457,7 +714,11 @@ export class Simulation {
     }
   }
 
-  /** Janitor: walks to the nearest dirty cell or full bin nobody else is heading to, sweeps it, repeats; wanders otherwise. */
+  /**
+   * Janitor: walks to the nearest dirty cell or full bin nobody else is heading to, sweeps it, repeats.
+   * Mechanic: walks to the nearest broken ride (or else one due for inspection) nobody else is heading to, works on it.
+   * Both wander the paths when there is nothing to do.
+   */
   private updateWorker(w: Worker, dt: number): void {
     const world = this.world;
     if (world.cells[w.cell] !== PATH) {
@@ -465,13 +726,12 @@ export class Simulation {
       w.cell = w.next = w.prevCell = world.entrance;
       w.route = [];
       w.task = -1;
+      w.job = -1;
+      w.work = 0;
     }
-    if (w.sweep > 0) {
-      w.sweep -= dt;
-      if (w.sweep <= 0) {
-        world.clean(w.task);
-        w.task = -1;
-      }
+    if (w.work > 0) {
+      w.work -= dt;
+      if (w.work <= 0) this.finishWork(w);
       return;
     }
     if (w.next !== w.cell || w.route.length) {
@@ -481,6 +741,7 @@ export class Simulation {
         if (world.cells[n] !== PATH) {
           w.route = [];
           w.task = -1;
+          w.job = -1;
           return;
         }
         w.next = n;
@@ -490,31 +751,79 @@ export class Simulation {
         w.cell = w.next;
         w.progress = 0;
       }
-      if (w.next === w.cell && !w.route.length && w.task === w.cell) w.sweep = SWEEP_TIME;
+      if (w.next === w.cell && !w.route.length && w.task === w.cell) this.startWork(w);
       return;
     }
     // Standing: pick the next job.
-    if (w.task === w.cell && world.needsCleaning(w.cell)) {
-      w.sweep = SWEEP_TIME;
-      return;
-    }
+    if (w.task === w.cell && this.startWork(w)) return;
     w.think -= dt;
     if (w.think <= 0) {
-      const taken = new Set(this.workers.filter((o) => o !== w && o.task >= 0).map((o) => o.task));
-      const route = findPath(world, w.cell, (c) => world.needsCleaning(c) && !taken.has(c));
+      const route = w.kind === 'mechanic' ? this.findRideJob(w) : this.findDirt(w);
       if (route) {
         w.task = route.length ? route[0] : w.cell;
         w.route = route;
-        if (!route.length) w.sweep = SWEEP_TIME;
+        if (!route.length) this.startWork(w);
         return;
       }
       w.think = 1.5;
     }
     w.task = -1;
+    w.job = -1;
     const opts = world.neighbors(w.cell).filter((n) => world.cells[n] === PATH);
     const forward = opts.filter((o) => o !== w.prevCell);
     const pool = forward.length ? forward : opts;
     if (pool.length) w.route = [pick(pool)];
+  }
+
+  /** Route to the nearest cell to clean that no other janitor is heading to. */
+  private findDirt(w: Worker): number[] | null {
+    const world = this.world;
+    const taken = new Set(this.workers.filter((o) => o !== w && o.kind === 'janitor' && o.task >= 0).map((o) => o.task));
+    return findPath(world, w.cell, (c) => world.needsCleaning(c) && !taken.has(c));
+  }
+
+  /** Route next to the nearest broken ride, or else one due for inspection, that no other mechanic has taken. */
+  private findRideJob(w: Worker): number[] | null {
+    const world = this.world;
+    const taken = new Set(this.workers.filter((o) => o !== w && o.job >= 0).map((o) => o.job));
+    const rides = [...world.buildings.values()].filter((b) => b.def.category === 'ride' && !taken.has(b.id));
+    for (const candidates of [rides.filter((b) => b.phase === 'broken'), rides.filter((b) => b.phase !== 'broken' && needsInspection(world, b))]) {
+      const goals = new Map<number, number>();
+      for (const b of candidates) for (const c of world.serviceCells(b)) if (!goals.has(c)) goals.set(c, b.id);
+      if (!goals.size) continue;
+      const route = findPath(world, w.cell, (c) => goals.has(c));
+      if (!route) continue;
+      w.job = goals.get(route.length ? route[0] : w.cell)!;
+      return route;
+    }
+    return null;
+  }
+
+  /** At the task cell: starts sweeping / repairing / inspecting; false if the job is gone. */
+  private startWork(w: Worker): boolean {
+    const world = this.world;
+    if (w.kind === 'janitor') {
+      if (!world.needsCleaning(w.cell)) return false;
+      w.work = SWEEP_TIME;
+      return true;
+    }
+    const b = world.buildings.get(w.job);
+    if (!b || !world.serviceCells(b).includes(w.cell) || (b.phase !== 'broken' && !needsInspection(world, b))) {
+      w.job = -1;
+      return false;
+    }
+    w.work = b.phase === 'broken' ? REPAIR_TIME : INSPECT_TIME;
+    return true;
+  }
+
+  private finishWork(w: Worker): void {
+    if (w.kind === 'janitor') this.world.clean(w.task);
+    else {
+      const b = this.world.buildings.get(w.job);
+      if (b) service(this.world, b);
+    }
+    w.task = -1;
+    w.job = -1;
   }
 
   /** Worker position in cell units, like `position` for guests. */
@@ -536,6 +845,7 @@ export class Simulation {
       const fee = this.world.entranceFee;
       if (fee > 0) {
         g.money -= fee;
+        g.spent += fee;
         this.world.income('entry', fee);
         this.income.push({ x: LANE_X + boothSide(g.id) * BOOTH_X, y: BOOTH_Z, amount: fee });
       }
@@ -557,7 +867,7 @@ export class Simulation {
       g.next = n;
       g.progress = 0;
     }
-    g.progress += g.speed * dt;
+    g.progress += g.speed * (g.needs.rest > TIRED_SLOW ? TIRED_SPEED : 1) * dt;
     if (g.progress >= 1) {
       g.prevCell = g.cell;
       g.cell = g.next;
@@ -575,12 +885,26 @@ export class Simulation {
       } else this.leave(g);
       return;
     }
+    if (g.bench >= 0 && g.cell === g.bench) {
+      // At the bench: sit down if a seat is still free (someone may have been quicker).
+      const seat = this.world.freeSeat(g.bench);
+      if (seat >= 0) {
+        this.world.takeSeat(g.bench, seat);
+        g.seat = seat;
+        g.state = 'sitting';
+        g.timer = SIT_TIME;
+        return;
+      }
+      g.cooldown = 2;
+      return this.toIdle(g);
+    }
     if (g.target !== null) {
       const b = this.world.buildings.get(g.target);
       if (b && this.world.accessCells(b).includes(g.cell)) {
         // Join the end of the line if there is room; a full line sends the guest elsewhere.
         if (b.queue.length >= this.queuePlaces(b)) {
           this.lastQueueFull = this.time;
+          this.emote(g, 'lineFull', false, b);
           g.cooldown = 4;
           g.lastVisited = b.id;
           return this.toIdle(g);
@@ -610,6 +934,14 @@ export class Simulation {
 
   private queue(g: Guest, dt: number): void {
     const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
+    if (b?.phase === 'broken') {
+      g.happiness -= 5;
+      g.cooldown = 3;
+      g.lastVisited = b.id;
+      this.lastBrokenQueue = this.time;
+      this.emote(g, 'broken', true, b);
+      return this.toIdle(g);
+    }
     // Demolished, moved away, or its queue/entrance/exit broken.
     if (!b || !this.world.accessCells(b).includes(g.cell)) return this.toIdle(g);
     const place = b.queue.indexOf(g.id);
@@ -618,7 +950,9 @@ export class Simulation {
     // Walk down the line to one's place.
     const want = place * QUEUE_SPACING;
     if (g.qDist > want) g.qDist = Math.max(want, g.qDist - g.speed * 0.8 * dt);
-    const slot = b.slots.indexOf(0);
+    // A Ferris wheel takes guests only into the empty place at the bottom; other rides into any free place.
+    const bottom = b.def.stepLoad ? this.bottomSlot(b) : -1;
+    const slot = b.def.stepLoad ? (bottom >= 0 && b.slots[bottom] === 0 ? bottom : -1) : b.slots.indexOf(0);
     if (place === 0 && g.qDist <= 0.01 && slot >= 0 && (!isRide || b.phase === 'loading')) {
       const price = b.price;
       // Guests who paid to enter the park expect cheaper rides and food.
@@ -627,6 +961,8 @@ export class Simulation {
         if (g.money >= price) {
           b.refusals++;
           this.lastTooExpensive = this.time;
+          this.lastExpensive = b;
+          this.emote(g, 'expensive', true, b);
         }
         g.happiness -= 6;
         g.cooldown = 5;
@@ -634,6 +970,7 @@ export class Simulation {
         return this.toIdle(g);
       }
       g.money -= price;
+      g.spent += price;
       // Rides collect tickets for the session and pay out when it ends; shops are paid at the counter.
       if (isRide) b.pending += price;
       else {
@@ -653,6 +990,7 @@ export class Simulation {
     g.timer += dt;
     g.happiness -= (isRide ? 0.3 : 0.8) * dt;
     if (g.timer > (isRide ? MAX_WAIT_RIDE : MAX_WAIT_SHOP)) {
+      this.emote(g, 'waitTooLong', true, b);
       g.happiness -= 8;
       g.cooldown = 4;
       this.toIdle(g);
@@ -684,6 +1022,12 @@ export class Simulation {
       if (r.intensity > g.thrill + 1) joy -= 6;
       g.happiness = Math.min(100, g.happiness + joy);
       g.nausea = Math.min(100, g.nausea + r.nausea * 12 * (1.2 - g.stomach));
+      this.emote(
+        g,
+        r.intensity > g.thrill + 1 ? 'scared' : g.nausea > 60 ? 'queasy' : r.intensity < g.thrill - 3 ? 'bored' : r.excitement >= 4 ? 'thrilled' : 'happy',
+        true,
+        b,
+      );
     } else {
       for (const [n, amount] of Object.entries(b.def.satisfies) as [Need, number][]) {
         g.needs[n] = Math.max(0, g.needs[n] - amount);
@@ -691,7 +1035,10 @@ export class Simulation {
       g.happiness = Math.min(100, g.happiness + b.def.joy);
       // Food and drinks leave a wrapper or a cup once finished.
       if (b.def.goods) g.trash = rand(6, 18);
+      this.emote(g, b.def.satisfies.bladder ? 'relief' : 'yum', true, b);
     }
+    g.visited.push(b.id);
+    if (g.visited.length > VISITS_KEPT) g.visited.shift();
     g.lastVisited = b.id;
     g.cooldown = 0;
     g.state = 'exiting';
@@ -700,6 +1047,8 @@ export class Simulation {
 
   /** Walking out; rides let guests out at their exit, onto the path there. */
   private exiting(g: Guest, b: Building, dt: number): void {
+    // On a Ferris wheel a rider gets off only when their place is at the bottom.
+    if (b.def.stepLoad && g.timer >= EXIT_TIME && this.bottomSlot(b) !== g.slot) return;
     g.timer -= dt;
     if (g.timer > 0) return;
     const ex = this.world.exitAt(b.def, b.x, b.y, b.rot);
@@ -711,6 +1060,25 @@ export class Simulation {
     this.toIdle(g);
   }
 
+  /**
+   * Queues a bubble over the guest. Minor ones (complaints, dirt) at most every EMOTE_GAP seconds per guest;
+   * `important` ones (the outcome of a visit, a refusal) always show.
+   */
+  private emote(g: Guest, emote: Emote, important = false, about?: Building): void {
+    // The guest remembers it (repeats of the same thought just refresh its time) — even when no bubble shows.
+    const b = about?.id ?? -1;
+    const last = g.thoughts[g.thoughts.length - 1];
+    if (last && last.e === emote && last.b === b) last.t = this.time;
+    else {
+      g.thoughts.push({ e: emote, b, t: this.time });
+      if (g.thoughts.length > THOUGHTS_KEPT) g.thoughts.shift();
+    }
+    if (!important && this.time - g.emoteAt < EMOTE_GAP) return;
+    g.emoteAt = this.time;
+    this.emotes.push({ guest: g.id, emote });
+    if (this.emotes.length > 200) this.emotes.shift(); // nobody drains them (no view): keep it bounded
+  }
+
   private toIdle(g: Guest): void {
     const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
     if (b) {
@@ -718,6 +1086,9 @@ export class Simulation {
       const q = b.queue.indexOf(g.id);
       if (q >= 0) b.queue.splice(q, 1);
     }
+    if (g.seat >= 0) this.world.leaveSeat(g.bench, g.seat);
+    g.bench = -1;
+    g.seat = -1;
     g.state = 'idle';
     g.target = null;
     g.slot = -1;
@@ -727,8 +1098,10 @@ export class Simulation {
     if (g.cooldown <= 0) {
       const need = this.urgentNeed(g);
       if (need) {
-        if (this.goTo(g, need)) return;
+        if (need === 'rest' ? this.goToBench(g) : this.goTo(g, need)) return;
         this.lastComplaint[need] = this.time;
+        // "No ride suits me" was just thought (goTo); don't also think "nothing to do".
+        if (!(need === 'fun' && this.lastNoRideForMe === this.time)) this.emote(g, NEED_EMOTE[need]);
         g.happiness -= 4;
         g.cooldown = 6;
       }
@@ -742,7 +1115,7 @@ export class Simulation {
     for (const n of NEEDS) {
       const t = NEED_THRESHOLD[n];
       if (g.needs[n] < t) continue;
-      const s = (g.needs[n] - t) / (100 - t) + 0.01;
+      const s = ((g.needs[n] - t) / (100 - t) + 0.01) * NEED_PRIORITY[n];
       if (s > score) {
         score = s;
         best = n;
@@ -757,7 +1130,10 @@ export class Simulation {
     if (need === 'fun') {
       const rides = all;
       all = all.filter((b) => this.suits(g, b));
-      if (rides.length && !all.length) this.lastNoRideForMe = this.time;
+      if (rides.length && !all.length) {
+        this.lastNoRideForMe = this.time;
+        this.emote(g, 'picky');
+      }
     }
     if (!all.length) return false;
     const attempts = [all];
@@ -816,7 +1192,8 @@ export class Simulation {
   }
 
   private leave(g: Guest): void {
-    g.target = null;
+    // Give up the place in a line (a guest may leave the park straight from a queue).
+    this.toIdle(g);
     const route = findPath(this.world, g.next, (c) => c === this.world.entrance);
     if (!route) {
       g.state = 'gone';
