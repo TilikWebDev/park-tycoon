@@ -1,0 +1,147 @@
+export type Need = 'fun' | 'hunger' | 'thirst' | 'bladder';
+export const NEEDS: Need[] = ['fun', 'hunger', 'thirst', 'bladder'];
+
+/** Role in the simulation. */
+export type BuildingCategory = 'ride' | 'shop' | 'facility' | 'decor';
+
+/** Build menu: top-level category and its subgroups. */
+export const MENU = {
+  rides: ['gentle', 'thrill', 'coaster'],
+  food: ['food', 'drinks'],
+  facilities: ['facilities'],
+  decor: ['plants', 'ornaments'],
+} as const;
+export type MenuId = keyof typeof MENU;
+export type SubMenuId = (typeof MENU)[MenuId][number];
+
+/** Ride ratings on a 0–10 scale, like in tycoon games. */
+export interface Ratings {
+  /** How much fun: drives the fair price and how much guests enjoy it. */
+  excitement: number;
+  /** How thrilling: guests only ride what fits their taste. */
+  intensity: number;
+  /** How likely to make guests sick. */
+  nausea: number;
+}
+
+export interface BuildingDef {
+  id: string;
+  category: BuildingCategory;
+  menu: MenuId;
+  sub: SubMenuId;
+  /** Size in cells, unrotated. */
+  w: number;
+  h: number;
+  /**
+   * Entrance: the cell OUTSIDE the unrotated footprint where guests enter, e.g. [0, h] = below the front-left cell.
+   * Models are built with their front (doors, counters) facing +z, i.e. towards row h. Null for decor.
+   */
+  entrance: [number, number] | null;
+  /** Rides: separate exit cell, same convention as `entrance`. Riders leave there. Null: leave by the entrance. */
+  exit: [number, number] | null;
+  /**
+   * The model is built for a w×h area and drawn scaled by `scale`, centered in the footprint. Rides are drawn bigger
+   * than their original design so they look right next to people; entrance arches and fences stay people-sized.
+   */
+  model: { w: number; h: number; scale: number };
+  /** Build cost, coins. */
+  cost: number;
+  /** Default ticket/item price, coins; also what guests consider a fair price. Each building can change its own. */
+  price: number;
+  /** Running cost per month (maintenance, electricity), coins. */
+  upkeep: number;
+  /** Cost of goods per sale (food, drinks), coins. */
+  goods: number;
+  /** Workers at the building; each is paid a monthly wage. */
+  staff: number;
+  /** Base ratings of a ride before scenery bonuses. Null for anything that isn't a ride. */
+  ratings: Ratings | null;
+  /** Guests inside at once (= seats of the model for rides). */
+  capacity: number;
+  /** Seconds a guest spends inside. */
+  duration: number;
+  /** How much each need drops after a visit (0..100 scale). */
+  satisfies: Partial<Record<Need, number>>;
+  /** Happiness gained after a visit. */
+  joy: number;
+  color: number;
+  icon: string;
+}
+
+type Optional =
+  | 'price'
+  | 'capacity'
+  | 'duration'
+  | 'satisfies'
+  | 'joy'
+  | 'entrance'
+  | 'exit'
+  | 'model'
+  | 'upkeep'
+  | 'goods'
+  | 'staff'
+  | 'ratings';
+type Def = Omit<BuildingDef, Optional> & Partial<Pick<BuildingDef, Optional>>;
+
+const decor = (d: Omit<Def, 'category' | 'menu'>): Def => ({ ...d, category: 'decor', menu: 'decor', entrance: null });
+
+const DEFS: Def[] = [
+  { id: 'carousel', exit: [3, 1], ratings: { excitement: 1.8, intensity: 0.9, nausea: 0.4 }, upkeep: 40, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 3, h: 3, cost: 800, price: 3, capacity: 6, duration: 8, satisfies: { fun: 45 }, joy: 8, color: 0xe0457b, icon: '🎠' },
+  { id: 'ferris', exit: [4, 5], ratings: { excitement: 2.6, intensity: 0.6, nausea: 0.3 }, upkeep: 80, staff: 1, entrance: [2, 5], model: { w: 3, h: 3, scale: 1.6 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 5, h: 5, cost: 2500, price: 4, capacity: 8, duration: 14, satisfies: { fun: 70 }, joy: 14, color: 0xf2c94c, icon: '🎡' },
+  { id: 'bumper', exit: [4, -1], ratings: { excitement: 3.9, intensity: 4.2, nausea: 1.6 }, upkeep: 60, staff: 1, entrance: [2, -1], model: { w: 3, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 5, h: 3, cost: 1500, price: 6, capacity: 6, duration: 9, satisfies: { fun: 55 }, joy: 10, color: 0x3b82d6, icon: '🏎️' },
+  { id: 'ghost', exit: [3, 1], ratings: { excitement: 4.6, intensity: 3.3, nausea: 1.1 }, upkeep: 70, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 3, h: 3, cost: 1800, price: 7, capacity: 6, duration: 8, satisfies: { fun: 60 }, joy: 12, color: 0x5b4a8a, icon: '👻' },
+  { id: 'coaster', exit: [-1, 3], ratings: { excitement: 6.6, intensity: 6.9, nausea: 4.2 }, upkeep: 150, staff: 1, entrance: [-1, 1], model: { w: 5, h: 3, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'coaster', w: 8, h: 5, cost: 6000, price: 10, capacity: 6, duration: 14, satisfies: { fun: 90 }, joy: 20, color: 0xd63c2f, icon: '🎢' },
+  { id: 'burger', upkeep: 15, goods: 2, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'food', w: 1, h: 1, cost: 300, price: 5, capacity: 2, duration: 3, satisfies: { hunger: 60 }, joy: 3, color: 0xe67e22, icon: '🍔' },
+  { id: 'foodcourt', upkeep: 40, goods: 3, staff: 2, entrance: [1, 2], category: 'shop', menu: 'food', sub: 'food', w: 3, h: 2, cost: 1500, price: 7, capacity: 8, duration: 8, satisfies: { hunger: 85, thirst: 60 }, joy: 6, color: 0xf0a04b, icon: '🍽️' },
+  { id: 'drinks', upkeep: 10, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'drinks', w: 1, h: 1, cost: 250, price: 3, capacity: 2, duration: 2, satisfies: { thirst: 65 }, joy: 2, color: 0x2fa7d6, icon: '🥤' },
+  { id: 'icecream', upkeep: 10, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'drinks', w: 1, h: 1, cost: 350, price: 3, capacity: 2, duration: 2, satisfies: { hunger: 20, thirst: 25 }, joy: 6, color: 0xf28bb8, icon: '🍦' },
+  { id: 'toilet', upkeep: 15, entrance: [0, 1], category: 'facility', menu: 'facilities', sub: 'facilities', w: 1, h: 1, cost: 200, price: 0, capacity: 2, duration: 3, satisfies: { bladder: 100 }, joy: 2, color: 0xa9d2f0, icon: '🚻' },
+  decor({ id: 'tree', sub: 'plants', w: 1, h: 1, cost: 20, color: 0x3f8f3a, icon: '🌳' }),
+  decor({ id: 'pine', sub: 'plants', w: 1, h: 1, cost: 25, color: 0x2f7040, icon: '🌲' }),
+  decor({ id: 'bush', sub: 'plants', w: 1, h: 1, cost: 10, color: 0x4ea844, icon: '🌿' }),
+  decor({ id: 'flowers', sub: 'plants', w: 1, h: 1, cost: 15, color: 0xe74c3c, icon: '🌷' }),
+  decor({ id: 'lamp', sub: 'ornaments', w: 1, h: 1, cost: 40, upkeep: 2, color: 0x2d3436, icon: '💡' }),
+  decor({ id: 'bench', sub: 'ornaments', w: 1, h: 1, cost: 30, color: 0x9c6b3f, icon: '🪑' }),
+  decor({ id: 'fountain', sub: 'ornaments', w: 2, h: 2, cost: 400, upkeep: 8, color: 0x5fb8e8, icon: '⛲' }),
+];
+
+export const BUILDINGS: BuildingDef[] = DEFS.map((d) => ({
+  price: 0,
+  upkeep: 0,
+  goods: 0,
+  staff: 0,
+  ratings: null,
+  exit: null,
+  capacity: 0,
+  duration: 0,
+  satisfies: {},
+  joy: 0,
+  entrance: [Math.floor((d.w - 1) / 2), d.h],
+  model: { w: d.w, h: d.h, scale: 1 },
+  ...d,
+}));
+
+/** Quarter turns clockwise (seen from above). */
+export type Rotation = 0 | 1 | 2 | 3;
+
+/** Size on the grid after rotation. */
+export function footprint(def: BuildingDef, rot: Rotation): { w: number; h: number } {
+  return rot % 2 ? { w: def.h, h: def.w } : { w: def.w, h: def.h };
+}
+
+/** Maps a cell of the unrotated footprint (may lie just outside it) to the rotated one; both relative to the top-left. */
+export function rotateCell(def: BuildingDef, rot: Rotation, lx: number, lz: number): [number, number] {
+  const { w, h } = def;
+  switch (rot) {
+    case 0:
+      return [lx, lz];
+    case 1:
+      return [h - 1 - lz, lx];
+    case 2:
+      return [w - 1 - lx, h - 1 - lz];
+    case 3:
+      return [lz, w - 1 - lx];
+  }
+}
+
+export const BUILDING_BY_ID = new Map(BUILDINGS.map((b) => [b.id, b]));
