@@ -20,7 +20,7 @@ import {
   type Point3,
 } from '../game/gate';
 import { BENCH_OFFSET, BENCH_SEAT_Y, ENTER_TIME, ENTERTAIN_RADIUS, EXIT_TIME, LOOSE_BALLOON_LIFE, type Guest, type Simulation, type Worker } from '../game/Simulation';
-import type { Building, World } from '../game/World';
+import { turnOffset, type Building, type World } from '../game/World';
 import { toonMaterial, type Model } from './models';
 
 const MAX = 3000;
@@ -353,12 +353,15 @@ export class Crowd {
       return p;
     }
     if (g.state === 'sitting') {
-      // On the bench at the left of the cell, one of two seats, facing the middle of the path; legs forward.
+      // On the bench (at the side of the cell its turn puts it), one of two seats, facing the middle of the path.
       const scale = g.kid ? KID_SCALE : 1;
-      p.x = (g.bench % GRID_SIZE) + 0.5 + BENCH_OFFSET + 0.02;
-      p.z = Math.floor(g.bench / GRID_SIZE) + 0.5 + (g.seat ? 0.13 : -0.13);
+      const turn = this.world.itemTurn('bench', g.bench);
+      const [ox, oz] = turnOffset(BENCH_OFFSET + 0.02, g.seat ? 0.13 : -0.13, turn);
+      const [fx, fz] = turnOffset(1, 0, turn);
+      p.x = (g.bench % GRID_SIZE) + 0.5 + ox;
+      p.z = Math.floor(g.bench / GRID_SIZE) + 0.5 + oz;
       p.y = BENCH_SEAT_Y - HIP * scale;
-      p.yaw = Math.PI / 2;
+      p.yaw = Math.atan2(fx, fz);
       p.sway = 0;
       this.setLimbs(p, -Math.PI / 2, -Math.PI / 2, -0.3, -0.3);
       return p;

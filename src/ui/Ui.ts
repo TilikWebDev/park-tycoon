@@ -1,4 +1,18 @@
-import { current as currentResearch, FUNDING_COST, isUnlocked, monthsLeft, progress as researchProgress, type Funding } from '../game/research';
+import {
+  categoryOf as researchCategoryOf,
+  RESEARCH,
+  current as currentResearch,
+  FUNDING_COST,
+  hasLeft as hasResearchLeft,
+  isUnlocked,
+  RESEARCH_CATEGORIES,
+  setCategory as setResearchCategory,
+  monthsLeft,
+  progress as researchProgress,
+  revealed as researchRevealed,
+  stage as researchStage,
+  type Funding,
+} from '../game/research';
 import { BUILDING_BY_ID, BUILDINGS, footprint, MENU, NEEDS, type BuildingDef, type MenuId, type Rotation } from '../game/buildings';
 import { BENCH_COST, BIN_COST, LAMP_COST, PATH_COST, QUEUE_COST } from '../game/config';
 import { DARK, darkness, dayPart } from '../game/daynight';
@@ -29,7 +43,15 @@ import type { CameraRig } from '../render/CameraRig';
 export type Tool = string;
 
 /** Actions the UI asks the input controller to do. */
-export type Command = 'move' | 'rotateMove' | 'finishMove' | 'rotatePlacement';
+export type Command = 'rotateMove' | 'finishMove' | 'deleteMove' | 'rotatePlacement';
+
+/** White line icons for the round buttons over a lifted building (24×24, stroke = currentColor). */
+const ICON_TURN =
+  '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.8 3.8v4.4h-4.4"/></svg>';
+const ICON_TRASH =
+  '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M4 7h16"/><path d="M9.5 7V4.5h5V7"/><path d="M6.5 7l1 12.5h9l1-12.5"/><path d="M10.2 11v5.5M13.8 11v5.5"/></svg>';
 
 type Point = { x: number; y: number };
 
@@ -68,7 +90,10 @@ export class Ui {
 
   private readonly commands = new Set<(cmd: Command, b?: Building) => void>();
   private readonly moveCtrl: HTMLElement;
-  private readonly moveHint: HTMLElement;
+  private readonly moveDel: HTMLButtonElement;
+  private readonly moveTurn: HTMLButtonElement;
+  private moveRefund = 0;
+  private disarmTimer = 0;
   private readonly holdRing: HTMLElement;
 
   private readonly listeners = new Set<(tool: Tool) => void>();
@@ -81,6 +106,8 @@ export class Ui {
   private readonly finance: HTMLElement;
   private readonly finCells = new Map<string, HTMLElement>();
   private readonly staffPanel: HTMLElement;
+  private readonly researchPanel: HTMLElement;
+  private readonly resCells = new Map<string, HTMLElement>();
   private readonly helpPanel: HTMLElement;
   private readonly parkPanel: HTMLElement;
   private readonly settings: HTMLElement;
@@ -119,7 +146,8 @@ export class Ui {
     const hud = el('div', 'hud');
     const stats = el('div', 'hud-stats');
     hud.append(stats);
-    this.money = this.hudItem(stats, '💰', t('money'));
+    this.money = this.hudItem(stats, '$', t('money'));
+    this.money.parentElement!.classList.add('hud-money');
     this.money.parentElement!.classList.add('clickable');
     this.money.parentElement!.addEventListener('click', () => this.toggleFinance());
     this.guests = this.hudItem(stats, '👥', t('guests'));
@@ -130,10 +158,12 @@ export class Ui {
     this.date = this.hudItem(stats, '📅', '');
     this.date.parentElement!.classList.add('hud-date');
     // Finance opens from the money in the pill (like the park window from the rating) — no separate button.
+    const researchBtn = hudButton('🔬', t('fin.research'));
+    researchBtn.addEventListener('click', () => this.toggleResearch());
     const staffBtn = hudButton('👷', t('staff'));
     staffBtn.addEventListener('click', () => this.toggleStaff());
     const settingsBtn = hudButton('⚙️', t('settings'));
-    hud.append(el('div', 'hud-spacer'), staffBtn, settingsBtn);
+    hud.append(el('div', 'hud-spacer'), researchBtn, staffBtn, settingsBtn);
 
     // Settings popover under the gear: picture quality and (TEMP) reset.
     const settings = el('div', 'settings');
@@ -144,7 +174,26 @@ export class Ui {
     const reset = el('button', 'help-btn danger');
     reset.append(el('span', 'icon', '🗑️'), el('span', '', t('reset')));
     reset.addEventListener('click', () => confirm(t('reset.confirm')) && onReset());
-    settings.append(reset);
+    // TEMP: development cheats; remove before release (see PROGRESS.md).
+    const researchAll = el('button', 'help-btn');
+    researchAll.append(el('span', 'icon', '🔬'), el('span', '', t('cheat.researchAll')));
+    researchAll.addEventListener('click', () => {
+      const r = this.world.research;
+      const left = RESEARCH.filter((x) => !r.done.has(x.id)).map((x) => x.id);
+      for (const id of left) r.done.add(id);
+      r.current = null;
+      r.points = 0;
+      this.world.researched.push(...left);
+      settings.hidden = true;
+    });
+    const addMoney = el('button', 'help-btn');
+    addMoney.append(el('span', 'icon', '💵'), el('span', '', t('cheat.money')));
+    addMoney.addEventListener('click', () => {
+      this.world.money += 50_000;
+      settings.hidden = true;
+      this.refresh();
+    });
+    settings.append(researchAll, addMoney, reset);
     hud.append(settings);
 
     // Map control: turn the view by 45°.
@@ -162,15 +211,33 @@ export class Ui {
     this.toastEl = el('div', 'toast');
     this.toastEl.style.opacity = '0';
 
+    // Over a lifted building: turn and demolish, drawn icons (emoji sit off-center in a round button).
     this.moveCtrl = el('div', 'move-ctrl');
     this.moveCtrl.hidden = true;
-    this.moveHint = el('div', 'move-hint', t('move.hint'));
-    const turn = el('button', 'round turn', '🔄');
+    const turn = el('button', 'round turn');
+    turn.innerHTML = ICON_TURN;
     turn.title = t('turn.building');
     turn.addEventListener('click', () => this.emit('rotateMove'));
+    this.moveTurn = turn;
+    // Demolish asks for a second tap: it sits right next to "turn", a slip would cost a building.
+    const del = el('button', 'round del');
+    del.innerHTML = ICON_TRASH;
+    del.title = t('panel.demolish');
+    this.moveDel = del;
+    del.addEventListener('click', () => {
+      if (!del.classList.contains('armed')) {
+        del.classList.add('armed');
+        this.toast(`🧨 ${t('move.deleteConfirm').replace('{c}', this.price(this.moveRefund))}`);
+        clearTimeout(this.disarmTimer);
+        this.disarmTimer = window.setTimeout(() => del.classList.remove('armed'), 3000);
+        return;
+      }
+      del.classList.remove('armed');
+      this.emit('deleteMove');
+    });
     const buttons = el('div', 'move-buttons');
-    buttons.append(turn);
-    this.moveCtrl.append(this.moveHint, buttons);
+    buttons.append(turn, del);
+    this.moveCtrl.append(buttons);
 
     // Ring that fills while a building is held, like the arrow meter in farm games.
     this.holdRing = el('div', 'hold-ring');
@@ -181,6 +248,8 @@ export class Ui {
     this.staffPanel = this.buildStaff();
     this.staffPanel.hidden = true;
     this.finance.hidden = true;
+    this.researchPanel = this.buildResearch();
+    this.researchPanel.hidden = true;
     this.helpPanel = el('div', 'finance help');
     this.helpPanel.hidden = true;
     this.parkPanel = this.buildParkWindow();
@@ -204,7 +273,7 @@ export class Ui {
       this.guestPanel.append(head, this.guestBody, actions);
     }
 
-    root.append(hud, rotate, this.hint, this.panel, this.finance, this.staffPanel, this.helpPanel, this.parkPanel, this.guestPanel, this.moveCtrl, this.holdRing, this.menu, this.selected, this.toastEl, this.buildBar());
+    root.append(hud, rotate, this.hint, this.panel, this.finance, this.staffPanel, this.researchPanel, this.helpPanel, this.parkPanel, this.guestPanel, this.moveCtrl, this.holdRing, this.menu, this.selected, this.toastEl, this.buildBar());
     this.setTool('pan');
     this.refresh();
     setInterval(() => this.refresh(), 250);
@@ -222,6 +291,12 @@ export class Ui {
     for (const fn of this.commands) fn(cmd, b);
   }
 
+  /** Right click / two-finger tap on the map: back to "View", the build menu closes. */
+  cancelBuild(): void {
+    if (this.openMenu) this.toggleMenu(null);
+    if (this.tool !== 'pan') this.setTool('pan');
+  }
+
   /** Turns the building about to be placed by 90°. */
   rotatePlacement(): void {
     this.manualRot = true;
@@ -229,10 +304,16 @@ export class Ui {
     this.emit('rotatePlacement');
   }
 
-  /** Shows/hides ⟳ next to the selected building; `ok` = it fits where it is drawn now. */
-  setMoveState(active: boolean, ok: boolean): void {
+  /**
+   * Shows/hides the turn and demolish buttons over the selected building; `ok` = it fits where it is drawn now,
+   * `refund` = what demolishing it gives back (shown when asking to confirm).
+   */
+  setMoveState(active: boolean, ok: boolean, refund = 0, canTurn = true): void {
+    if (this.moveCtrl.hidden === active) this.moveDel.classList.remove('armed');
     this.moveCtrl.hidden = !active;
-    this.moveHint.textContent = ok ? t('move.hint') : t('move.bad');
+    // Path tiles, bins, lamps and benches have no turning: only the trash button.
+    this.moveTurn.hidden = !canTurn;
+    this.moveRefund = refund;
     this.moveCtrl.classList.toggle('bad', !ok);
     if (active) {
       this.hidePanel();
@@ -316,11 +397,17 @@ export class Ui {
 
   // ---------- finance ----------
 
+  /** Opens the finance window (does nothing if it is already open). */
+  openFinance(): void {
+    if (this.finance.hidden) this.toggleFinance();
+  }
+
   private toggleFinance(): void {
     this.finance.hidden = !this.finance.hidden;
     this.settings.hidden = true;
     if (!this.finance.hidden) {
       this.staffPanel.hidden = true;
+      this.researchPanel.hidden = true;
       this.helpPanel.hidden = true;
       this.hidePanel();
       this.toggleMenu(null);
@@ -349,6 +436,13 @@ export class Ui {
     this.guestId = null;
     this.following = false;
     this.guestPanel.hidden = true;
+    this.syncGuestView();
+  }
+
+  /** The player moved the camera by hand: the camera stops following the guest (the guest window stays open). */
+  stopFollowing(): void {
+    if (!this.following) return;
+    this.following = false;
     this.syncGuestView();
   }
 
@@ -430,6 +524,7 @@ export class Ui {
       g.balloon ? `🎈 ${t('guest.item.balloon')}` : '',
       g.map ? `🗺️ ${t('guest.item.map')}` : '',
       g.umbrella ? `☂️ ${t('guest.item.umbrella')}` : '',
+      g.souvenir ? `🧢 ${t('guest.item.souvenir')}` : '',
     ].filter(Boolean);
     row(t('guest.items'), items.length ? items.join(', ') : '—');
     row(t('guest.time'), `${Math.floor(g.age / DAY_SECONDS)} ${t('guest.days')}`);
@@ -518,6 +613,7 @@ export class Ui {
     this.settings.hidden = true;
     if (!this.staffPanel.hidden) {
       this.finance.hidden = true;
+      this.researchPanel.hidden = true;
       this.helpPanel.hidden = true;
       this.hidePanel();
       this.toggleMenu(null);
@@ -640,25 +736,86 @@ export class Ui {
     stepper.append(minus, feeValue, plus);
     opts.append(optRow(t('fin.fee'), t('fin.feeHint'), stepper));
 
-    // Research: funding level stepper; the hint says what is being researched and how far along it is.
+    f.append(opts);
+    return f;
+  }
+
+  // ---------- research window ----------
+
+  private toggleResearch(): void {
+    const open = this.researchPanel.hidden;
+    this.closeWindows();
+    this.researchPanel.hidden = !open;
+    if (open) this.refreshResearch();
+  }
+
+  /**
+   * Research window (🔬 in the top bar): a card with what is being researched (a mystery until stage 3), the stage,
+   * a progress bar and when it opens; then the funding stepper and the category toggles. Built once, refreshed.
+   */
+  private buildResearch(): HTMLElement {
+    const f = el('div', 'finance research-win');
+    const head = el('div', 'panel-head', `🔬 ${t('fin.research')}`);
+    const close = el('button', 'panel-close', '✕');
+    close.addEventListener('click', () => (f.hidden = true));
+    head.append(close);
+    f.append(head);
+    const res = el('div', 'opts first');
+    const card = el('div', 'res-card');
+    const cardIcon = el('div', 'res-card-icon');
+    const cardBody = el('div', 'res-card-body');
+    const cardTitle = el('div', 'res-card-title');
+    const cardStage = el('div', 'res-card-stage');
+    const bar = el('div', 'res-bar');
+    const barFill = el('div', 'res-bar-fill');
+    const barPct = el('span', 'res-bar-pct');
+    bar.append(barFill, barPct);
+    const cardEta = el('div', 'res-card-eta');
+    cardBody.append(cardTitle, cardStage, bar, cardEta);
+    card.append(cardIcon, cardBody);
+    res.append(card);
+    for (const [k, v] of Object.entries({ resCard: card, resIcon: cardIcon, resTitle: cardTitle, resStage: cardStage, resBar: bar, resFill: barFill, resPct: barPct, resEta: cardEta })) {
+      this.resCells.set(k, v);
+    }
+
     const resValue = el('b');
-    this.finCells.set('research', resValue);
-    const resHint = el('span');
-    this.finCells.set('researchHint', resHint);
+    this.resCells.set('research', resValue);
     const rMinus = el('button', 'step', '−');
     const rPlus = el('button', 'step', '+');
     const setFunding = (v: number) => {
       this.world.research.funding = Math.max(0, Math.min(3, v)) as Funding;
-      this.refreshFinance();
+      this.refreshResearch();
     };
     rMinus.addEventListener('click', () => setFunding(this.world.research.funding - 1));
     rPlus.addEventListener('click', () => setFunding(this.world.research.funding + 1));
+    this.resCells.set('resMinus', rMinus);
+    this.resCells.set('resPlus', rPlus);
     const rStepper = el('span', 'stepper');
     rStepper.append(rMinus, resValue, rPlus);
-    const resRow = optRow(t('fin.research'), '', rStepper);
-    resRow.querySelector('.opt-hint')!.append(resHint);
-    opts.append(resRow);
-    f.append(opts);
+    const fundRow = optRow(t('fin.research.funding'), '', rStepper);
+    this.resCells.set('resCost', fundRow.querySelector('.opt-hint') as HTMLElement);
+    res.append(fundRow);
+
+    // Research priorities: one toggle per build-menu category; the next item comes from the checked ones.
+    const cats = el('div', 'res-cats');
+    for (const cat of RESEARCH_CATEGORIES) {
+      // Icon over a short label: the four always fit in one row.
+      const b = el('button', 'chip-btn res-cat');
+      b.append(el('span', 'res-cat-icon', MENU_ICONS[cat]), el('span', 'res-cat-name', cat === 'food' ? t('menu.food.short') : t(`menu.${cat}`)));
+      b.addEventListener('click', () => {
+        // The last checked category can't be turned off (setCategory refuses): at least one stays on.
+        setResearchCategory(this.world.research, cat, !this.world.research.categories.has(cat));
+        this.refreshResearch();
+      });
+      this.resCells.set(`cat.${cat}`, b);
+      cats.append(b);
+    }
+    const catRow = el('div', 'opt res-cats-row');
+    const catText = el('div', 'opt-text');
+    catText.append(el('span', 'opt-label', t('fin.research.priorities')), el('span', 'opt-hint', t('fin.research.prioritiesHint')));
+    catRow.append(catText, cats);
+    res.append(catRow);
+    f.append(res);
     return f;
   }
 
@@ -685,18 +842,53 @@ export class Ui {
     (this.finCells.get('repay') as HTMLButtonElement).disabled = this.world.loan < LOAN_STEP || this.world.money < LOAN_STEP;
     (this.finCells.get('borrow') as HTMLButtonElement).disabled = this.world.loan + LOAN_STEP > MAX_LOAN;
     this.finCells.get('fee')!.textContent = this.world.entranceFee ? this.price(this.world.entranceFee) : t('free');
+  }
+
+  private refreshResearch(): void {
     const r = this.world.research;
     const cur = currentResearch(r);
-    this.finCells.get('research')!.textContent = t(`fin.funding.${r.funding}`);
-    const hint = this.finCells.get('researchHint')!;
-    if (!cur) hint.textContent = t('fin.researchDone');
-    else {
+    const cell = (k: string) => this.resCells.get(k)!;
+    cell('research').textContent = t(`fin.funding.${r.funding}`);
+    (cell('resMinus') as HTMLButtonElement).disabled = r.funding <= 0;
+    (cell('resPlus') as HTMLButtonElement).disabled = r.funding >= 3;
+    cell('resCost').textContent = !cur
+      ? t('fin.research.fundingDone')
+      : r.funding
+        ? t('fin.research.fundingHint').replace('{c}', this.price(FUNDING_COST[r.funding]))
+        : t('fin.research.fundingOff');
+    // Card: until stage 3 only the kind of building is known (a "?" icon, no date); then its icon, name and months.
+    const card = cell('resCard');
+    card.classList.toggle('done', !cur);
+    card.classList.toggle('stopped', !!cur && !r.funding);
+    cell('resBar').hidden = !cur;
+    cell('resStage').hidden = !cur;
+    if (!cur) {
+      cell('resIcon').textContent = '✅';
+      cell('resTitle').textContent = t('fin.researchDone');
+      cell('resEta').textContent = t('fin.research.doneHint');
+    } else {
+      const known = researchRevealed(r);
+      const st = researchStage(r);
+      const pct = Math.floor(researchProgress(r) * 100);
       const left = monthsLeft(r);
-      hint.textContent = t('fin.researchNow')
-        .replace('{b}', t(`b.${cur.id}`))
-        .replace('{p}', String(Math.floor(researchProgress(r) * 100)))
-        .replace('{c}', this.price(FUNDING_COST[r.funding]))
-        .replace('{m}', Number.isFinite(left) ? String(Math.ceil(left)) : '∞');
+      cell('resIcon').textContent = known ? BUILDING_BY_ID.get(cur.id)!.icon : '❓';
+      cell('resTitle').textContent = known ? t(`b.${cur.id}`) : t(`fin.research.kind.${researchCategoryOf(cur.id)}`);
+      cell('resStage').textContent = t('fin.research.stageOf').replace('{n}', String(st + 1)).replace('{s}', t(`fin.research.stage.${st}`));
+      cell('resFill').style.width = `${pct}%`;
+      cell('resPct').textContent = `${pct} %`;
+      cell('resEta').textContent = !r.funding
+        ? t('fin.research.stopped')
+        : known
+          ? t('fin.research.eta').replace('{m}', String(Math.max(1, Math.ceil(left))))
+          : t('fin.research.etaSecret');
+    }
+    // Priority toggles: on/off; a category with nothing left to research is greyed out with a check mark.
+    for (const cat of RESEARCH_CATEGORIES) {
+      const b = cell(`cat.${cat}`) as HTMLButtonElement;
+      const left = hasResearchLeft(r, cat);
+      b.disabled = !left;
+      b.classList.toggle('on', left && r.categories.has(cat));
+      b.title = t(left ? 'fin.research.toggleHint' : 'fin.research.catDone');
     }
   }
 
@@ -744,8 +936,14 @@ export class Ui {
     this.openMenu = id;
     this.menu.hidden = !id;
     if (id) {
+      // The build menu replaces any open window (they would stack on a phone).
       this.hidePanel();
       this.helpPanel.hidden = true;
+      this.finance.hidden = true;
+      this.staffPanel.hidden = true;
+      this.researchPanel.hidden = true;
+      this.parkPanel.hidden = true;
+      this.settings.hidden = true;
       this.renderMenu(id);
     }
     this.syncMenuButtons();
@@ -770,9 +968,9 @@ export class Ui {
       this.menu.append(grid);
     }
     // Group titles only when the menu has more than one group (otherwise they repeat the menu title).
-    const groups = MENU[id].filter((sub) => BUILDINGS.some((d) => d.menu === id && d.sub === sub && !d.hidden));
+    const groups = MENU[id].filter((sub) => BUILDINGS.some((d) => d.menu === id && d.sub === sub && this.listed(d)));
     for (const sub of groups) {
-      const defs = BUILDINGS.filter((d) => d.menu === id && d.sub === sub && !d.hidden);
+      const defs = BUILDINGS.filter((d) => d.menu === id && d.sub === sub && this.listed(d));
       if (groups.length > 1) this.menu.append(el('div', 'menu-sub', t(`sub.${sub}`)));
       const grid = el('div', 'menu-grid');
       for (const d of defs) grid.append(this.card(d));
@@ -796,18 +994,27 @@ export class Ui {
     return c;
   }
 
+  /**
+   * Whether the build menu lists a building: researched ones, and the one being researched once its name is known
+   * (last stage). Everything else is a surprise, as in the tycoons.
+   */
+  private listed(d: BuildingDef): boolean {
+    if (d.hidden) return false;
+    const r = this.world.research;
+    return isUnlocked(r, d.id) || (researchRevealed(r) && currentResearch(r)?.id === d.id);
+  }
+
   private card(d: BuildingDef): HTMLButtonElement {
     const c = el('button', 'card');
     c.classList.toggle('active', this.tool === d.id);
     if (!isUnlocked(this.world.research, d.id)) {
-      // Not researched yet: shown so the player knows what's coming, but can't be built.
-      const next = currentResearch(this.world.research)?.id === d.id;
+      // Being finished by research: shown greyed so the player can save up for it, but can't be built yet.
       c.classList.add('locked');
       c.append(el('span', 'icon', d.icon), el('span', 'name', t(`b.${d.id}`)));
       const meta = el('span', 'meta');
-      meta.append(el('span', 'cost', this.price(d.cost)), el('span', 'size', next ? t('fin.research.next') : t('fin.research.locked')));
+      meta.append(el('span', 'cost', this.price(d.cost)), el('span', 'size', t('fin.research.next')));
       c.append(meta);
-      c.addEventListener('click', () => this.toast(`🔬 ${t(next ? 'fin.research.nextToast' : 'fin.research.lockedToast')}`));
+      c.addEventListener('click', () => this.toast(`🔬 ${t('fin.research.nextToast')}`));
       return c;
     }
     c.append(el('span', 'icon', d.icon), el('span', 'name', t(`b.${d.id}`)));
@@ -824,8 +1031,21 @@ export class Ui {
     return c;
   }
 
+  /** Chip element with the price of the selected path item; shows the whole line's price while one is drawn. */
+  private selectedCost: HTMLElement | null = null;
+
+  /** While a path/queue line is drawn: its price in the chip (null — back to the price per tile). */
+  showLineCost(cost: number | null): void {
+    const c = this.selectedCost;
+    const item = PATH_ITEMS.find((p) => p.id === this.tool);
+    if (!c || !item) return;
+    c.textContent = cost === null ? ` ${this.price(item.cost)}` : ` ${t('selected.lineCost').replace('{c}', this.price(cost))}`;
+    c.classList.toggle('expensive', cost !== null && cost > this.world.money);
+  }
+
   /** Chip above the bar with the building being placed and a cancel button. */
   private renderSelected(): void {
+    this.selectedCost = null;
     const d = BUILDING_BY_ID.get(this.tool);
     const item = PATH_ITEMS.find((p) => p.id === this.tool);
     this.selected.hidden = !d && !item;
@@ -834,7 +1054,9 @@ export class Ui {
       // Path tools: what is being laid, how, and a cancel button.
       const text = el('div');
       const info = el('div', 'selected-info');
-      info.append(el('b', '', `${item.icon} ${t(PATH_ITEM_NAME[item.id])}`), el('span', 'cost', ` ${this.price(item.cost)}`));
+      const cost = el('span', 'cost', ` ${this.price(item.cost)}`);
+      this.selectedCost = cost;
+      info.append(el('b', '', `${item.icon} ${t(PATH_ITEM_NAME[item.id])}`), cost);
       text.append(info, el('div', 'selected-hint', t(item.hint === 'drag' ? 'selected.dragHint' : 'selected.itemHint')));
       const cancel = el('button', 'selected-cancel', `✕ ${t('cancel')}`);
       cancel.addEventListener('click', () => this.setTool('pan'));
@@ -856,7 +1078,7 @@ export class Ui {
   }
 
   private price(n: number): string {
-    return `${this.fmt.format(n)} 💰`;
+    return `${this.fmt.format(n)} $`;
   }
 
   private refreshAffordability(): void {
@@ -865,11 +1087,17 @@ export class Ui {
 
   // ---------- periodic refresh ----------
 
+  /** Research item whose greyed card the build menu shows (null — none), to redraw the menu when it changes. */
+  private shownResearch: string | null = null;
+
   private refresh(): void {
     // Newly researched buildings: a toast each, and the open build menu shows them unlocked.
     const done = this.world.researched.splice(0);
-    for (const id of done) this.toast(`🔬 ${t(`b.${id}`)}: ${t('toast.researched')}`);
-    if (done.length && this.openMenu) this.renderMenu(this.openMenu);
+    for (const id of done) this.toast(`🔬 ${t('toast.researched').replace('{b}', t(`b.${id}`))}`);
+    // The open build menu also changes when the item being researched gets its name (a greyed card shows up).
+    const shown = researchRevealed(this.world.research) ? currentResearch(this.world.research)!.id : null;
+    if ((done.length || shown !== this.shownResearch) && this.openMenu) this.renderMenu(this.openMenu);
+    this.shownResearch = shown;
     this.money.textContent = this.fmt.format(this.world.money);
     this.money.parentElement!.classList.toggle('negative', this.world.money < 0);
     const m = this.world.month + FIRST_MONTH;
@@ -883,6 +1111,7 @@ export class Ui {
     this.date.append(`${this.world.dayOfMonth} ${t(`month.${m % 12}`)}`, el('span', 'hud-year', ` · ${t('year')} ${Math.floor(m / 12) + 1}`));
     if (!this.finance.hidden) this.refreshFinance();
     if (!this.staffPanel.hidden) this.refreshStaff();
+    if (!this.researchPanel.hidden) this.refreshResearch();
     if (!this.parkPanel.hidden) this.refreshParkWindow();
     if (this.guestId !== null) this.refreshGuest();
     this.rating.textContent = this.sim.ratingParts ? String(this.world.parkRating) : '—';
@@ -1061,6 +1290,7 @@ export class Ui {
     this.finance.hidden = true;
     this.parkPanel.hidden = true;
     this.staffPanel.hidden = true;
+    this.researchPanel.hidden = true;
     this.helpPanel.hidden = true;
     this.hidePanel();
     this.toggleMenu(null);
@@ -1134,19 +1364,8 @@ export class Ui {
     } else if (!this.world.connected(b)) this.panel.append(el('div', 'ctx-warn', `⚠️ ${t('warn.cutOffOne')}`));
     if (b.phase === 'broken') this.panel.append(el('div', 'ctx-warn', `🔧 ${t('warn.rideBroken')}`));
     if (d.exit && !this.world.hasExit(b)) this.panel.append(el('div', 'ctx-warn', `⚠️ ${t('warn.noExit')}`));
-    const actions = el('div', 'ctx-actions');
-    const action = (icon: string, label: string, cls: string, fn: () => void) => {
-      const a = el('button', `ctx-btn ${cls}`);
-      a.append(el('span', 'icon', icon), el('span', '', label));
-      a.addEventListener('click', fn);
-      actions.append(a);
-    };
-    action('✥', t('ctx.move'), 'move', () => this.emit('move', b));
-    action('🧨', t('panel.demolish'), 'demolish', () => {
-      this.world.bulldoze(b.x, b.y);
-      this.hidePanel();
-    });
-    this.panel.append(actions);
+    // Moving and demolishing are done by holding the building (turn and trash buttons appear over it): a hint.
+    this.panel.append(el('div', 'ctx-hint', `✋ ${t('ctx.holdHint')}`));
   }
 }
 

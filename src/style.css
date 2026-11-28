@@ -1,32 +1,45 @@
 /*
- * UI styles. One look for everything (see docs/art-style.md): dark, slightly see-through green-grey panels with
- * rounded corners, light text, gold for the active/important thing, red only for danger. Phones (≤ 560px wide):
- * windows and menus become sheets above the bottom bar, everything a bit tighter.
+ * UI styles: a cozy "candy" game look (see docs/art-style.md). Cream panels with a thick wooden edge and a drop
+ * edge underneath, a gold ribbon header on every window, round red close buttons, chunky buttons with a darker
+ * bottom edge that "press in", colored icon badges. One font — Nunito (src/ui/fonts.ts), heavy weights.
+ * Every window, menu and panel has the same inner padding (--pad), so headers, rows and buttons line up.
+ * Phones (≤ 560px wide): windows and menus become sheets above the bottom bar, everything a bit tighter.
  */
 
 :root {
-  /* Cozy light theme: cream paper panels with a wooden edge, chunky rounded buttons, warm brown text. */
-  --panel: rgba(255, 246, 228, 0.97);
-  --raised: #fffaf0;
+  --panel: #fff8ea;
+  --raised: #fffdf7;
   --raised-hi: #fff1d6;
   --sunken: rgba(140, 95, 50, 0.12);
-  --line: rgba(140, 95, 50, 0.18);
+  --line: rgba(140, 95, 50, 0.16);
+  --line-strong: #e6cfae;
   --edge: #c08a52;
+  --edge-dark: #8f5d33;
   --text: #4a3322;
   --muted: #8f7258;
   --gold: #f0a535;
+  --gold-dark: #c97d1c;
   --gold-bg: #ffe3a8;
   --blue: #4aa0e0;
-  --red: #e05a4a;
-  --red-bg: #ffd9d2;
-  --r-lg: 18px;
-  --r-md: 13px;
-  --r-sm: 9px;
-  --shadow: 0 4px 0 rgba(150, 100, 55, 0.35), 0 10px 22px rgba(60, 40, 20, 0.18);
+  --blue-dark: #2f78b8;
+  --green: #5db85a;
+  --green-dark: #3e8f3c;
+  --red: #e8604f;
+  --red-dark: #b9402f;
+  --red-bg: #ffe0d9;
+  --r-lg: 22px;
+  --r-md: 16px;
+  --r-sm: 12px;
+  /* Inner padding of windows, menus and panels. */
+  --pad: 14px;
+  --shadow: 0 5px 0 rgba(143, 93, 51, 0.5), 0 12px 26px rgba(60, 40, 20, 0.22);
+  /* Chunky button: a darker bottom edge; pressed, it sinks in. */
+  --btn-edge: inset 0 -3px 0 rgba(0, 0, 0, 0.18), 0 2px 0 rgba(0, 0, 0, 0.12);
+  --btn-edge-pressed: inset 0 -1px 0 rgba(0, 0, 0, 0.18);
   /* Height of the bottom bar: sheets, menus, toasts and notices sit above it. */
-  --bar-h: 76px;
+  --bar-h: 84px;
   --gap: 8px;
-  --font: ui-rounded, 'SF Pro Rounded', 'Arial Rounded MT Bold', 'Nunito', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font: 'Nunito Game', ui-rounded, 'SF Pro Rounded', 'Arial Rounded MT Bold', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
 }
 
 html,
@@ -53,7 +66,8 @@ body {
   inset: 0;
   pointer-events: none;
   color: var(--text);
-  font-size: 13px;
+  font-size: 13.5px;
+  font-weight: 650;
   line-height: 1.35;
   font-variant-numeric: tabular-nums;
 }
@@ -64,58 +78,90 @@ body {
   cursor: pointer;
   border: none;
   -webkit-tap-highlight-color: transparent;
+  transition: transform 0.08s, box-shadow 0.08s, filter 0.12s;
+}
+
+#ui b,
+#ui strong {
+  font-weight: 850;
 }
 
 [hidden] {
   display: none !important;
 }
 
+/* No scrollbars in windows and menus (they cut the header ribbon): scroll with a finger or the wheel, as in games. */
+#ui * {
+  scrollbar-width: none;
+}
+
+#ui *::-webkit-scrollbar {
+  display: none;
+}
+
 /* ---------- shared bits ---------- */
 
-/* A floating surface: panels, windows, menus, chips. */
+/* A floating surface: panels, windows, menus, chips. Thick wooden edge, a drop edge underneath. */
 .hud-stats,
 .hud-btn,
 .map-btn,
 .settings,
 .notice,
-.toast,
 .ctx,
 .menu,
 .selected,
-.finance,
-.move-hint {
+.finance {
   background: var(--panel);
-  border: 1px solid var(--edge);
-  box-shadow: var(--shadow), inset 0 0 0 2px var(--edge);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  border: 3px solid var(--edge);
+  box-shadow: var(--shadow), inset 0 2px 0 #fff;
 }
 
-.panel-head {
+/* Window header: a gold ribbon across the top (stays put while the window scrolls), title in white. */
+.panel-head,
+.menu-head {
+  position: sticky;
+  /* Sticky offsets count from the padding edge inward: minus the padding keeps the ribbon flush with the top. */
+  top: calc(-1 * var(--pad));
+  z-index: 2;
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  font-weight: 700;
-  font-size: 15px;
-  margin-bottom: 8px;
+  margin: calc(-1 * var(--pad)) calc(-1 * var(--pad)) 12px;
+  padding: 9px 9px 9px var(--pad);
+  border-radius: calc(var(--r-lg) - 3px) calc(var(--r-lg) - 3px) 0 0;
+  background: linear-gradient(#ffd56f, #f4ae3e);
+  border-bottom: 3px solid var(--gold-dark);
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.55);
+  color: #fff;
+  font-size: 17px;
+  font-weight: 900;
+  letter-spacing: 0.01em;
+  text-shadow: 0 2px 0 rgba(150, 85, 15, 0.6);
 }
 
+/* Round red "✕" in the header. */
 .panel-close,
 .menu-close {
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
-  background: var(--raised) !important;
-  font-size: 13px;
+  background: linear-gradient(#ff8a78, var(--red)) !important;
+  border: 2.5px solid #fff !important;
+  color: #fff !important;
+  font-size: 14px;
+  font-weight: 900;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.25);
+  box-shadow: 0 2px 0 var(--red-dark), 0 3px 6px rgba(0, 0, 0, 0.18);
   display: grid;
   place-items: center;
 }
 
 .panel-close:active,
 .menu-close:active {
-  background: var(--raised-hi) !important;
+  transform: translateY(2px);
+  box-shadow: 0 0 0 var(--red-dark);
 }
 
 .panel-row,
@@ -124,7 +170,8 @@ body {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  padding: 4px 0;
+  min-height: 30px;
+  padding: 3px 0;
 }
 
 .panel-row + .panel-row {
@@ -133,28 +180,30 @@ body {
 
 .panel-row b,
 .fin-row b {
-  font-weight: 700;
+  font-weight: 850;
   text-align: right;
 }
 
 .fin-hint,
 .selected-hint {
-  font-size: 11px;
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--muted);
 }
 
 .meter {
-  height: 8px;
-  border-radius: 4px;
+  height: 10px;
+  border-radius: 5px;
   overflow: hidden;
   background: var(--sunken);
-  box-shadow: inset 0 0 0 1px var(--line);
+  box-shadow: inset 0 1px 2px rgba(80, 50, 20, 0.2);
 }
 
 .meter i {
   display: block;
   height: 100%;
-  border-radius: 4px;
+  border-radius: 5px;
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.35);
 }
 
 .meter .lvl-low { background: #78c97a; }
@@ -169,18 +218,28 @@ body {
   gap: 6px;
 }
 
+/* − / + : small blue candy buttons. */
 .step {
-  width: 26px;
-  height: 24px;
+  width: 30px;
+  height: 30px;
   padding: 0;
-  border-radius: var(--r-sm);
-  background: var(--blue) !important;
-  font-weight: 800;
+  border-radius: 10px;
+  background: linear-gradient(#72bdf2, var(--blue)) !important;
+  color: #fff !important;
+  font-size: 17px;
+  font-weight: 900;
   line-height: 1;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.25);
+  box-shadow: var(--btn-edge);
 }
 
-.step:active {
-  filter: brightness(1.15);
+.step:active,
+.chip-btn:active,
+.help-btn:active,
+.selected-cancel:active,
+.selected-turn:active {
+  transform: translateY(2px);
+  box-shadow: var(--btn-edge-pressed);
 }
 
 /* Text button with an icon (help actions, follow, settings). */
@@ -188,39 +247,58 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 12px;
+  padding: 9px 14px;
   border-radius: var(--r-md);
   background: var(--raised) !important;
-  font-weight: 700;
-}
-
-.help-btn:active {
-  background: var(--raised-hi) !important;
+  border: 2px solid var(--line-strong) !important;
+  font-weight: 800;
+  box-shadow: 0 3px 0 var(--line-strong);
 }
 
 .help-btn.active {
   background: var(--gold-bg) !important;
-  box-shadow: inset 0 0 0 2px var(--gold);
+  border-color: var(--gold) !important;
+  box-shadow: 0 3px 0 var(--gold-dark);
 }
 
 .help-btn.danger {
-  background: var(--red) !important;
+  background: linear-gradient(#ff8a78, var(--red)) !important;
+  border-color: var(--red-dark) !important;
+  color: #fff !important;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.25);
+  box-shadow: 0 3px 0 var(--red-dark);
 }
 
 .help-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 10px;
+  gap: 8px;
+  margin-top: 12px;
 }
 
+/* Group title in a menu: small heavy label with a line running to the right. */
 .menu-sub {
-  margin: 10px 0 6px;
-  font-size: 11px;
-  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 8px;
+  font-size: 11.5px;
+  font-weight: 900;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
+  letter-spacing: 0.07em;
+  color: var(--edge);
+}
+
+.menu-sub::after {
+  content: '';
+  flex: 1;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--line-strong);
+}
+
+.menu-head + .menu-sub {
+  margin-top: 0;
 }
 
 /* ---------- top bar ---------- */
@@ -236,44 +314,66 @@ body {
   align-items: flex-start;
 }
 
-/* The park's numbers in one pill with thin dividers. */
+/* The park's numbers in one pill; each number has its icon in a colored round badge. */
 .hud-stats {
   pointer-events: auto;
   display: flex;
   align-items: center;
   min-width: 0;
-  border-radius: var(--r-md);
+  padding: 3px;
+  gap: 2px;
+  border-radius: 999px;
   overflow: hidden;
 }
 
 .hud-item {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 7px 10px;
-  font-weight: 700;
-  font-size: 14px;
+  gap: 6px;
+  padding: 2px 10px 2px 2px;
+  border-radius: 999px;
+  font-weight: 900;
+  font-size: 15px;
   white-space: nowrap;
 }
 
-.hud-item + .hud-item {
-  border-left: 1px solid var(--line);
+.hud-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  font-size: 15px;
+  line-height: 1;
+  background: var(--gold-bg);
+  box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.12), inset 0 2px 0 rgba(255, 255, 255, 0.6);
 }
 
-.hud-icon {
-  font-size: 13px;
+/* Badge colors: money, guests, mood, rating, date. Money is a green "$" on a gold coin. */
+.hud-item:nth-child(1) .hud-icon { background: #ffd978; }
+
+.hud-money .hud-icon {
+  color: #2f8a3a;
+  font-size: 17px;
+  font-weight: 900;
+  box-shadow: inset 0 0 0 2px #f0b93a, inset 0 -3px 0 rgba(0, 0, 0, 0.12);
 }
+.hud-item:nth-child(2) .hud-icon { background: #bfe0ff; }
+.hud-item:nth-child(3) .hud-icon { background: #c9efb4; }
+.hud-item:nth-child(4) .hud-icon { background: #ffe39a; }
+.hud-item:nth-child(5) .hud-icon { background: #ffd3c2; }
 
 .hud-item.clickable {
   cursor: pointer;
 }
 
 .hud-item.clickable:active {
-  background: var(--raised);
+  background: var(--raised-hi);
 }
 
 .hud-item.negative .hud-value {
-  color: #d0453a;
+  color: var(--red-dark);
 }
 
 .hud-spacer {
@@ -284,42 +384,41 @@ body {
 .map-btn {
   pointer-events: auto;
   flex: 0 0 auto;
-  width: 36px;
-  height: 36px;
-  border-radius: var(--r-md);
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border-radius: 14px;
   display: grid;
   place-items: center;
-  font-size: 17px;
+  font-size: 19px;
+  line-height: 1;
 }
 
 .hud-btn:active,
 .map-btn:active {
-  background: var(--raised);
+  transform: translateY(3px);
+  box-shadow: 0 2px 0 rgba(143, 93, 51, 0.5);
 }
 
 /* Map control under the top bar on the right: turn the view. */
 .map-btn {
   position: absolute;
-  top: calc(var(--gap) + 44px + env(safe-area-inset-top));
+  top: calc(var(--gap) + 52px + env(safe-area-inset-top));
   right: var(--gap);
-  width: 40px;
-  height: 40px;
   border-radius: 50%;
-  font-size: 19px;
-  line-height: 1;
 }
 
 .settings {
   pointer-events: auto;
   position: absolute;
-  top: 42px;
+  top: 52px;
   right: 0;
   min-width: 200px;
   white-space: nowrap;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px;
+  gap: 8px;
+  padding: 10px;
   border-radius: var(--r-md);
 }
 
@@ -339,24 +438,33 @@ body {
 #ui .notice {
   pointer-events: auto;
   display: flex;
-  gap: 8px;
+  gap: 9px;
   align-items: center;
   width: 100%;
-  padding: 7px 8px 7px 10px;
+  padding: 6px 10px 6px 6px;
+  border-width: 2.5px;
   border-radius: var(--r-md);
   text-align: left;
   font-size: 12px;
+  font-weight: 700;
   line-height: 1.3;
-  animation: notice-in 0.2s ease-out;
+  animation: notice-in 0.25s cubic-bezier(0.3, 1.4, 0.6, 1);
 }
 
 #ui .notice:active {
-  box-shadow: var(--shadow), inset 0 0 0 2px var(--gold);
+  transform: translateY(2px);
 }
 
 .notice-icon {
   flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--gold-bg);
   font-size: 15px;
+  box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.1);
 }
 
 .notice-text {
@@ -369,8 +477,9 @@ body {
 
 .notice-more {
   flex: 0 0 auto;
-  font-size: 16px;
-  color: var(--gold);
+  font-size: 18px;
+  font-weight: 900;
+  color: var(--gold-dark);
 }
 
 /* No more than four cards at once. */
@@ -385,16 +494,21 @@ body {
   }
 }
 
+/* Short message over the bottom bar: a dark chocolate pill with white text. */
 .toast {
   position: absolute;
-  bottom: calc(var(--bar-h) + var(--gap) + 4px);
+  bottom: calc(var(--bar-h) + var(--gap) + 6px);
   left: 50%;
   transform: translateX(-50%);
   max-width: calc(100% - 2 * var(--gap));
-  padding: 8px 14px;
+  box-sizing: border-box;
+  padding: 9px 18px;
   border-radius: 999px;
-  background: var(--red-bg);
-  font-weight: 700;
+  background: rgba(74, 46, 26, 0.92);
+  border: 2.5px solid rgba(255, 236, 200, 0.55);
+  box-shadow: 0 4px 14px rgba(40, 25, 10, 0.35);
+  color: #fff;
+  font-weight: 800;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -410,14 +524,17 @@ body {
   right: 0;
   bottom: 0;
   display: flex;
-  gap: 5px;
-  padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+  align-items: center;
+  gap: 6px;
+  padding: 8px 8px calc(10px + env(safe-area-inset-bottom));
   overflow-x: auto;
   justify-content: safe center;
-  /* A wooden shelf along the bottom. */
-  background: linear-gradient(#cf9a62, #b98049);
-  border-top: 3px solid #8f5d33;
-  box-shadow: 0 -4px 14px rgba(60, 40, 20, 0.25), inset 0 2px 0 rgba(255, 230, 190, 0.45);
+  /* A wooden shelf along the bottom: planks, a darker lip on top. */
+  background:
+    repeating-linear-gradient(90deg, rgba(120, 70, 30, 0.08) 0 2px, transparent 2px 120px),
+    linear-gradient(#d6a26a, #b7804a);
+  border-top: 4px solid var(--edge-dark);
+  box-shadow: 0 -4px 14px rgba(60, 40, 20, 0.25), inset 0 3px 0 rgba(255, 230, 190, 0.5);
   scrollbar-width: none;
 }
 
@@ -426,61 +543,72 @@ body {
 }
 
 .bar-sep {
-  flex: 0 0 1px;
+  flex: 0 0 3px;
   align-self: stretch;
-  margin: 6px 3px;
-  background: var(--line);
+  margin: 8px 2px;
+  border-radius: 2px;
+  background: rgba(110, 65, 30, 0.35);
 }
 
+/* Toolbar tile: cream, thick dark edge, sits on a "step" that it sinks into when pressed. */
 .tool {
   position: relative;
   flex: 0 0 auto;
-  width: 72px;
-  height: 58px;
+  width: 92px;
+  height: 60px;
   padding: 4px 2px;
   border-radius: var(--r-md);
-  background: var(--raised) !important;
-  border: 2px solid #8f5d33;
-  box-shadow: 0 3px 0 #8f5d33, inset 0 -3px 0 rgba(200, 160, 110, 0.35);
+  background: linear-gradient(#fffdf6, #fdf0d8) !important;
+  border: 3px solid var(--edge-dark) !important;
+  box-shadow: 0 4px 0 var(--edge-dark), inset 0 -3px 0 rgba(200, 160, 110, 0.35);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
 }
 
 .tool:active {
-  transform: translateY(1px);
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 var(--edge-dark), inset 0 -3px 0 rgba(200, 160, 110, 0.35);
 }
 
 .tool .icon {
-  font-size: 22px;
+  font-size: 23px;
   line-height: 1;
+  filter: drop-shadow(0 2px 0 rgba(120, 70, 30, 0.2));
 }
 
 .tool .name {
   width: 100%;
-  font-size: 10.5px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 850;
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+/* Selected tool / open menu: gold tile, lifted a little higher. */
 .tool.active {
-  background: var(--gold-bg) !important;
-  box-shadow: inset 0 0 0 2px var(--gold);
+  background: linear-gradient(#ffe08a, #f6b545) !important;
+  border-color: var(--gold-dark) !important;
+  box-shadow: 0 4px 0 var(--gold-dark), inset 0 2px 0 rgba(255, 255, 255, 0.6);
+  transform: translateY(-3px);
+}
+
+.tool.active .name {
+  color: #7a4a12;
 }
 
 /* Category buttons open a menu: a small caret in the corner says so. */
 .menu-btn::after {
   content: '▴';
   position: absolute;
-  top: 3px;
-  right: 6px;
-  font-size: 8px;
-  opacity: 0.5;
+  top: 2px;
+  right: 5px;
+  font-size: 9px;
+  opacity: 0.45;
 }
 
 /* ---------- build menu and the chip for what is being placed ---------- */
@@ -497,57 +625,56 @@ body {
   box-sizing: border-box;
   max-height: calc(100% - var(--bar-h) - 80px);
   overflow-y: auto;
-  padding: 10px 12px 12px;
+  padding: var(--pad);
   border-radius: var(--r-lg);
-}
-
-.menu-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-weight: 700;
-  font-size: 15px;
-}
-
-.menu-head {
-  margin-bottom: 8px;
 }
 
 .menu-grid {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 
 .menu-grid .card {
-  width: 108px;
+  width: 106px;
   box-sizing: border-box;
 }
 
+/* Build card: white tile, the icon on a round cream plate, name, price in a gold pill, size / upkeep. */
 .card {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 3px;
-  padding: 9px 4px 7px;
+  gap: 4px;
+  padding: 8px 4px 8px;
   border-radius: var(--r-md);
   background: var(--raised) !important;
-  box-shadow: 0 2px 0 rgba(150, 100, 55, 0.35);
+  border: 2px solid var(--line-strong) !important;
+  box-shadow: 0 3px 0 var(--line-strong);
 }
 
 .card:active {
-  background: var(--raised-hi) !important;
+  transform: translateY(2px);
+  box-shadow: 0 1px 0 var(--line-strong);
 }
 
 .card .icon {
-  font-size: 28px;
-  line-height: 1.1;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 35%, #fff, #fbe9c8);
+  box-shadow: inset 0 -3px 0 rgba(190, 140, 80, 0.25);
+  font-size: 27px;
+  line-height: 1;
 }
 
 .card .name {
-  font-size: 12px;
-  font-weight: 700;
+  font-size: 12.5px;
+  font-weight: 850;
   text-align: center;
+  line-height: 1.15;
 }
 
 /* Price on one line, size / how to place on the next: never wraps inside a card. */
@@ -555,7 +682,7 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 1px;
+  gap: 3px;
   font-size: 11px;
   line-height: 1.25;
 }
@@ -565,20 +692,31 @@ body {
 }
 
 .cost {
-  color: var(--gold);
+  color: var(--gold-dark);
+  font-weight: 850;
+}
+
+.card .cost {
+  padding: 1px 9px;
+  border-radius: 999px;
+  background: var(--gold-bg);
+  color: #8a5212;
 }
 
 .card .size {
   color: var(--muted);
+  font-weight: 700;
 }
 
 .card .upkeep {
   color: #b5523e;
+  font-weight: 700;
 }
 
 .card.active {
-  background: var(--gold-bg) !important;
-  box-shadow: inset 0 0 0 2px var(--gold);
+  background: #fff6dc !important;
+  border-color: var(--gold) !important;
+  box-shadow: 0 3px 0 var(--gold-dark);
 }
 
 .card.expensive {
@@ -592,37 +730,48 @@ body {
 }
 
 .card.expensive .cost {
-  color: #d0453a;
+  background: var(--red-bg);
+  color: var(--red-dark);
 }
 
+/* Chip over the bar with what is being placed: gold edge, red "cancel", blue "turn". */
 .selected {
   pointer-events: auto;
   position: absolute;
   left: var(--gap);
   bottom: calc(var(--bar-h) + var(--gap));
   max-width: calc(100% - 2 * var(--gap));
+  box-sizing: border-box;
   display: flex;
   gap: 10px;
   align-items: center;
-  padding: 7px 8px 7px 12px;
+  padding: 7px 8px 7px 14px;
+  border-color: var(--gold);
   border-radius: var(--r-md);
-  box-shadow: var(--shadow), inset 0 0 0 2px var(--gold);
+}
+
+.selected-info b {
+  font-size: 14px;
+  font-weight: 900;
 }
 
 .selected-cancel,
 .selected-turn {
   flex: 0 0 auto;
-  padding: 6px 10px;
+  padding: 8px 12px;
   border-radius: var(--r-sm);
-  font-weight: 700;
+  color: #fff !important;
+  font-weight: 850;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.25);
+  box-shadow: var(--btn-edge);
 }
 
 .selected-cancel {
-  background: var(--red) !important;
+  background: linear-gradient(#ff8a78, var(--red)) !important;
 }
 
 .selected-turn {
-  background: var(--blue) !important;
+  background: linear-gradient(#72bdf2, var(--blue)) !important;
   font-size: 16px;
 }
 
@@ -631,64 +780,106 @@ body {
 .finance {
   pointer-events: auto;
   position: absolute;
-  top: calc(var(--gap) + 44px + env(safe-area-inset-top));
+  top: calc(var(--gap) + 52px + env(safe-area-inset-top));
   left: 50%;
   transform: translateX(-50%);
   width: min(420px, calc(100% - 2 * var(--gap)));
-  max-height: calc(100% - var(--bar-h) - 70px);
+  max-height: calc(100% - var(--bar-h) - 80px);
   overflow-y: auto;
-  padding: 12px 14px 14px;
+  padding: var(--pad);
   border-radius: var(--r-lg);
+  animation: window-in 0.22s cubic-bezier(0.3, 1.5, 0.6, 1);
 }
 
+/* Windows pop in with a little bounce. */
+@keyframes window-in {
+  from {
+    opacity: 0;
+    scale: 0.92;
+  }
+}
+
+/*
+ * Money table: two number columns of the same fixed width (set by the header row), every cell with the same side
+ * padding, so labels, column titles and numbers line up. Thin dividers between rows inside a section, none before a
+ * section title or the total; "profit" is a gold bar with round ends.
+ */
 .fin-table {
   width: 100%;
-  border-collapse: collapse;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
 }
 
 .fin-table td {
-  padding: 4px;
-  border-bottom: 1px solid var(--line);
+  padding: 6px 10px;
+  line-height: 1.25;
 }
 
 .fin-table .num {
+  width: 92px;
   text-align: right;
   white-space: nowrap;
+  font-weight: 800;
+}
+
+.fin-table tr:not(.fin-head, .fin-section, .fin-total) td {
+  border-bottom: 1px solid var(--line);
+}
+
+.fin-table tr:has(+ .fin-section) td,
+.fin-table tr:has(+ .fin-total) td {
+  border-bottom: none;
 }
 
 .fin-table .neg {
-  color: #d0453a;
+  color: var(--red-dark);
 }
 
 .fin-head td {
+  padding-top: 0;
+  padding-bottom: 2px;
   color: var(--muted);
   font-size: 11px;
+  font-weight: 800;
 }
 
 .fin-section td {
   padding-top: 12px;
-  font-size: 11px;
-  font-weight: 700;
+  padding-bottom: 4px;
+  font-size: 11.5px;
+  font-weight: 900;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--gold);
-  border-bottom: none;
+  letter-spacing: 0.07em;
+  color: var(--edge);
+  border-bottom: 2px solid var(--line-strong);
 }
 
 .fin-total td {
-  font-weight: 800;
-  border-top: 2px solid var(--line);
+  padding-top: 9px;
+  padding-bottom: 9px;
+  font-size: 14.5px;
+  font-weight: 900;
+  background: var(--gold-bg);
 }
 
-/* The table ends without a line: the block below draws the one divider. */
-.fin-table tr:last-child td {
-  border-bottom: none;
+/* A little air between the last expense and the profit bar. */
+.fin-table tr:has(+ .fin-total) td {
+  padding-bottom: 10px;
+}
+
+.fin-total td:first-child {
+  border-radius: 12px 0 0 12px;
+}
+
+.fin-total td:last-child {
+  border-radius: 0 12px 12px 0;
 }
 
 /* Settings rows (loan, entrance fee, hiring): label + small hint left, compact control right. */
 .opts {
-  margin-top: 6px;
-  border-top: 1px solid var(--line);
+  margin-top: 10px;
+  border-top: 2px dashed var(--line-strong);
 }
 
 .opts.first {
@@ -696,12 +887,13 @@ body {
   border-top: none;
 }
 
+/* Side padding = the money table's cell padding, so labels and values line up with the table above. */
 .opt {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 9px 0;
+  padding: 11px 10px;
 }
 
 .opt + .opt {
@@ -716,11 +908,13 @@ body {
 }
 
 .opt-label {
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 850;
 }
 
 .opt-hint {
-  font-size: 11px;
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--muted);
 }
 
@@ -730,31 +924,183 @@ body {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 5px;
+  gap: 6px;
 }
 
 .opt-btns {
   display: flex;
-  gap: 5px;
+  gap: 6px;
 }
 
+/* Small cream button with a darker edge (loan, toggles). */
 .chip-btn {
-  padding: 5px 9px;
+  padding: 6px 11px;
   border-radius: var(--r-sm);
   background: var(--raised) !important;
+  border: 2px solid var(--line-strong) !important;
+  box-shadow: 0 3px 0 var(--line-strong);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 850;
   white-space: nowrap;
-}
-
-.chip-btn:active {
-  background: var(--raised-hi) !important;
 }
 
 .chip-btn:disabled,
 .step:disabled {
-  opacity: 0.35;
+  opacity: 0.4;
+  filter: grayscale(1);
   cursor: default;
+  transform: none !important;
+}
+
+/* Research window (🔬 in the top bar). */
+.finance.research-win {
+  width: min(380px, calc(100% - 2 * var(--gap)));
+}
+
+/* What is being researched: a big icon, the name (or kind), stage, progress bar, when it opens. */
+.res-card {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 12px;
+  margin: 2px 0 4px;
+  border-radius: var(--r-md);
+  background: var(--raised);
+  border: 2px solid var(--line-strong);
+  box-shadow: 0 3px 0 var(--line-strong);
+}
+
+.res-card-icon {
+  flex: 0 0 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--gold-bg);
+  font-size: 24px;
+}
+
+.res-card-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.res-card-title {
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.res-card-stage,
+.res-card-eta {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.res-card-eta {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.res-bar {
+  position: relative;
+  height: 16px;
+  border-radius: 8px;
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+.res-bar[hidden],
+.res-card-stage[hidden] {
+  display: none;
+}
+
+.res-bar-fill {
+  height: 100%;
+  border-radius: 8px;
+  background: linear-gradient(var(--gold-bg), var(--gold));
+  transition: width 0.4s ease;
+}
+
+.res-bar-pct {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.res-card.stopped .res-bar-fill {
+  background: var(--muted);
+}
+
+.res-card.stopped .res-card-eta {
+  color: var(--red);
+}
+
+.res-card.done .res-card-icon {
+  background: var(--sunken);
+}
+
+/* Research priorities: the label above, the toggles in a wrapping row below it. */
+.res-cats-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+}
+
+/* Four equal columns: all categories always in one row, even on a phone. */
+.res-cats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.res-cat {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 2px 5px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.res-cat-icon {
+  font-size: 17px;
+  line-height: 1;
+}
+
+.res-cat-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.res-cat.on {
+  background: var(--gold-bg) !important;
+  color: var(--text);
+  box-shadow: inset 0 0 0 1.5px var(--gold);
+}
+
+/* A check mark in the corner: on, or everything in the category researched. */
+.res-cat.on::after,
+.res-cat:disabled::after {
+  content: '✓';
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  font-size: 10px;
+  color: var(--gold);
+}
+
+.res-cat:disabled::after {
+  color: var(--muted);
 }
 
 .stepper {
@@ -917,22 +1263,23 @@ body {
   position: absolute;
   left: 0;
   top: 0;
-  width: 280px;
-  max-height: calc(100% - var(--bar-h) - 70px);
+  width: 290px;
+  max-height: calc(100% - var(--bar-h) - 80px);
   overflow-y: auto;
-  padding: 10px 12px 12px;
+  padding: var(--pad);
   border-radius: var(--r-lg);
 }
 
-/* Little tail pointing down at the building (desktop; on phones the panel is a sheet). */
-.ctx::after {
-  content: '';
-  position: absolute;
-  left: calc(50% - 8px);
-  bottom: -9px;
-  border: 8px solid transparent;
-  border-top-color: rgba(255, 246, 228, 0.97);
-  border-bottom: none;
+/* How to move / demolish: a soft line at the bottom of the building panel. */
+.ctx-hint {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: rgba(240, 200, 140, 0.2);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
 }
 
 .panel-row.rating {
@@ -955,50 +1302,24 @@ body {
 .ctx-warn,
 .ctx-note {
   margin-top: 8px;
-  padding: 7px 9px;
+  padding: 8px 10px;
   border-radius: var(--r-sm);
   font-size: 12px;
+  font-weight: 700;
 }
 
 .ctx-warn {
   background: var(--red-bg);
-  box-shadow: inset 3px 0 0 #d9504a;
+  border: 2px solid #f4b3a8;
+  color: #8c3324;
 }
 
 .ctx-note {
-  background: rgba(57, 104, 158, 0.35);
-  box-shadow: inset 3px 0 0 var(--blue);
+  background: #dcecfb;
+  border: 2px solid #a9cdef;
+  color: #2a5a86;
 }
 
-.ctx-actions {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 6px;
-  margin-top: 10px;
-}
-
-.ctx-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 8px 4px;
-  border-radius: var(--r-md);
-  font-weight: 700;
-  background: var(--raised) !important;
-}
-
-.ctx-btn .icon {
-  font-size: 16px;
-}
-
-.ctx-btn.move {
-  background: var(--blue) !important;
-}
-
-.ctx-btn.demolish {
-  background: var(--red) !important;
-}
 
 /* ---------- moving a building, hold ring ---------- */
 
@@ -1013,33 +1334,57 @@ body {
   gap: 6px;
 }
 
-.move-hint {
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.move-ctrl.bad .move-hint {
-  background: var(--red-bg);
+/* Price of a path line that costs more than the park has. */
+.selected .cost.expensive {
+  color: var(--red);
 }
 
 .move-buttons {
   display: flex;
-  gap: 8px;
+  gap: 10px;
 }
 
+/* Round icon buttons over a lifted building; the SVG icon is centered exactly. */
 .round {
-  width: 44px;
-  height: 44px;
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  padding: 0;
   border-radius: 50%;
-  font-size: 20px !important;
+  border: 3px solid #fff !important;
+  color: #fff;
   font-weight: 800;
-  box-shadow: var(--shadow), inset 0 -3px 0 rgba(0, 0, 0, 0.25);
+  box-shadow: 0 4px 10px rgba(40, 25, 10, 0.3), inset 0 -3px 0 rgba(0, 0, 0, 0.2);
+}
+
+.round:active {
+  transform: translateY(2px);
+}
+
+.round svg {
+  display: block;
 }
 
 .round.turn {
   background: var(--blue) !important;
+}
+
+.round.del {
+  background: linear-gradient(#ff8a78, var(--red)) !important;
+}
+
+/* First tap on "demolish" arms it: darker red, a glowing ring, pulsing until the second tap (or 3 s pass). */
+.round.del.armed {
+  background: linear-gradient(var(--red), var(--red-dark)) !important;
+  box-shadow: 0 0 0 4px rgba(232, 96, 79, 0.45), 0 4px 10px rgba(40, 25, 10, 0.3);
+  animation: del-pulse 0.6s ease-in-out infinite alternate;
+}
+
+@keyframes del-pulse {
+  to {
+    transform: scale(1.12);
+  }
 }
 
 .hold-ring {
@@ -1242,12 +1587,13 @@ body {
 
 @media (max-width: 560px) {
   :root {
-    --bar-h: 62px;
+    --bar-h: 68px;
     --gap: 6px;
+    --pad: 12px;
   }
 
   #ui {
-    font-size: 12px;
+    font-size: 12.5px;
   }
 
   /* Top bar: the numbers pill shrinks, the date drops its year (and goes away on the narrowest screens). */
@@ -1255,14 +1601,20 @@ body {
     gap: 4px;
   }
 
+  .hud-stats {
+    padding: 2px;
+  }
+
   .hud-item {
-    padding: 6px 7px;
+    padding: 1px 6px 1px 1px;
     gap: 3px;
-    font-size: 12px;
+    font-size: 12.5px;
   }
 
   .hud-icon {
-    font-size: 11px;
+    width: 22px;
+    height: 22px;
+    font-size: 12px;
   }
 
   .hud-year {
@@ -1270,20 +1622,28 @@ body {
   }
 
   .hud-btn {
-    width: 32px;
-    height: 32px;
-    font-size: 15px;
+    width: 34px;
+    height: 34px;
+    border-radius: 12px;
+    font-size: 16px;
   }
 
   .map-btn {
-    top: calc(var(--gap) + 38px + env(safe-area-inset-top));
-    width: 36px;
-    height: 36px;
+    top: calc(var(--gap) + 42px + env(safe-area-inset-top));
+    width: 38px;
+    height: 38px;
     font-size: 17px;
   }
 
   .settings {
-    top: 38px;
+    top: 42px;
+  }
+
+  .panel-head,
+  .menu-head {
+    font-size: 15.5px;
+    padding-top: 7px;
+    padding-bottom: 7px;
   }
 
   /* Bottom bar: the seven buttons share the width. */
@@ -1298,15 +1658,18 @@ body {
     min-width: 0;
     max-width: 72px;
     height: 50px;
-    gap: 3px;
+    gap: 2px;
+    border-width: 2px !important;
+    border-radius: 12px;
   }
 
+  /* Seven tiles don't fit their names on a phone: big icons only (the menu ribbon says the name). */
   .tool .icon {
-    font-size: 18px;
+    font-size: 25px;
   }
 
   .tool .name {
-    font-size: 9px;
+    display: none;
   }
 
   .bar-sep {
@@ -1329,20 +1692,37 @@ body {
 
   /* The guest window stays at the top (the followed guest is in the middle below it). */
   .finance.guest-win {
-    top: calc(var(--gap) + 38px);
+    top: calc(var(--gap) + 44px);
     bottom: auto;
     right: var(--gap);
     width: auto;
     max-height: 42%;
   }
 
-  /* Three cards per row on a phone. */
-  .menu-grid .card {
-    width: calc((100% - 12px) / 3);
+  /* Narrower number columns so the longest label ("loan interest") stays on one line. */
+  .fin-table .num {
+    width: 72px;
   }
 
-  #ui .ctx::after {
-    display: none;
+  .fin-table td,
+  .opt {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+
+  /* Its desktop width would push it past the right edge of the bottom sheet. */
+  .finance.research-win {
+    width: auto;
+  }
+
+  /* Three cards per row on a phone. */
+  .menu-grid .card {
+    width: calc((100% - 16px) / 3);
+  }
+
+  .card .icon {
+    width: 42px;
+    height: 42px;
   }
 
   .card {

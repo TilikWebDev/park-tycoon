@@ -89,7 +89,7 @@ export interface BuildingDef {
 }
 
 /** Things guests buy or get at a building and keep (see BuildingDef.item). */
-export type Item = 'balloon' | 'map' | 'cash' | 'umbrella';
+export type Item = 'balloon' | 'map' | 'cash' | 'umbrella' | 'souvenir';
 
 type Optional =
   | 'salty'
@@ -132,6 +132,8 @@ const DEFS: Def[] = [
   { id: 'atm', item: 'cash', upkeep: 20, entrance: [0, 1], category: 'facility', menu: 'facilities', sub: 'facilities', w: 1, h: 1, cost: 400, price: 0, capacity: 1, duration: 3, color: 0x3a8f6a, icon: '🏧' },
   // Items: bought on impulse when the stall is in sight; the info kiosk is also where lost guests go for a map.
   { id: 'balloons', item: 'balloon', upkeep: 8, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'facilities', sub: 'items', w: 1, h: 1, cost: 250, price: 3, capacity: 2, duration: 2, joy: 6, color: 0xe84a5f, icon: '🎈' },
+  // Souvenir stall: a park cap the guest wears; bought mostly on the way home (see Simulation, SOUVENIR_*).
+  { id: 'souvenirs', item: 'souvenir', upkeep: 10, goods: 3, staff: 1, entrance: [0, 1], category: 'shop', menu: 'facilities', sub: 'items', w: 1, h: 1, cost: 350, price: 8, capacity: 2, duration: 3, joy: 8, color: 0x8a4fc4, icon: '🧢' },
   { id: 'umbrellas', item: 'umbrella', upkeep: 8, goods: 2, staff: 1, entrance: [0, 1], category: 'shop', menu: 'facilities', sub: 'items', w: 1, h: 1, cost: 250, price: 5, capacity: 2, duration: 2, joy: 2, color: 0x4a7fd6, icon: '☂️' },
   { id: 'info', item: 'map', upkeep: 10, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'facilities', sub: 'items', w: 1, h: 1, cost: 300, price: 2, capacity: 2, duration: 2, joy: 1, color: 0x2f6fb5, icon: 'ℹ️' },
   decor({ id: 'tree', sub: 'plants', w: 1, h: 1, cost: 20, color: 0x3f8f3a, icon: '🌳' }),

@@ -1521,6 +1521,53 @@ const atm: Builder = (g) => {
   return { gate: anchor(g, 0.5, 0.05, 0.86), staff: [] };
 };
 
+/**
+ * Souvenir stall: kiosk with a giant park cap on the roof, slowly turning like a shop display (crown in the stall's
+ * color, white button, a gold star on the front, a curved brim), and small caps on both ends of the counter.
+ */
+const souvenirShop: Builder = (g, def) => {
+  kiosk(g, def.color);
+  const y = ROOF_TOP;
+  const cap =(parent: THREE.Object3D, s: number, color: number, x: number, cy: number, z: number, trim = color) => {
+    const c = new THREE.Group();
+    c.position.set(x, cy, z);
+    c.scale.setScalar(s);
+    parent.add(c);
+    // Crown: a half sphere, a little flattened.
+    const crown = add(c, new THREE.Mesh(new THREE.SphereGeometry(0.3, 24, 12, 0, Math.PI * 2, 0, Math.PI / 2), mat(color)));
+    crown.scale.y = 0.85;
+    // Brim: a half disc sticking out in front (+z), slightly tipped down.
+    const brim = add(c, new THREE.Mesh(new THREE.CylinderGeometry(0.27, 0.27, 0.035, 24, 1, false, -Math.PI / 2, Math.PI), mat(trim)));
+    brim.position.set(0, 0.01, 0.16);
+    brim.scale.set(0.95, 1, 0.9);
+    brim.rotation.x = 0.12;
+    ball(c, 0.045, trim === color ? WHITE : trim, 0, 0.255, 0);
+    // A star patch on the front of the crown.
+    const star = add(c, new THREE.Mesh(new THREE.CircleGeometry(0.075, 5), matDouble(trim === color ? GOLD : WHITE)));
+    star.position.set(0, 0.13, 0.262);
+    star.rotation.x = -0.5;
+    return c;
+  };
+  // The big cap sits on a little display stand above the roof (so it doesn't melt into the roof of the same color),
+  // tipped forward to show its gold brim and star.
+  capsule(g, 0.03, 0.2, 0x8a5a36, 0.5, y + 0.03, 0.5);
+  puck(g, 0.12, 0.03, GOLD, 0.5, y + 0.2, 0.5);
+  const top = new THREE.Group();
+  top.position.set(0.5, y + 0.25, 0.5);
+  g.add(top);
+  cap(top, 1.15, def.color, 0, 0, 0, GOLD).rotation.x = 0.28;
+  // Little caps for sale on the counter, at both ends (the vendor stands in the middle).
+  cap(g, 0.32, GOLD, 0.24, 0.39, 0.74).rotation.y = 0.5;
+  cap(g, 0.32, 0x4aa8e8, 0.76, 0.39, 0.74).rotation.y = -0.5;
+  return {
+    staff: [anchor(g, 0.5, 0.05, 0.52)],
+    update(t) {
+      top.rotation.y = t * 0.5;
+      top.position.y = y + 0.25 + Math.sin(t * 1.6) * 0.02;
+    },
+  };
+};
+
 /** Umbrella stall: kiosk with a giant open umbrella on the roof — striped panels, a curved handle, gently turning. */
 const umbrellaShop: Builder = (g, def) => {
   kiosk(g, def.color);
@@ -1559,6 +1606,7 @@ const umbrellaShop: Builder = (g, def) => {
 Object.assign(builders, {
   burger: burgerShop,
   umbrellas: umbrellaShop,
+  souvenirs: souvenirShop,
   balloons: balloonShop,
   info: infoKiosk,
   atm,

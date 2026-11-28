@@ -1,5 +1,5 @@
 import { advanceWeather, newWeather, type Weather, type WeatherState } from './weather';
-import { advance, isUnlocked, monthlyCost, newResearch, RESEARCH, type Funding, type ResearchState } from './research';
+import { advance, allResearched, isUnlocked, monthlyCost, newResearch, RESEARCH, restoreResearch, type ResearchState } from './research';
 import { BUILDING_BY_ID, footprint, rotateCell, type BuildingDef, type Rotation } from './buildings';
 import { NEW_RELIABILITY } from './maintenance';
 import {
@@ -93,6 +93,20 @@ export interface Building {
 
 export type PlaceError = 'outOfBounds' | 'occupied' | 'noMoney' | 'locked';
 
+/**
+ * Things that stand on a path cell (not buildings). Their arrays (`bins`, `lamps`, `benches`) hold 0 = none, or
+ * 1 + turn: turn 0..3 is how many quarter turns the thing is rotated around the cell center (which side or corner of
+ * the tile it stands at, which way a bench faces). Any non-zero value still means "there is one here".
+ */
+export type PathItem = 'bin' | 'lamp' | 'bench';
+export const PATH_ITEMS: PathItem[] = ['bin', 'lamp', 'bench'];
+
+/** An offset from a cell center turned by `turn` quarter turns (+x towards +z per turn), as the views draw it. */
+export function turnOffset(ox: number, oz: number, turn: number): [number, number] {
+  for (let k = 0; k < (turn & 3); k++) [ox, oz] = [-oz, ox];
+  return [ox, oz];
+}
+
 export interface SaveData {
   v: number;
   money: number;
@@ -107,6 +121,8 @@ export interface SaveData {
   /** Path cells with a bench / a lamp. */
   benches?: number[];
   lamps?: number[];
+  /** v5: turned bins / lamps / benches: [kind index in PATH_ITEMS, cell, quarter turns 1..3]. */
+  it?: [number, number, number][];
   hired?: Partial<Record<StaffKind, number>>;
   /** v3: game time (s), loan, entrance fee, monthly reports. */
   t?: number;
@@ -116,8 +132,11 @@ export interface SaveData {
   /** Park rating and its history (one value per game day). */
   pr?: number;
   rh?: number[];
-  /** Research: funding level, points into the current item, items done. Older saves: everything researched. */
-  rs?: { f: number; p: number; d: number };
+  /**
+   * Research: funding level, points into the current item; v4+: researched ids `ids`, current item `c`, checked
+   * categories `cat`. v3 had `d` — how many items of RESEARCH were done, in order. No `rs`: everything researched.
+   */
+  rs?: { f: number; p: number; d?: number; ids?: string[]; c?: string | null; cat?: string[] };
   /** Weather: kind and game days left in the spell. */
   wx?: { k: Weather; d: number };
 }
@@ -397,6 +416,88 @@ export class World {
     this.lampCount++;
     this.dirtVersion++;
     return null;
+  }
+
+  // ---------- moving path tiles and the things on them (free, like moving buildings) ----------
+
+  /** What is on a path cell, in the order a long press picks it up (the same order demolishing takes them). */
+  itemAt(i: number): PathItem | null {
+    return this.bins[i] ? 'bin' : this.lamps[i] ? 'lamp' : this.benches[i] ? 'bench' : null;
+  }
+
+  private itemArray(kind: PathItem): Uint8Array {
+    return kind === 'bin' ? this.bins : kind === 'lamp' ? this.lamps : this.benches;
+  }
+
+  /** Whether an item of this kind can go to cell `to` (a path, not the gate tile, no such item there yet). */
+  canPutItem(kind: PathItem, to: number): boolean {
+    return to >= 0 && to < this.cells.length && this.cells[to] === PATH && to !== this.entrance && !this.itemArray(kind)[to];
+  }
+
+  /** Moves a bin / lamp / bench from one path cell to another; a bin keeps its fill, guests on a bench get up. */
+  moveItem(kind: PathItem, from: number, to: number): boolean {
+    const arr = this.itemArray(kind);
+    if (from === to || !arr[from] || !this.canPutItem(kind, to)) return false;
+    // Keeps its turn.
+    [arr[to], arr[from]] = [arr[from], 0];
+    if (kind === 'bin') [this.binFill[to], this.binFill[from]] = [this.binFill[from], 0];
+    if (kind === 'bench') this.benchSeats[from] = this.benchSeats[to] = 0;
+    this.dirtVersion++;
+    this.changed();
+    return true;
+  }
+
+  /** How many quarter turns the item on this cell is rotated (0 if none). */
+  itemTurn(kind: PathItem, i: number): number {
+    const v = this.itemArray(kind)[i];
+    return v ? (v - 1) & 3 : 0;
+  }
+
+  /** Turns the item on this cell a quarter turn (to the next side / corner of the tile). Free. */
+  rotateItem(kind: PathItem, i: number): boolean {
+    const arr = this.itemArray(kind);
+    if (!arr[i]) return false;
+    arr[i] = (arr[i] % 4) + 1;
+    this.dirtVersion++;
+    this.changed();
+    return true;
+  }
+
+  /** Demolishes one item on a path cell (half its price back), leaving the path and the other items. */
+  removeItem(kind: PathItem, i: number): boolean {
+    const arr = this.itemArray(kind);
+    if (!arr[i]) return false;
+    arr[i] = 0;
+    if (kind === 'bin') this.binFill[i] = 0;
+    if (kind === 'bench') this.benchSeats[i] = 0;
+    if (kind === 'lamp') this.lampCount--;
+    const cost = kind === 'bin' ? BIN_COST : kind === 'lamp' ? LAMP_COST : BENCH_COST;
+    this.spend('construction', -Math.floor(cost * REFUND_RATE));
+    this.dirtVersion++;
+    this.changed();
+    return true;
+  }
+
+  /** Whether a path / queue tile can be picked up (the gate tile stays). */
+  canLiftTile(i: number): boolean {
+    return (this.cells[i] === PATH || this.cells[i] === QUEUE) && i !== this.entrance;
+  }
+
+  /** Moves a path or queue tile to an empty cell, with the bin / lamp / bench on it; dirt on it is swept away. */
+  moveTile(from: number, to: number): boolean {
+    if (from === to || !this.canLiftTile(from) || to < 0 || to >= this.cells.length || this.cells[to] !== EMPTY) return false;
+    this.cells[to] = this.cells[from];
+    this.cells[from] = EMPTY;
+    for (const kind of PATH_ITEMS) {
+      const arr = this.itemArray(kind);
+      [arr[to], arr[from]] = [arr[from], 0];
+    }
+    [this.binFill[to], this.binFill[from]] = [this.binFill[from], 0];
+    this.benchSeats[from] = this.benchSeats[to] = 0;
+    this.litter[from] = this.vomit[from] = 0;
+    this.dirtVersion++;
+    this.changed();
+    return true;
   }
 
   // ---------- light at night ----------
@@ -823,13 +924,24 @@ export class World {
       bins: [...this.bins.keys()].filter((i) => this.bins[i]).map((i) => [i, this.binFill[i]] as [number, number]),
       benches: [...this.benches.keys()].filter((i) => this.benches[i]),
       lamps: [...this.lamps.keys()].filter((i) => this.lamps[i]),
+      // Turned bins / lamps / benches only: [kind (index in PATH_ITEMS), cell, quarter turns].
+      it: PATH_ITEMS.flatMap((kind, k) => {
+        const arr = this.itemArray(kind);
+        return [...arr.keys()].filter((i) => arr[i] > 1).map((i) => [k, i, arr[i] - 1] as [number, number, number]);
+      }),
       hired: this.hired,
       loan: this.loan,
       fee: this.entranceFee,
       reports: this.reports,
       pr: this.parkRating,
       rh: this.ratingHistory,
-      rs: { f: this.research.funding, p: Math.round(this.research.points * 1000) / 1000, d: this.research.done },
+      rs: {
+        f: this.research.funding,
+        p: Math.round(this.research.points * 1000) / 1000,
+        ids: [...this.research.done],
+        c: this.research.current,
+        cat: [...this.research.categories],
+      },
       wx: { k: this.weather.kind, d: this.weather.days },
     };
   }
@@ -846,9 +958,11 @@ export class World {
     this.parkRating = data.pr ?? 0;
     this.ratingHistory = (data.rh ?? []).slice(-RATING_HISTORY);
     // Parks saved before research existed keep everything they could build.
-    this.research = data.rs
-      ? { funding: Math.max(0, Math.min(3, data.rs.f | 0)) as Funding, points: data.rs.p || 0, done: Math.max(0, Math.min(RESEARCH.length, data.rs.d | 0)) }
-      : { ...newResearch(), done: RESEARCH.length };
+    // v3 saves researched in a fixed order: the first `d` items are done, the next one is in progress.
+    const rs = data.rs;
+    this.research = !rs
+      ? allResearched()
+      : restoreResearch(rs.f, rs.p, rs.ids ?? RESEARCH.slice(0, Math.max(0, rs.d ?? 0)).map((x) => x.id), rs.c, rs.cat);
     if (data.wx && ['sunny', 'cloudy', 'rain'].includes(data.wx.k)) this.weather = { kind: data.wx.k, days: Math.max(1, data.wx.d | 0) };
     for (const i of data.paths) if (i >= 0 && i < this.cells.length) this.cells[i] = PATH;
     for (const i of data.q ?? []) if (i >= 0 && i < this.cells.length) this.cells[i] = QUEUE;
@@ -858,6 +972,11 @@ export class World {
     for (const [i, n] of data.bins ?? []) if (onPath(i)) [this.bins[i], this.binFill[i]] = [1, Math.min(BIN_CAPACITY, n)];
     for (const i of data.benches ?? []) if (onPath(i)) this.benches[i] = 1;
     for (const i of data.lamps ?? []) if (onPath(i) && !this.lamps[i]) [this.lamps[i], this.lampCount] = [1, this.lampCount + 1];
+    // v5: turned items (older saves: everything unturned).
+    for (const [k, i, turn] of data.it ?? []) {
+      const kind = PATH_ITEMS[k];
+      if (kind && i >= 0 && i < this.cells.length && this.itemArray(kind)[i]) this.itemArray(kind)[i] = 1 + (turn & 3);
+    }
     for (const k of STAFF_KINDS) this.hired[k] = Math.max(0, Math.floor(data.hired?.[k] ?? 0));
     for (const s of data.buildings) {
       const def = BUILDING_BY_ID.get(s.d);

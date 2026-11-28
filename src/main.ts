@@ -1,4 +1,5 @@
 import './style.css';
+import { loadFonts } from './ui/fonts';
 import { Simulation } from './game/Simulation';
 import { World, type SaveData } from './game/World';
 import { setLanguage } from './i18n';
@@ -17,6 +18,7 @@ document.addEventListener('keydown', (e) => {
 });
 document.addEventListener('touchmove', (e) => e.touches.length > 1 && e.preventDefault(), { passive: false });
 
+loadFonts();
 const platform = new LocalPlatform();
 setLanguage(platform.getLanguage());
 

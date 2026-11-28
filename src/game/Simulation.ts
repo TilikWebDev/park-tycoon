@@ -99,6 +99,10 @@ export interface Guest {
   map: boolean;
   /** Umbrella color (from an umbrella stall), 0 = none: keeps the guest dry in the rain. */
   umbrella: number;
+  /** Bought a souvenir cap (wears it: `hairStyle` 3 in the stall's color). */
+  souvenir: boolean;
+  /** Already thought about a souvenir on the way home (asks once). */
+  souvenirAsked: boolean;
   /** Seconds left wandering lost (without a map, a far-away goal can't be found); 0 = not lost. */
   lost: number;
   /** Times the guest took cash from an ATM (at most ATM_VISITS). */
@@ -220,7 +224,7 @@ const BALLOON_JOY = 0.12;
 const BALLOON_KEEP = 150;
 const BALLOON_COLORS = [0xe84a5f, 0xffc93c, 0x4aa8e8, 0x6cc860, 0xa77bd6, 0xff8fc8];
 const ITEM_SIGHT = 6;
-const IMPULSE: Record<'balloon' | 'map', number> = { balloon: 0.05, map: 0.03 };
+const IMPULSE: Record<'balloon' | 'map' | 'souvenir', number> = { balloon: 0.05, map: 0.03, souvenir: 0.02 };
 const KID_BALLOON = 3;
 /**
  * Getting lost: a guest without a map heading for a goal more than LOST_FROM path cells away may lose the way
@@ -238,6 +242,16 @@ const LOST_KIOSK_SIGHT = 10;
  * a stall they can see within UMBRELLA_SIGHT cells (UMBRELLA_WANT chance per look-around in the rain, a little on
  * cloudy days just in case).
  */
+/**
+ * Souvenirs (as in the tycoons, mostly bought at the end of the day): a guest whose visit is over and who had a good
+ * time (happiness ≥ SOUVENIR_MOOD) goes to a souvenir stall first with SOUVENIR_HOME chance, if one can be reached
+ * — given SOUVENIR_GRACE more seconds for it. Passing a stall, a cheerful guest (≥ SOUVENIR_IMPULSE_MOOD) sometimes
+ * buys one on impulse. The cap is worn, so happy visitors show in the crowd.
+ */
+const SOUVENIR_MOOD = 60;
+const SOUVENIR_HOME = 0.6;
+const SOUVENIR_GRACE = 60;
+const SOUVENIR_IMPULSE_MOOD = 50;
 const RAIN_ANNOYANCE = 0.35;
 const UMBRELLA_SIGHT = 10;
 const UMBRELLA_WANT = 0.6;
@@ -569,6 +583,8 @@ export class Simulation {
       danceWith: -1,
       map: false,
       umbrella: 0,
+      souvenir: false,
+      souvenirAsked: false,
       lost: 0,
       withdrawals: 0,
       thoughts: [],
@@ -730,9 +746,13 @@ export class Simulation {
     this.trashAndDirt(g, dt);
     this.carry(g, dt);
     const broke = g.money < 1 && !this.headingFor(g, 'cash');
-    if (g.state !== 'leaving' && (g.happiness <= 15 || broke || g.age > MAX_STAY)) {
+    // Time to go home (a little later for a guest on the way to buy a souvenir).
+    const homeTime = g.age > MAX_STAY + (this.headingFor(g, 'souvenir') ? SOUVENIR_GRACE : 0);
+    if (g.state !== 'leaving' && (g.happiness <= 15 || broke || homeTime)) {
       // Out of cash: an ATM first, if there is one.
-      if (g.happiness > 15 && g.age <= MAX_STAY && this.goToAtm(g)) return;
+      if (g.happiness > 15 && !homeTime && this.goToAtm(g)) return;
+      // A good day is over: a souvenir on the way out, if there is a stall.
+      if (homeTime && !broke && this.goForSouvenir(g)) return;
       if (g.happiness <= 15) this.emote(g, 'leaving', true);
       else if (broke) {
         this.emote(g, 'noCash', true);
@@ -909,11 +929,31 @@ export class Simulation {
     return [...this.world.buildings.values()].filter((b) => b.def.item === item);
   }
 
+  /**
+   * Leaving happy: to a souvenir stall first (thought about once per visit; false — go home now). Only a guest free
+   * on the path: one on a ride, in a line or on a bench is taken off it by `leave`, which a plain walk to the stall
+   * would skip (a ride would wait for a passenger who walked away — the Ferris wheel jammed that way).
+   */
+  private goForSouvenir(g: Guest): boolean {
+    if (g.state !== 'idle' && g.state !== 'walking') return false;
+    if (g.souvenir || g.souvenirAsked || g.happiness < SOUVENIR_MOOD) return false;
+    g.souvenirAsked = true;
+    if (Math.random() >= SOUVENIR_HOME) return false;
+    const stalls = this.buildingsWith('souvenir').filter((b) => g.money >= b.price);
+    if (!stalls.length) return false;
+    // Drop whatever the guest was heading for (as `leave` does), then off to the stall.
+    this.toIdle(g);
+    return this.goToAny(g, stalls);
+  }
+
   /** Short of cash: to the nearest reachable ATM (a couple of times a visit at most). */
   private goToAtm(g: Guest): boolean {
-    if (g.withdrawals >= ATM_VISITS || g.state === 'leaving') return false;
+    // Only from the path: a guest on a ride or in a line is taken off it by `leave` (see goForSouvenir).
+    if (g.withdrawals >= ATM_VISITS || (g.state !== 'idle' && g.state !== 'walking')) return false;
     const atms = this.buildingsWith('cash');
-    return atms.length > 0 && this.goToAny(g, atms);
+    if (!atms.length) return false;
+    this.toIdle(g);
+    return this.goToAny(g, atms);
   }
 
   /**
@@ -924,8 +964,9 @@ export class Simulation {
     this.position(g, this.gpos);
     for (const b of this.world.buildings.values()) {
       const item = b.def.item;
-      if (item !== 'balloon' && item !== 'map' && item !== 'umbrella') continue;
-      if (item === 'balloon' ? g.balloon !== 0 : item === 'map' ? g.map : g.umbrella !== 0) continue;
+      if (item !== 'balloon' && item !== 'map' && item !== 'umbrella' && item !== 'souvenir') continue;
+      if (item === 'balloon' ? g.balloon !== 0 : item === 'map' ? g.map : item === 'umbrella' ? g.umbrella !== 0 : g.souvenir) continue;
+      if (item === 'souvenir' && g.happiness < SOUVENIR_IMPULSE_MOOD) continue;
       if (b.id === g.lastVisited || g.money < b.price + 2) continue;
       const lostForMap = item === 'map' && g.lost > 0;
       const sight = lostForMap ? LOST_KIOSK_SIGHT : item === 'umbrella' ? UMBRELLA_SIGHT : ITEM_SIGHT;
@@ -1421,6 +1462,12 @@ export class Simulation {
         g.map = true;
         g.lost = 0;
       } else if (item === 'umbrella') g.umbrella = pick(UMBRELLA_COLORS);
+      else if (item === 'souvenir') {
+        // Puts the park cap on right away (in the stall's color).
+        g.souvenir = true;
+        g.hairStyle = 3;
+        g.cap = b.def.color;
+      }
       else if (item === 'cash') {
         g.money += Math.round(rand(...CASH));
         g.withdrawals++;

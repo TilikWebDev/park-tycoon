@@ -17,7 +17,7 @@ import {
 import { REPAIR_TIME } from '../game/maintenance';
 import { DARK, darkness } from '../game/daynight';
 import { BENCH_OFFSET, BENCH_SEAT_Y, type Emote, type Guest, type Simulation } from '../game/Simulation';
-import { BUILDING, PATH, QUEUE, type Building, type World } from '../game/World';
+import { BUILDING, PATH, QUEUE, turnOffset, type Building, type World } from '../game/World';
 import { t } from '../i18n';
 import { CameraRig } from './CameraRig';
 import { Crowd } from './Crowd';
@@ -55,6 +55,8 @@ const RAIN_SPEED = 9;
 const NIGHT_BACKGROUND = new THREE.Color(0x0f1a2a);
 /** Where a lamp stands in its path cell (the far corner; bins and benches use other sides). */
 const LAMP_OFFSET = 0.38;
+/** Where an unturned bin stands in its cell (a corner), from the cell center. */
+const BIN_OFFSET: [number, number] = [0.34, -0.34];
 /** How strong the night light map is at full night (multiplies the surface color). */
 const NIGHT_LIGHT_STRENGTH = 1.1;
 /** Light colors: lamps (and shops) nearly white with a touch of warmth; each ride its own festive color. */
@@ -89,6 +91,14 @@ export interface Ghost {
 }
 
 /** A building lifted for moving: drawn at x/y/rot instead of its real place. */
+/** A lifted path tile or bin / lamp / bench: the cell it came from and the cell it is carried over now. */
+export interface CellCarry {
+  kind: 'tile' | 'bin' | 'lamp' | 'bench';
+  from: number;
+  x: number;
+  y: number;
+}
+
 export interface MovePreview {
   id: number;
   x: number;
@@ -340,6 +350,48 @@ export class ParkView {
     return this.raycaster.ray.intersectPlane(this.groundPlane, out);
   }
 
+  /** Whether the ticket booth in front of the gate is under the screen position (a little padding for fingers). */
+  pickBooth(clientX: number, clientY: number): boolean {
+    if (!this.booth) return false;
+    const r = this.canvas.getBoundingClientRect();
+    for (const [dx, dy] of [[0, 0], [-10, 0], [10, 0], [0, -10], [0, 10]]) {
+      this.ndc.set(((clientX + dx - r.left) / r.width) * 2 - 1, -((clientY + dy - r.top) / r.height) * 2 + 1);
+      this.raycaster.setFromCamera(this.ndc, this.rig.camera);
+      if (this.raycaster.intersectObject(this.booth, true).length) return true;
+    }
+    return false;
+  }
+
+  /** Cell of each drawn bin / bench / lamp instance (instance index → cell), to know what a tap hit. */
+  private readonly itemCells: Record<'bin' | 'bench' | 'lamp', number[]> = { bin: [], bench: [], lamp: [] };
+
+  /**
+   * The bin / bench / lamp drawn under the screen position (a ray against their shapes, a few px of slack for
+   * fingers — a lamp is thin and tall, its head is far from its cell on screen), nearest first; or null.
+   */
+  pickItem(clientX: number, clientY: number): { kind: 'bin' | 'bench' | 'lamp'; cell: number } | null {
+    const r = this.canvas.getBoundingClientRect();
+    const meshes: [THREE.InstancedMesh, 'bin' | 'bench' | 'lamp'][] = [
+      [this.binBodies, 'bin'], [this.binLids, 'bin'],
+      [this.benchSeats, 'bench'], [this.benchBacks, 'bench'], [this.benchLegs, 'bench'],
+      [this.lampPoles, 'lamp'], [this.lampHeads, 'lamp'], [this.lampCaps, 'lamp'],
+    ];
+    for (const [dx, dy] of [[0, 0], [-6, 0], [6, 0], [0, -6], [0, 6], [-12, 0], [12, 0]]) {
+      this.ndc.set(((clientX + dx - r.left) / r.width) * 2 - 1, -((clientY + dy - r.top) / r.height) * 2 + 1);
+      this.raycaster.setFromCamera(this.ndc, this.rig.camera);
+      let best: { kind: 'bin' | 'bench' | 'lamp'; cell: number; d: number } | null = null;
+      for (const [mesh, kind] of meshes) {
+        if (!mesh.count) continue;
+        for (const hit of this.raycaster.intersectObject(mesh, false)) {
+          const cell = hit.instanceId !== undefined ? this.itemCells[kind][hit.instanceId] : undefined;
+          if (cell !== undefined && (!best || hit.distance < best.d)) best = { kind, cell, d: hit.distance };
+        }
+      }
+      if (best) return { kind: best.kind, cell: best.cell };
+    }
+    return null;
+  }
+
   /** Grid cell under the screen position (may be outside the grid). */
   pickCell(clientX: number, clientY: number): { x: number; y: number } | null {
     const p = this.groundPoint(clientX, clientY);
@@ -389,6 +441,102 @@ export class ParkView {
   }
 
   /** Top-center of a building on screen, for menus next to it. */
+  // ---------- a lifted path tile / bin / lamp / bench, carried under the finger ----------
+
+  /** What is lifted, from which cell, and the cell it is drawn over now; null — nothing. */
+  private carry: CellCarry | null = null;
+  /** Copy of the lifted thing, built from the same shapes and materials as the instanced ones. */
+  private carryGroup: THREE.Group | null = null;
+  private carrySig = '';
+
+  /** Lifts a tile / item off its cell (it is hidden there) and draws it over (x, y); null puts it back. */
+  setCellCarry(c: CellCarry | null): void {
+    const w = this.world;
+    // Rebuilt when what is carried changes: another cell or kind, or a turn of something on it.
+    const sig = c ? `${c.kind}:${c.from}:${w.itemTurn('bin', c.from)}${w.itemTurn('lamp', c.from)}${w.itemTurn('bench', c.from)}` : '';
+    const same = !!c && sig === this.carrySig;
+    this.carry = c ? { ...c } : null;
+    this.carrySig = sig;
+    if (same) return;
+    // The thing disappears from (or comes back to) its cell: redraw tiles, items and lamps now.
+    this.dirty = true;
+    this.dirtShown = -1;
+    this.dirtTimer = 0;
+    if (this.carryGroup) {
+      this.scene.remove(this.carryGroup);
+      this.carryGroup = null;
+    }
+    if (!c) return;
+    const g = new THREE.Group();
+    // Each item in its own group turned like the item (see placePart), parts at their unturned places inside.
+    const part = (kind: 'bin' | 'lamp' | 'bench' | null) => {
+      const sub = new THREE.Group();
+      if (kind) sub.rotation.y = -w.itemTurn(kind, c.from) * (Math.PI / 2);
+      g.add(sub);
+      return (src: THREE.InstancedMesh, x: number, y: number, z: number) => {
+        const m = new THREE.Mesh(src.geometry, src.material);
+        m.position.set(x, y, z);
+        m.castShadow = true;
+        sub.add(m);
+      };
+    };
+    const has = (kind: 'bin' | 'lamp' | 'bench') => c.kind === kind || (c.kind === 'tile' && (kind === 'bin' ? w.bins : kind === 'lamp' ? w.lamps : w.benches)[c.from]);
+    if (c.kind === 'tile') part(null)(w.cells[c.from] === QUEUE ? this.queues : this.paths, 0, 0.025, 0);
+    if (has('bin')) {
+      const add = part('bin');
+      add(this.binBodies, BIN_OFFSET[0], 0.17, BIN_OFFSET[1]);
+      add(this.binLids, BIN_OFFSET[0], 0.3, BIN_OFFSET[1]);
+    }
+    if (has('bench')) {
+      const add = part('bench');
+      add(this.benchLegs, BENCH_OFFSET, 0.11, 0);
+      add(this.benchSeats, BENCH_OFFSET, BENCH_SEAT_Y - 0.0175, 0);
+      add(this.benchBacks, BENCH_OFFSET - 0.085, BENCH_SEAT_Y + 0.065, 0);
+    }
+    if (has('lamp')) {
+      const add = part('lamp');
+      add(this.lampPoles, LAMP_OFFSET, 0.05 + 0.39, LAMP_OFFSET);
+      add(this.lampHeads, LAMP_OFFSET, 0.05 + 0.84, LAMP_OFFSET);
+      add(this.lampCaps, LAMP_OFFSET, 0.05 + 0.94, LAMP_OFFSET);
+    }
+    // Starts where it stood and floats from there.
+    g.position.set((c.from % GRID_SIZE) + 0.5, 0, Math.floor(c.from / GRID_SIZE) + 0.5);
+    this.scene.add(g);
+    this.carryGroup = g;
+  }
+
+  /** Whether the floating copy of a lifted tile / item is under the screen position (a little slack for fingers). */
+  pickCarry(clientX: number, clientY: number): boolean {
+    if (!this.carryGroup) return false;
+    const r = this.canvas.getBoundingClientRect();
+    for (const [dx, dy] of [[0, 0], [-8, 0], [8, 0], [0, -8], [0, 8]]) {
+      this.ndc.set(((clientX + dx - r.left) / r.width) * 2 - 1, -((clientY + dy - r.top) / r.height) * 2 + 1);
+      this.raycaster.setFromCamera(this.ndc, this.rig.camera);
+      if (this.raycaster.intersectObject(this.carryGroup, true).length) return true;
+    }
+    return false;
+  }
+
+  /** Per frame: the carried copy glides after the finger, floats higher while held, wobbles a little. */
+  private updateCarry(dt: number, time: number): void {
+    const g = this.carryGroup;
+    const c = this.carry;
+    if (!g || !c) return;
+    const k = 1 - Math.exp(-dt * 18);
+    g.position.x += (c.x + 0.5 - g.position.x) * k;
+    g.position.z += (c.y + 0.5 - g.position.z) * k;
+    const lift = (this.lifted ? 0.45 : 0.18) + Math.sin(time * 6) * 0.03;
+    g.position.y += (lift - g.position.y) * k;
+    g.rotation.z = this.lifted ? Math.sin(time * 7) * 0.04 : 0;
+  }
+
+  /** Cell whose things are being carried (hidden at their place), or -1. */
+  private carriedFrom(kind: 'tile' | 'bin' | 'lamp' | 'bench'): number {
+    const c = this.carry;
+    if (!c) return -1;
+    return c.kind === kind || c.kind === 'tile' ? c.from : -1;
+  }
+
   buildingAnchor(b: Building | MovePreview & { def: BuildingDef }): { x: number; y: number } {
     const f = footprint(b.def, b.rot);
     return this.project(b.x + f.w / 2, 1.2, b.y + f.h / 2);
@@ -416,6 +564,7 @@ export class ParkView {
       if (m.seats) m.object.updateMatrixWorld(true);
     }
     this.crowd.update(time);
+    this.updateCarry(dt, time);
     this.dirtTimer -= dt;
     if (this.world.dirtVersion !== this.dirtShown && this.dirtTimer <= 0) {
       this.dirtTimer = 0.25;
@@ -675,8 +824,11 @@ export class ParkView {
   }
 
   /** Ticket booth beside the road, window facing the lane; the cashier is drawn by Crowd. */
+  private booth: THREE.Group | null = null;
+
   private buildBooth(side: -1 | 1): void {
     const g = new THREE.Group();
+    this.booth = g;
     g.position.set(LANE_X + side * BOOTH_X, 0, BOOTH_Z);
     g.rotation.y = side > 0 ? -Math.PI / 2 : Math.PI / 2; // local +z = towards the lane
     this.scene.add(g);
@@ -736,8 +888,11 @@ export class ParkView {
     const rot = new THREE.Matrix4().makeRotationY(Math.PI / 2);
     // The edge strip is 1 × 0.1; squeezed to 0.1 × 0.1 it fills an inner corner.
     const cornerScale = new THREE.Matrix4().makeScale(0.1, 1, 1);
+    const carried = this.carry?.kind === 'tile' ? this.carry.from : -1;
     for (let i = 0; i < cells.length; i++) {
       if (cells[i] !== PATH && cells[i] !== QUEUE) continue;
+      // A lifted tile is drawn under the finger instead.
+      if (i === carried) continue;
       const x = i % GRID_SIZE;
       const y = Math.floor(i / GRID_SIZE);
       this.m4.makeTranslation(x + 0.5, 0.025, y + 0.5);
@@ -914,16 +1069,22 @@ export class ParkView {
         }
       }
     };
+    const carriedLamp = this.carriedFrom('lamp');
     for (let i = 0; i < w.lamps.length && n < 5_000; i++) {
       if (!w.lamps[i]) continue;
-      const x = (i % GRID_SIZE) + 0.5 + LAMP_OFFSET;
-      const z = Math.floor(i / GRID_SIZE) + 0.5 + LAMP_OFFSET;
-      this.m4.makeTranslation(x, 0.05 + 0.39, z);
-      this.lampPoles.setMatrixAt(n, this.m4);
-      this.m4.makeTranslation(x, 0.05 + 0.84, z);
-      this.lampHeads.setMatrixAt(n, this.m4);
-      this.m4.makeTranslation(x, 0.05 + 0.94, z);
-      this.lampCaps.setMatrixAt(n, this.m4);
+      // A lifted lamp is drawn under the finger (and lights nothing until it is put down).
+      if (i === carriedLamp) continue;
+      // In a corner of the cell; which one — the lamp's turn.
+      const turn = w.itemTurn('lamp', i);
+      const cx = (i % GRID_SIZE) + 0.5;
+      const cz = Math.floor(i / GRID_SIZE) + 0.5;
+      const [ox, oz] = turnOffset(LAMP_OFFSET, LAMP_OFFSET, turn);
+      const x = cx + ox;
+      const z = cz + oz;
+      this.itemCells.lamp[n] = i;
+      this.placePart(this.lampPoles, n, cx, cz, turn, LAMP_OFFSET, 0.05 + 0.39, LAMP_OFFSET);
+      this.placePart(this.lampHeads, n, cx, cz, turn, LAMP_OFFSET, 0.05 + 0.84, LAMP_OFFSET);
+      this.placePart(this.lampCaps, n, cx, cz, turn, LAMP_OFFSET, 0.05 + 0.94, LAMP_OFFSET);
       n++;
       light(x, z, LAMP_LIGHT_RADIUS, 1, LAMP_LIGHT);
     }
@@ -949,6 +1110,18 @@ export class ParkView {
     }
   }
 
+  private readonly turnM4 = new THREE.Matrix4();
+  private readonly partM4 = new THREE.Matrix4();
+
+  /**
+   * Puts instance `index` of a path item's part: (ox, oy, oz) is the part's place in the unturned item around the
+   * cell center (cx, cz); the whole item is turned `turn` quarter turns (same as `turnOffset`: +x towards +z).
+   */
+  private placePart(mesh: THREE.InstancedMesh, index: number, cx: number, cz: number, turn: number, ox: number, oy: number, oz: number): void {
+    this.m4.makeTranslation(cx, 0, cz).multiply(this.turnM4.makeRotationY(-turn * (Math.PI / 2))).multiply(this.partM4.makeTranslation(ox, oy, oz));
+    mesh.setMatrixAt(index, this.m4);
+  }
+
   /** Litter pieces, vomit puddles and bins (with spilled litter around full ones). */
   private rebuildDirt(): void {
     const w = this.world;
@@ -962,6 +1135,9 @@ export class ParkView {
     let vomit = 0;
     let bins = 0;
     let benches = 0;
+    // Lifted ones are drawn under the finger instead (see setCellCarry).
+    const carriedBin = this.carriedFrom('bin');
+    const carriedBench = this.carriedFrom('bench');
     // Deterministic scatter so pieces don't jump around on every redraw.
     const hash = (i: number, k: number) => {
       const h = Math.sin(i * 12.9898 + k * 78.233) * 43758.5453;
@@ -984,26 +1160,25 @@ export class ParkView {
         this.m4.makeTranslation(x + (hash(i, 9) - 0.5) * 0.3, 0.056, z + (hash(i, 10) - 0.5) * 0.3);
         this.vomitMesh.setMatrixAt(vomit++, this.m4);
       }
-      if (w.bins[i]) {
-        // Bins stand at the side of the path so guests can pass.
-        const bx = x + 0.34;
-        const bz = z - 0.34;
-        this.m4.makeTranslation(bx, 0.17, bz);
-        this.binBodies.setMatrixAt(bins, this.m4);
-        this.m4.makeTranslation(bx, 0.3, bz);
-        this.binLids.setMatrixAt(bins, this.m4);
+      if (w.bins[i] && i !== carriedBin) {
+        // Bins stand in a corner of the path so guests can pass (which corner — the bin's turn).
+        const turn = w.itemTurn('bin', i);
+        const [ox, oz] = turnOffset(BIN_OFFSET[0], BIN_OFFSET[1], turn);
+        const bx = x + ox;
+        const bz = z + oz;
+        this.itemCells.bin[bins] = i;
+        this.placePart(this.binBodies, bins, x, z, turn, BIN_OFFSET[0], 0.17, BIN_OFFSET[1]);
+        this.placePart(this.binLids, bins, x, z, turn, BIN_OFFSET[0], 0.3, BIN_OFFSET[1]);
         bins++;
         if (w.binFill[i] >= BIN_CAPACITY) for (let k = 0; k < 4; k++) piece(bx + (hash(i, 20 + k) - 0.5) * 0.4, bz + (hash(i, 30 + k) - 0.5) * 0.4, i, 40 + k);
       }
-      if (w.benches[i]) {
-        // Bench along the left side of the cell (bins stand at the right), facing the middle of the path.
-        const bx = x + BENCH_OFFSET;
-        this.m4.makeTranslation(bx, 0.11, z);
-        this.benchLegs.setMatrixAt(benches, this.m4);
-        this.m4.makeTranslation(bx, BENCH_SEAT_Y - 0.0175, z);
-        this.benchSeats.setMatrixAt(benches, this.m4);
-        this.m4.makeTranslation(bx - 0.085, BENCH_SEAT_Y + 0.065, z);
-        this.benchBacks.setMatrixAt(benches, this.m4);
+      if (w.benches[i] && i !== carriedBench) {
+        // Bench along one side of the cell (unturned: the left one), facing the middle of the path.
+        const turn = w.itemTurn('bench', i);
+        this.itemCells.bench[benches] = i;
+        this.placePart(this.benchLegs, benches, x, z, turn, BENCH_OFFSET, 0.11, 0);
+        this.placePart(this.benchSeats, benches, x, z, turn, BENCH_OFFSET, BENCH_SEAT_Y - 0.0175, 0);
+        this.placePart(this.benchBacks, benches, x, z, turn, BENCH_OFFSET - 0.085, BENCH_SEAT_Y + 0.065, 0);
         benches++;
       }
     }
@@ -1347,7 +1522,7 @@ export class ParkView {
     if (this.popups.length > 40) this.popups.shift()?.el.remove();
     const el = document.createElement('div');
     el.className = 'popup';
-    el.textContent = `+${amount} 💰`;
+    el.textContent = `+${amount} $`;
     this.popupLayer.appendChild(el);
     this.popups.push({ el, pos: new THREE.Vector3(x, 1.6, z), age: 0 });
   }

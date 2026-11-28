@@ -1,17 +1,28 @@
 import * as THREE from 'three';
 import { BUILDING_BY_ID, footprint, type BuildingDef, type Rotation } from '../game/buildings';
-import { BUILDING, EMPTY, PATH, QUEUE, type Building, type World } from '../game/World';
+import { BENCH_COST, BIN_COST, LAMP_COST, PATH_COST, QUEUE_COST, REFUND_RATE } from '../game/config';
+import { BUILDING, EMPTY, PATH, QUEUE, type Building, type PathItem, type World } from '../game/World';
 import { t } from '../i18n';
 import type { Ghost, ParkView } from '../render/ParkView';
 import type { Ui } from '../ui/Ui';
 
-type Mode = 'none' | 'pan' | 'paint' | 'tap' | 'pinch' | 'drag';
+type Mode = 'none' | 'pan' | 'paint' | 'line' | 'tap' | 'pinch' | 'drag' | 'cellDrag';
+
+/** A lifted path tile, or a bin / lamp / bench lifted off one: where it came from and where it is drawn now. */
+interface CellMoving {
+  kind: PathItem | 'tile';
+  from: number;
+  x: number;
+  y: number;
+}
 
 /** Movement in px after which a tap turns into a camera drag. */
 const DRAG_THRESHOLD = 8;
 /** Holding a building this long (ms) picks it up for moving (Hay Day style); the ring shows after RING_DELAY. */
 const LONG_PRESS = 550;
 const RING_DELAY = 120;
+/** Two fingers down and up within this (ms), without moving, is a "two-finger tap": cancel. */
+const TWO_TAP_MS = 350;
 
 /**
  * A selected (lifted) building. x/y/rot is where it is drawn now; origin is its last valid placement,
@@ -44,14 +55,26 @@ export class InputController {
   private readonly grab = new THREE.Vector3();
   private hasGrab = false;
   private lastPaint: { x: number; y: number } | null = null;
+  /** Straight path/queue line being drawn: from the cell pressed to the current one (same row or column). */
+  private lineStart: { x: number; y: number } | null = null;
+  private lineEnd: { x: number; y: number } | null = null;
   private noMoneyShown = false;
   private pinch = { dist: 0, midX: 0, midY: 0 };
+  /** Pressed with the right mouse button (a click without dragging cancels building). */
+  private rightDown = false;
+  /** Two fingers down: when, where, and whether they moved (a quick still tap cancels building). */
+  private twoTap: { at: number; start: { dist: number; midX: number; midY: number }; moved: boolean } | null = null;
   private readonly keys = new Set<string>();
   private readonly v1 = new THREE.Vector3();
   private readonly v2 = new THREE.Vector3();
   private longPress = 0;
   private ringTimer = 0;
   private moving: Moving | null = null;
+  private cellMoving: CellMoving | null = null;
+  /** The bin / lamp / bench the current press started on (holding it lifts it; a quick tap is ignored). */
+  private downItem: { kind: PathItem; cell: number } | null = null;
+  /** Screen offset from the lifted tile / item's cell center to where the finger holds it. */
+  private cellGrab = { x: 0, y: 0 };
 
   constructor(
     private readonly view: ParkView,
@@ -71,14 +94,20 @@ export class InputController {
     window.addEventListener('keyup', (e) => this.keys.delete(e.code));
     window.addEventListener('blur', () => this.keys.clear());
     ui.onToolChange((tool) => {
-      if (tool !== 'pan') this.endMove();
+      if (tool !== 'pan') {
+        this.endMove();
+        this.endCellMove();
+      }
       this.view.setGhost(null);
       this.view.setBuildMode(tool !== 'pan' || !!this.moving);
     });
-    ui.onCommand((cmd, b) => {
-      if (cmd === 'move' && b) this.startMove(b);
-      else if (cmd === 'rotateMove') this.rotateMove();
-      else if (cmd === 'finishMove') this.endMove();
+    ui.onCommand((cmd) => {
+      if (cmd === 'rotateMove') this.rotateMove();
+      else if (cmd === 'finishMove') {
+        this.endMove();
+        this.endCellMove();
+      }
+      else if (cmd === 'deleteMove') this.deleteMoving();
       else if (cmd === 'rotatePlacement') this.refreshGhost();
     });
   }
@@ -94,10 +123,21 @@ export class InputController {
       if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) right += speed;
       if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) forward += speed;
       if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) forward -= speed;
-      if (right || forward) rig.panLocal(right, forward);
+      if (right || forward) {
+        rig.panLocal(right, forward);
+        // Moving the camera by hand ends following a guest.
+        this.ui.stopFollowing();
+      }
     }
     const m = this.moving;
-    this.ui.frame(m ? this.view.buildingAnchor({ id: m.b.id, x: m.x, y: m.y, rot: m.rot, def: m.b.def }) : null);
+    const c = this.cellMoving;
+    this.ui.frame(
+      m
+        ? this.view.buildingAnchor({ id: m.b.id, x: m.x, y: m.y, rot: m.rot, def: m.b.def })
+        : c
+          ? this.view.project(c.x + 0.5, 0.9, c.y + 0.5)
+          : null,
+    );
   }
 
   // ---------- pointer ----------
@@ -111,15 +151,30 @@ export class InputController {
     this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     this.cancelHold();
     if (this.pointers.size === 2) {
+      // A second finger turns a path line being drawn into a pinch: nothing gets built.
+      if (this.mode === 'line') this.view.setGhost(null);
       this.mode = 'pinch';
       this.pinch = this.pinchState();
+      this.twoTap = { at: performance.now(), start: this.pinch, moved: false };
       return;
     }
     if (this.pointers.size > 2) return;
     this.downAt = { x: e.clientX, y: e.clientY };
+    this.rightDown = e.button === 2;
     if (e.button === 1 || e.button === 2) return this.startPan(e.clientX, e.clientY);
 
     const cell = this.view.pickCell(e.clientX, e.clientY);
+    if (this.cellMoving) {
+      // A lifted tile / item is dragged right away when pressed where it is drawn; elsewhere a tap puts it down.
+      const c = this.cellMoving;
+      const onIt = (cell && cell.x === c.x && cell.y === c.y) || this.view.pickCarry(e.clientX, e.clientY);
+      this.mode = onIt ? 'cellDrag' : 'tap';
+      if (this.mode === 'cellDrag') {
+        this.grabCell(e.clientX, e.clientY);
+        this.view.setLifted(true);
+      }
+      return;
+    }
     if (this.moving) {
       // A selected building is dragged right away, no need to hold again.
       const m = this.moving;
@@ -132,7 +187,15 @@ export class InputController {
       } else this.mode = 'tap';
       return;
     }
-    if (['path', 'queue', 'bin', 'seat', 'light', 'bulldoze'].includes(this.ui.tool)) {
+    if ((this.ui.tool === 'path' || this.ui.tool === 'queue') && cell) {
+      // Paths and queues go in straight lines: press, drag along a row or column, let go to build.
+      this.mode = 'line';
+      this.lineStart = cell;
+      this.lineEnd = cell;
+      this.previewLine();
+      return;
+    }
+    if (['bin', 'seat', 'light', 'bulldoze'].includes(this.ui.tool)) {
       this.mode = 'paint';
       this.lastPaint = null;
       this.noMoneyShown = false;
@@ -140,6 +203,25 @@ export class InputController {
       return;
     }
     this.mode = 'tap';
+    // A bin / lamp / bench under the finger, hit by its shape (a lamp's head is far from its cell on screen).
+    const item = this.ui.tool === 'pan' ? this.view.pickItem(e.clientX, e.clientY) : null;
+    this.downItem = item;
+    if (item) {
+      const at = { x: item.cell % this.world.size, y: Math.floor(item.cell / this.world.size) };
+      const { clientX: x, clientY: y } = e;
+      this.ringTimer = window.setTimeout(() => this.ui.showHoldRing(x, y, LONG_PRESS - RING_DELAY), RING_DELAY);
+      this.longPress = window.setTimeout(() => {
+        this.ui.hideHoldRing();
+        if (this.mode !== 'tap') return;
+        this.downItem = null;
+        this.startCellMove(item.kind, at);
+        this.mode = 'cellDrag';
+        this.grabCell(x, y);
+        this.view.setLifted(true);
+        navigator.vibrate?.(15);
+      }, LONG_PRESS);
+      return;
+    }
     const b = cell && this.ui.tool === 'pan' ? this.world.buildingAt(cell.x, cell.y) : undefined;
     if (b && cell) {
       const { clientX: x, clientY: y } = e;
@@ -152,6 +234,23 @@ export class InputController {
         m.grabX = cell.x - m.x;
         m.grabY = cell.y - m.y;
         this.mode = 'drag';
+        this.view.setLifted(true);
+        navigator.vibrate?.(15);
+      }, LONG_PRESS);
+      return;
+    }
+    // Holding a path tile picks up what stands on it (bin, lamp, bench), or the tile itself.
+    const i = cell && this.ui.tool === 'pan' && this.world.inBounds(cell.x, cell.y) ? this.world.idx(cell.x, cell.y) : -1;
+    const kind = i < 0 ? null : (this.world.itemAt(i) ?? (this.world.canLiftTile(i) ? 'tile' : null));
+    if (kind && cell) {
+      const { clientX: x, clientY: y } = e;
+      this.ringTimer = window.setTimeout(() => this.ui.showHoldRing(x, y, LONG_PRESS - RING_DELAY), RING_DELAY);
+      this.longPress = window.setTimeout(() => {
+        this.ui.hideHoldRing();
+        if (this.mode !== 'tap') return;
+        this.startCellMove(kind, cell);
+        this.mode = 'cellDrag';
+        this.grabCell(x, y);
         this.view.setLifted(true);
         navigator.vibrate?.(15);
       }, LONG_PRESS);
@@ -181,10 +280,34 @@ export class InputController {
       case 'paint':
         this.paintAt(e.clientX, e.clientY);
         break;
+      case 'line': {
+        const cell = this.view.pickCell(e.clientX, e.clientY);
+        if (cell && this.lineStart) {
+          // Snap to the row or the column of the start, whichever the finger went further along.
+          const s = this.lineStart;
+          const end = Math.abs(cell.x - s.x) >= Math.abs(cell.y - s.y) ? { x: cell.x, y: s.y } : { x: s.x, y: cell.y };
+          if (end.x !== this.lineEnd?.x || end.y !== this.lineEnd?.y) {
+            this.lineEnd = end;
+            this.previewLine();
+          }
+        }
+        break;
+      }
       case 'drag': {
         const m = this.moving;
         const cell = this.view.pickCell(e.clientX, e.clientY);
         if (m && cell) this.moveTo(cell.x - m.grabX, cell.y - m.grabY);
+        break;
+      }
+      case 'cellDrag': {
+        const c = this.cellMoving;
+        // Keep the spot where it was grabbed under the finger (a lamp grabbed by its head moves its foot along).
+        const cell = this.view.pickCell(e.clientX - this.cellGrab.x, e.clientY - this.cellGrab.y);
+        if (c && cell && (cell.x !== c.x || cell.y !== c.y)) {
+          c.x = cell.x;
+          c.y = cell.y;
+          this.updateCellPreview();
+        }
         break;
       }
     }
@@ -194,8 +317,16 @@ export class InputController {
     this.cancelHold();
     if (!this.pointers.has(e.pointerId)) return;
     this.pointers.delete(e.pointerId);
+    // Right click without dragging (desktop) or a quick two-finger tap (phones): leave building / moving.
+    const rightClick = this.mode === 'pan' && this.rightDown && Math.hypot(e.clientX - this.downAt.x, e.clientY - this.downAt.y) <= DRAG_THRESHOLD;
+    const tt = this.twoTap;
+    const twoFingerTap = this.mode === 'pinch' && !!tt && !tt.moved && performance.now() - tt.at < TWO_TAP_MS;
+    this.twoTap = null;
+    if (rightClick || twoFingerTap) this.cancelAction();
     if (this.mode === 'tap') this.tap(e.clientX, e.clientY);
     else if (this.mode === 'drag') this.drop();
+    else if (this.mode === 'cellDrag') this.dropCell();
+    else if (this.mode === 'line') this.buildLine(e.clientX, e.clientY, e.pointerType === 'mouse');
     // After a pinch the remaining finger does nothing until all fingers are lifted.
     this.mode = 'none';
   };
@@ -218,15 +349,19 @@ export class InputController {
     else if (e.code === 'Equal' || e.code === 'NumpadAdd') rig.zoomBy(0.85);
     else if (e.code === 'Minus' || e.code === 'NumpadSubtract') rig.zoomBy(1 / 0.85);
     else if (e.code === 'KeyR') {
-      if (this.moving) this.rotateMove();
+      if (this.moving || this.cellMoving) this.rotateMove();
       else if (BUILDING_BY_ID.has(this.ui.tool)) {
         this.ui.rotatePlacement();
         this.refreshGhost();
       }
-    } else if (e.code === 'Enter' && this.moving) this.endMove();
-    else if (e.code === 'Escape') {
-      if (this.moving) this.endMove();
-      else this.ui.setTool('pan');
+    } else if (e.code === 'Enter' && (this.moving || this.cellMoving)) {
+      this.endMove();
+      this.endCellMove();
+    } else if (e.code === 'Escape') {
+      if (this.moving || this.cellMoving) {
+        this.endMove();
+        this.endCellMove();
+      } else this.ui.setTool('pan');
     }
   };
 
@@ -242,7 +377,11 @@ export class InputController {
     if (!this.hasGrab) return;
     this.view.rig.update();
     const p = this.view.groundPoint(x, y, this.v1);
-    if (p) this.shiftTarget(this.grab.x - p.x, this.grab.z - p.z);
+    if (p) {
+      this.shiftTarget(this.grab.x - p.x, this.grab.z - p.z);
+      // Dragging the map ends following a guest.
+      this.ui.stopFollowing();
+    }
   }
 
   private shiftTarget(dx: number, dz: number) {
@@ -258,9 +397,22 @@ export class InputController {
     return { dist: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)), midX: (a.x + b.x) / 2, midY: (a.y + b.y) / 2 };
   }
 
+  /** Right click / two-finger tap: put down a lifted building, else leave the build tool and close the build menu. */
+  private cancelAction() {
+    if (this.moving) this.endMove();
+    else if (this.cellMoving) this.endCellMove();
+    else this.ui.cancelBuild();
+  }
+
   private updatePinch() {
     if (this.pointers.size < 2) return;
     const cur = this.pinchState();
+    const tt = this.twoTap;
+    if (tt && (Math.abs(cur.dist - tt.start.dist) > DRAG_THRESHOLD * 2 || Math.hypot(cur.midX - tt.start.midX, cur.midY - tt.start.midY) > DRAG_THRESHOLD * 2)) {
+      tt.moved = true;
+    }
+    // Two fingers sliding the map (not just pinching to zoom) end following a guest.
+    if (tt && Math.hypot(cur.midX - tt.start.midX, cur.midY - tt.start.midY) > DRAG_THRESHOLD * 2) this.ui.stopFollowing();
     const prev = this.pinch;
     this.view.rig.zoomBy(prev.dist / cur.dist);
     this.view.rig.update();
@@ -272,7 +424,53 @@ export class InputController {
 
   // ---------- tools ----------
 
-  /** Paints path/demolition along the drag, filling the cells between pointer events. */
+  /** Cells of the path/queue line being drawn, start to end. */
+  private lineCells(): { x: number; y: number }[] {
+    const s = this.lineStart;
+    const e = this.lineEnd;
+    if (!s || !e) return [];
+    const n = Math.max(Math.abs(e.x - s.x), Math.abs(e.y - s.y));
+    const dx = Math.sign(e.x - s.x);
+    const dy = Math.sign(e.y - s.y);
+    return Array.from({ length: n + 1 }, (_, i) => ({ x: s.x + dx * i, y: s.y + dy * i }));
+  }
+
+  /** Free cells of the line (the ones that will be built) and what they cost. */
+  private lineCost(): { free: number; cost: number } {
+    const w = this.world;
+    const free = this.lineCells().filter((c) => w.inBounds(c.x, c.y) && w.cells[w.idx(c.x, c.y)] === EMPTY).length;
+    return { free, cost: free * (this.ui.tool === 'queue' ? QUEUE_COST : PATH_COST) };
+  }
+
+  /** Green strip over the line if it can be built (something free, enough money), red if not. */
+  private previewLine() {
+    const s = this.lineStart;
+    const e = this.lineEnd;
+    if (!s || !e) return;
+    const { free, cost } = this.lineCost();
+    const ok = free > 0 && cost <= this.world.money;
+    this.view.setGridFocus((s.x + e.x) / 2 + 0.5, (s.y + e.y) / 2 + 0.5, Math.max(Math.abs(e.x - s.x), Math.abs(e.y - s.y)) / 2 + 4);
+    this.view.setGhost({ x: Math.min(s.x, e.x), y: Math.min(s.y, e.y), w: Math.abs(e.x - s.x) + 1, h: Math.abs(e.y - s.y) + 1, state: ok ? 'ok' : 'bad' });
+    this.ui.showLineCost(free ? cost : null);
+  }
+
+  /** Finger lifted: builds the free cells of the line, as many as the money allows. */
+  private buildLine(x: number, y: number, mouse: boolean) {
+    const queue = this.ui.tool === 'queue';
+    let noMoney = false;
+    for (const c of this.lineCells()) {
+      const err = queue ? this.world.placeQueue(c.x, c.y) : this.world.placePath(c.x, c.y);
+      if (err === 'noMoney') noMoney = true;
+    }
+    if (noMoney) this.ui.toast(t('err.noMoney'));
+    this.lineStart = this.lineEnd = null;
+    this.ui.showLineCost(null);
+    this.view.setGhost(null);
+    // A mouse keeps hovering (the one-cell preview comes back); a finger is gone.
+    if (mouse) this.updateHover(x, y);
+  }
+
+  /** Paints bins/benches/lamps/demolition along the drag, filling the cells between pointer events. */
   private paintAt(x: number, y: number) {
     const cell = this.view.pickCell(x, y);
     if (!cell) return;
@@ -282,18 +480,9 @@ export class InputController {
       const k = steps ? i / steps : 0;
       const cx = Math.round(from.x + (cell.x - from.x) * k);
       const cy = Math.round(from.y + (cell.y - from.y) * k);
-      if (['path', 'queue', 'bin', 'seat', 'light'].includes(this.ui.tool)) {
+      if (['bin', 'seat', 'light'].includes(this.ui.tool)) {
         const tool = this.ui.tool;
-        const err =
-          tool === 'path'
-            ? this.world.placePath(cx, cy)
-            : tool === 'queue'
-              ? this.world.placeQueue(cx, cy)
-              : tool === 'bin'
-                ? this.world.placeBin(cx, cy)
-                : tool === 'seat'
-                  ? this.world.placeBench(cx, cy)
-                  : this.world.placeLamp(cx, cy);
+        const err = tool === 'bin' ? this.world.placeBin(cx, cy) : tool === 'seat' ? this.world.placeBench(cx, cy) : this.world.placeLamp(cx, cy);
         if (err === 'noMoney' && !this.noMoneyShown) {
           this.noMoneyShown = true;
           this.ui.toast(t('err.noMoney'));
@@ -306,18 +495,29 @@ export class InputController {
   private tap(x: number, y: number) {
     const cell = this.view.pickCell(x, y);
     if (!cell) return;
-    if (this.moving) {
+    if (this.moving || this.cellMoving) {
       // Tap anywhere else finishes moving, like in Hay Day.
       this.endMove();
+      this.endCellMove();
       return;
     }
     const def = BUILDING_BY_ID.get(this.ui.tool);
+    // A quick tap on a bin / lamp / bench does nothing: like buildings, they are selected by holding (the ring).
+    const item = this.downItem;
+    this.downItem = null;
+    if (!def && item) return;
     if (!def) {
       // Looking around: a guest under the finger opens the guest window, otherwise the building there.
       const g = this.ui.tool === 'pan' ? this.view.pickGuest(x, y) : null;
       if (g) {
         this.ui.hidePanel();
         this.ui.showGuest(g);
+        return;
+      }
+      // The ticket booth in front of the gate opens the finance window (entrance fee, loan, research).
+      if (this.ui.tool === 'pan' && this.view.pickBooth(x, y)) {
+        this.ui.hidePanel();
+        this.ui.openFinance();
         return;
       }
       const b = this.world.buildingAt(cell.x, cell.y);
@@ -441,6 +641,7 @@ export class InputController {
   private startMove(b: Building) {
     this.cancelHold();
     if (this.moving) this.endMove();
+    this.endCellMove();
     this.ui.hidePanel();
     if (this.ui.tool !== 'pan') this.ui.setTool('pan');
     this.moving = { b, x: b.x, y: b.y, rot: b.rot, origin: { x: b.x, y: b.y, rot: b.rot }, grabX: 0, grabY: 0 };
@@ -482,8 +683,14 @@ export class InputController {
     this.updateMovePreview();
   }
 
-  /** Turns the selected building around its center; it is placed right away if it fits there. */
+  /** Turns the selected building around its center (placed right away if it fits), or the selected bin / lamp / bench. */
   private rotateMove() {
+    const c = this.cellMoving;
+    if (c && c.kind !== 'tile') {
+      this.world.rotateItem(c.kind, c.from);
+      this.updateCellPreview();
+      return;
+    }
     const m = this.moving;
     if (!m) return;
     const before = footprint(m.b.def, m.rot);
@@ -503,7 +710,99 @@ export class InputController {
     this.view.setGridFocus(m.x + f.w / 2, m.y + f.h / 2, Math.max(f.w, f.h) / 2 + 5);
     this.view.setMovePreview({ id: m.b.id, x: m.x, y: m.y, rot: m.rot });
     this.view.setGhost(this.ghostFor(m.b.def, m.x, m.y, m.rot, ok));
-    this.ui.setMoveState(true, ok);
+    this.ui.setMoveState(true, ok, Math.floor(m.b.def.cost * REFUND_RATE));
+  }
+
+  /** The trash button over a lifted building / tile / item: demolish it where it stands (half the price back). */
+  private deleteMoving() {
+    const c = this.cellMoving;
+    if (c) {
+      this.endCellMove();
+      if (c.kind !== 'tile') this.world.removeItem(c.kind, c.from);
+      else {
+        // The tile goes with whatever stands on it (demolishing takes the items first, then the path).
+        const x = c.from % this.world.size;
+        const y = Math.floor(c.from / this.world.size);
+        for (let k = 0; k < 4 && this.world.cells[c.from] !== EMPTY; k++) this.world.bulldoze(x, y);
+      }
+      return;
+    }
+    const m = this.moving;
+    if (!m) return;
+    const { x, y } = m.b;
+    this.endMove();
+    this.world.bulldoze(x, y);
+  }
+
+  // ---------- moving path tiles and bins / lamps / benches (hold, drag, let go) ----------
+
+  /** Remembers how far the finger is from the lifted thing's cell center on screen, to keep that offset while dragging. */
+  private grabCell(x: number, y: number) {
+    const c = this.cellMoving;
+    if (!c) return;
+    const p = this.view.project(c.x + 0.5, 0, c.y + 0.5);
+    const r = this.view.canvas.getBoundingClientRect();
+    this.cellGrab = { x: x - r.left - p.x, y: y - r.top - p.y };
+  }
+
+  private startCellMove(kind: PathItem | 'tile', cell: { x: number; y: number }) {
+    this.cancelHold();
+    this.endMove();
+    this.endCellMove();
+    this.ui.hidePanel();
+    this.cellMoving = { kind, from: this.world.idx(cell.x, cell.y), x: cell.x, y: cell.y };
+    this.view.setBuildMode(true);
+    this.updateCellPreview();
+  }
+
+  /** Whether the lifted tile / item can be put down where it is drawn now (back on its own cell is fine). */
+  private cellFits(c: CellMoving): boolean {
+    const w = this.world;
+    if (!w.inBounds(c.x, c.y)) return false;
+    const to = w.idx(c.x, c.y);
+    if (to === c.from) return true;
+    return c.kind === 'tile' ? w.cells[to] === EMPTY : w.canPutItem(c.kind, to);
+  }
+
+  private updateCellPreview() {
+    const c = this.cellMoving;
+    if (!c) return;
+    const ok = this.cellFits(c);
+    this.view.setGridFocus(c.x + 0.5, c.y + 0.5, 5);
+    this.view.setGhost({ x: c.x, y: c.y, w: 1, h: 1, state: ok ? 'ok' : 'bad' });
+    this.view.setCellCarry(c);
+    const cost =
+      c.kind === 'bin' ? BIN_COST : c.kind === 'lamp' ? LAMP_COST : c.kind === 'bench' ? BENCH_COST : this.world.cells[c.from] === QUEUE ? QUEUE_COST : PATH_COST;
+    // Bins, lamps and benches turn (to another side / corner of the tile); a bare tile has nothing to turn.
+    this.ui.setMoveState(true, ok, Math.floor(cost * REFUND_RATE), c.kind !== 'tile');
+  }
+
+  /** Finger lifted: a fitting cell takes the tile / item at once (it stays selected), a blocked one sends it back. */
+  private dropCell() {
+    const c = this.cellMoving;
+    if (!c) return;
+    this.view.setLifted(false);
+    const to = this.world.idx(c.x, c.y);
+    if (to !== c.from) {
+      const done = this.cellFits(c) && (c.kind === 'tile' ? this.world.moveTile(c.from, to) : this.world.moveItem(c.kind, c.from, to));
+      if (done) c.from = to;
+      else {
+        c.x = c.from % this.world.size;
+        c.y = Math.floor(c.from / this.world.size);
+        this.ui.toast(t('move.bad'));
+      }
+    }
+    this.updateCellPreview();
+  }
+
+  private endCellMove() {
+    if (!this.cellMoving) return;
+    this.cellMoving = null;
+    this.view.setCellCarry(null);
+    this.view.setLifted(false);
+    this.view.setGhost(null);
+    this.view.setBuildMode(this.ui.tool !== 'pan' || !!this.moving);
+    this.ui.setMoveState(false, false);
   }
 
   /** Deselects the building; a position that doesn't fit (after a turn) is undone. */
