@@ -38,7 +38,7 @@ const NEED_ICONS: Record<string, string> = { fun: '🎢', hunger: '🍔', thirst
 /** Notice kinds; each has help texts `help.<id>.why` / `help.<id>.do` (steps separated by \n). */
 type NoticeId =
   | 'start' | 'fun' | 'hunger' | 'thirst' | 'bladder' | 'rest' | 'price' | 'noRideForMe' | 'sick' | 'queueFull' | 'dirty' | 'fee'
-  | 'broken' | 'brokenQueue' | 'needQueue' | 'lowRating' | 'dark' | 'lost' | 'noCash' | 'cutOff';
+  | 'broken' | 'brokenQueue' | 'needQueue' | 'lowRating' | 'dark' | 'lost' | 'noCash' | 'cutOff' | 'wet';
 type Notice = [NoticeId, string, string];
 
 const MENU_ICONS: Record<MenuId, string> = { paths: '🛤️', rides: '🎠', food: '🍔', facilities: '🚻', decor: '🌳' };
@@ -426,7 +426,11 @@ export class Ui {
     bar(`🤢 ${t('guest.need.nausea')}`, g.nausea, false);
     row(t('money'), this.price(Math.floor(g.money)));
     row(t('guest.spent'), this.price(g.spent));
-    const items = [g.balloon ? `🎈 ${t('guest.item.balloon')}` : '', g.map ? `🗺️ ${t('guest.item.map')}` : ''].filter(Boolean);
+    const items = [
+      g.balloon ? `🎈 ${t('guest.item.balloon')}` : '',
+      g.map ? `🗺️ ${t('guest.item.map')}` : '',
+      g.umbrella ? `☂️ ${t('guest.item.umbrella')}` : '',
+    ].filter(Boolean);
     row(t('guest.items'), items.length ? items.join(', ') : '—');
     row(t('guest.time'), `${Math.floor(g.age / DAY_SECONDS)} ${t('guest.days')}`);
     row(t('guest.likes'), t(g.thrill < 3 ? 'guest.likes.gentle' : g.thrill < 6 ? 'guest.likes.medium' : 'guest.likes.thrill'));
@@ -870,7 +874,11 @@ export class Ui {
     this.money.parentElement!.classList.toggle('negative', this.world.money < 0);
     const m = this.world.month + FIRST_MONTH;
     // Time of day instead of a calendar icon; the year part hides on narrow screens.
-    this.date.parentElement!.querySelector('.hud-icon')!.textContent = DAY_ICONS[dayPart(this.world.time)];
+    // Rain or clouds show instead of the time of day.
+    const wx = this.world.weather.kind;
+    const icon = this.date.parentElement!.querySelector<HTMLElement>('.hud-icon')!;
+    icon.textContent = wx === 'rain' ? '🌧️' : wx === 'cloudy' ? '☁️' : DAY_ICONS[dayPart(this.world.time)];
+    icon.title = t(`fin.weather.${wx}`);
     this.date.innerHTML = '';
     this.date.append(`${this.world.dayOfMonth} ${t(`month.${m % 12}`)}`, el('span', 'hud-year', ` · ${t('year')} ${Math.floor(m / 12) + 1}`));
     if (!this.finance.hidden) this.refreshFinance();
@@ -1027,6 +1035,8 @@ export class Ui {
         return [menu('paths'), { icon: '💡', label: t('b.lamp'), run: () => this.setTool('light') }];
       case 'lost':
         return [{ icon: 'ℹ️', label: t('b.info'), run: () => this.setTool('info') }];
+      case 'wet':
+        return [{ icon: '☂️', label: t('b.umbrellas'), run: () => this.setTool('umbrellas') }];
       case 'noCash':
         return [{ icon: '🏧', label: t('b.atm'), run: () => this.setTool('atm') }];
       case 'lowRating':
@@ -1147,7 +1157,7 @@ const EMOTE_ICONS: Record<Emote, string> = {
   thrilled: '🤩', happy: '😊', bored: '🥱', scared: '😱', queasy: '🥴', sick: '🤮', yum: '😋', relief: '😌',
   expensive: '💸', waitTooLong: '⌛', lineFull: '😤', broken: '🔧', dirty: '🗑️', hungry: '🍔', thirsty: '🥤', toilet: '🚻',
   nothingToDo: '😐', leaving: '😞', scenery: '😍', tired: '😩', dark: '😨', picky: '🤷',
-  lost: '😵‍💫', noCash: '💳', balloonGone: '🎈',
+  lost: '😵‍💫', noCash: '💳', balloonGone: '🎈', wet: '🌧️',
 };
 
 /**
@@ -1157,13 +1167,13 @@ const EMOTE_ICONS: Record<Emote, string> = {
 const COMPLAINTS: [NoticeId, Emote][] = [
   ['fun', 'nothingToDo'], ['hunger', 'hungry'], ['thirst', 'thirsty'], ['bladder', 'toilet'], ['rest', 'tired'],
   ['price', 'expensive'], ['noRideForMe', 'picky'], ['sick', 'sick'], ['queueFull', 'lineFull'], ['dirty', 'dirty'],
-  ['brokenQueue', 'broken'], ['dark', 'dark'], ['lost', 'lost'], ['noCash', 'noCash'],
+  ['brokenQueue', 'broken'], ['dark', 'dark'], ['lost', 'lost'], ['noCash', 'noCash'], ['wet', 'wet'],
 ];
 const COMPLAINT_WINDOW = 30;
 const COMPLAINT_SHARE = 0.06;
 const COMPLAINT_MIN_GUESTS = 3;
 const NOTICE_ICONS: Partial<Record<NoticeId, string>> = {
-  price: '💸', noRideForMe: '🤷', sick: '🤢', queueFull: '🚧', dirty: '🗑️', brokenQueue: '😤', dark: '🌙', lost: '🗺️', noCash: '🏧',
+  price: '💸', noRideForMe: '🤷', sick: '🤢', queueFull: '🚧', dirty: '🗑️', brokenQueue: '😤', dark: '🌙', lost: '🗺️', noCash: '🏧', wet: '☂️',
 };
 
 /** Below this park rating the HUD shows it in red and a notice explains what to do. */

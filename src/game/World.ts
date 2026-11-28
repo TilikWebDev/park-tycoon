@@ -1,3 +1,4 @@
+import { advanceWeather, newWeather, type Weather, type WeatherState } from './weather';
 import { advance, isUnlocked, monthlyCost, newResearch, RESEARCH, type Funding, type ResearchState } from './research';
 import { BUILDING_BY_ID, footprint, rotateCell, type BuildingDef, type Rotation } from './buildings';
 import { NEW_RELIABILITY } from './maintenance';
@@ -117,6 +118,8 @@ export interface SaveData {
   rh?: number[];
   /** Research: funding level, points into the current item, items done. Older saves: everything researched. */
   rs?: { f: number; p: number; d: number };
+  /** Weather: kind and game days left in the spell. */
+  wx?: { k: Weather; d: number };
 }
 
 /** Rides are entered through a queue line, like in tycoon games; shops and toilets straight from a path. */
@@ -180,6 +183,12 @@ export class World {
   research: ResearchState = newResearch();
   /** Ids researched since the UI last looked (it shows a toast for each). */
   readonly researched: string[] = [];
+  /** Today's weather (weather.ts); changes over the calendar days. */
+  weather: WeatherState = newWeather();
+
+  get raining(): boolean {
+    return this.weather.kind === 'rain';
+  }
 
   /** Park rating 0..999 (see parkRating.ts), updated by the simulation; one value per game day, oldest first. */
   parkRating = 0;
@@ -278,6 +287,7 @@ export class World {
       const cost = monthlyCost(this.research);
       if (cost) this.spend('research', Math.round(cost / DAYS_PER_MONTH));
       this.researched.push(...advance(this.research, 1 / DAYS_PER_MONTH));
+      advanceWeather(this.weather);
     }
   }
 
@@ -820,6 +830,7 @@ export class World {
       pr: this.parkRating,
       rh: this.ratingHistory,
       rs: { f: this.research.funding, p: Math.round(this.research.points * 1000) / 1000, d: this.research.done },
+      wx: { k: this.weather.kind, d: this.weather.days },
     };
   }
 
@@ -838,6 +849,7 @@ export class World {
     this.research = data.rs
       ? { funding: Math.max(0, Math.min(3, data.rs.f | 0)) as Funding, points: data.rs.p || 0, done: Math.max(0, Math.min(RESEARCH.length, data.rs.d | 0)) }
       : { ...newResearch(), done: RESEARCH.length };
+    if (data.wx && ['sunny', 'cloudy', 'rain'].includes(data.wx.k)) this.weather = { kind: data.wx.k, days: Math.max(1, data.wx.d | 0) };
     for (const i of data.paths) if (i >= 0 && i < this.cells.length) this.cells[i] = PATH;
     for (const i of data.q ?? []) if (i >= 0 && i < this.cells.length) this.cells[i] = QUEUE;
     const onPath = (i: number) => i >= 0 && i < this.cells.length && this.cells[i] === PATH;

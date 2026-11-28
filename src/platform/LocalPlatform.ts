@@ -1,6 +1,10 @@
 import type { Platform } from './Platform';
 
-const SAVE_KEY = 'park-tycoon-save';
+/**
+ * `?save=name` in the address keeps a separate park under its own key (for testing without touching the main park).
+ */
+const SLOT = new URLSearchParams(location.search).get('save')?.replace(/[^\w-]/g, '');
+export const SAVE_KEY = SLOT ? `park-tycoon-save-${SLOT}` : 'park-tycoon-save';
 
 /** Development platform: localStorage saves, instant fake ads, page visibility as pause. */
 export class LocalPlatform implements Platform {

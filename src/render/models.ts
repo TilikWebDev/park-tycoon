@@ -1521,8 +1521,44 @@ const atm: Builder = (g) => {
   return { gate: anchor(g, 0.5, 0.05, 0.86), staff: [] };
 };
 
+/** Umbrella stall: kiosk with a giant open umbrella on the roof — striped panels, a curved handle, gently turning. */
+const umbrellaShop: Builder = (g, def) => {
+  kiosk(g, def.color);
+  const y = ROOF_TOP;
+  const top = new THREE.Group();
+  top.position.set(0.5, y, 0.5);
+  top.rotation.z = 0.12;
+  g.add(top);
+  // Shaft and a J-shaped handle.
+  capsule(top, 0.018, 0.78, 0x5a4636, 0, 0.02, 0);
+  const hook = add(top, new THREE.Mesh(new THREE.TorusGeometry(0.05, 0.016, 8, 14, Math.PI), mat(0x5a4636)));
+  hook.position.set(0.05, 0.05, 0);
+  hook.rotation.z = Math.PI;
+  // Canopy: 8 panels in two colors, each a slice of a flattened dome, with little tips at the ribs.
+  const canopy = new THREE.Group();
+  canopy.position.y = 0.58;
+  top.add(canopy);
+  for (let i = 0; i < 8; i++) {
+    const panel = add(
+      canopy,
+      new THREE.Mesh(new THREE.SphereGeometry(0.46, 6, 8, (i * Math.PI) / 4, Math.PI / 4, 0, Math.PI * 0.42), matDouble(i % 2 ? WHITE : def.color)),
+    );
+    panel.scale.y = 0.55;
+    const a = (i * Math.PI) / 4;
+    ball(canopy, 0.022, 0x5a4636, Math.sin(a) * 0.45 * Math.sin(Math.PI * 0.42), Math.cos(Math.PI * 0.42) * 0.46 * 0.55, Math.cos(a) * 0.45 * Math.sin(Math.PI * 0.42));
+  }
+  ball(canopy, 0.03, 0x5a4636, 0, 0.26, 0);
+  return {
+    staff: [anchor(g, 0.5, 0.05, 0.52)],
+    update(t) {
+      canopy.rotation.y = t * 0.4;
+    },
+  };
+};
+
 Object.assign(builders, {
   burger: burgerShop,
+  umbrellas: umbrellaShop,
   balloons: balloonShop,
   info: infoKiosk,
   atm,

@@ -38,7 +38,7 @@ type Limb = 'legL' | 'legR' | 'armL' | 'armR';
  * body: fixed to the body (limbs swing around their pivot); head: scaled around the neck; balloon: sways in the hand;
  * tool: held in the right hand (a janitor's broom swept side to side, a mechanic's wrench).
  */
-type Group = 'body' | 'head' | 'balloon' | 'tool';
+type Group = 'body' | 'head' | 'balloon' | 'tool' | 'umbrella';
 
 /** What a person looks like. Guests and workers both map to it. */
 interface Look {
@@ -53,6 +53,8 @@ interface Look {
   cap: number;
   /** 0 = none. */
   balloon: number;
+  /** Umbrella color, 0 = none; it is opened over the head only in the rain (see `umbrellaOpen`). */
+  umbrella?: number;
   /** Janitors carry a broom, mechanics a wrench. */
   tool?: 'broom' | 'wrench';
   /** Park staff uniform: a vest over the shirt with a reflective stripe; the color tells the job. */
@@ -77,6 +79,9 @@ interface PartDef {
 
 /** Box with its origin moved: geometry is offset from the part's pivot. */
 const box = (w: number, h: number, d: number, ox = 0, oy = 0, oz = 0) => new THREE.BoxGeometry(w, h, d).translate(ox, oy, oz);
+
+/** Set before drawing each person: an umbrella they carry is open over their head (it rains, they are outside). */
+let umbrellaOpen = false;
 
 const EYES = 0x1b1b1b;
 const STRING = 0xeeeeee;
@@ -140,6 +145,16 @@ const PARTS: PartDef[] = [
   { geo: caps(0.026, 0.12, -0.04, 0.27, -0.01).rotateZ(0.12), color: (l) => l.ears ?? 0, group: 'head', at: [0, NECK, 0], show: (l) => l.costume === 'bunny' },
   { geo: caps(0.026, 0.12, 0.04, 0.27, -0.01).rotateZ(-0.12), color: (l) => l.ears ?? 0, group: 'head', at: [0, NECK, 0], show: (l) => l.costume === 'bunny' },
   // Balloon on a string from the right hand.
+  // Umbrella held up in the left hand: a stick and a soft dome canopy with a little tip, open only in the rain.
+  { geo: box(0.012, 0.42, 0.012, 0, 0.21, 0), color: () => 0x5a4636, group: 'umbrella', at: [-0.08, SHOULDER + 0.05, 0.06], show: (l) => umbrellaOpen && !!l.umbrella },
+  {
+    geo: new THREE.SphereGeometry(0.3, 16, 6, 0, Math.PI * 2, 0, Math.PI * 0.34).scale(1, 0.7, 1).translate(0, 0.24, 0),
+    color: (l) => l.umbrella ?? 0,
+    group: 'umbrella',
+    at: [-0.08, SHOULDER + 0.05, 0.06],
+    show: (l) => umbrellaOpen && !!l.umbrella,
+  },
+  { geo: sph(0.02, 0, 0.45, 0), color: () => 0xfff8ec, group: 'umbrella', at: [-0.08, SHOULDER + 0.05, 0.06], show: (l) => umbrellaOpen && !!l.umbrella },
   { geo: box(0.008, 0.5, 0.008, 0, 0.25, 0), color: () => STRING, group: 'balloon', at: [0.14, 0.25, 0.04], show: (l) => !!l.balloon },
   { geo: new THREE.SphereGeometry(0.1, 18, 14).scale(1, 1.15, 1).translate(0, 0.6, 0), color: (l) => l.balloon, group: 'balloon', at: [0.14, 0.25, 0.04], show: (l) => !!l.balloon },
 ];
@@ -251,10 +266,16 @@ export class Crowd {
 
   update(time: number): void {
     this.count = 0;
+    const raining = this.world.raining;
     for (const g of this.sim.guests) {
       const p = this.guestPose(g, time);
-      if (p.visible) this.draw(p, g);
+      if (!p.visible) continue;
+      // Outside in the rain with an umbrella: open it and hold it up.
+      umbrellaOpen = raining && !!g.umbrella && g.state !== 'entering' && g.state !== 'inside' && g.state !== 'exiting';
+      if (umbrellaOpen) p.limbs.armL = -1.9;
+      this.draw(p, g);
     }
+    umbrellaOpen = false;
     for (const [id, model] of this.models) {
       const b = this.world.buildings.get(id);
       if (!b || !model.staff) continue;
@@ -288,6 +309,7 @@ export class Crowd {
       const [ax, ay, az] = def.at;
       if (def.group === 'head') this.local.makeScale(head, head, head).setPosition(ax, ay + p.bob, az);
       else if (def.group === 'balloon') this.local.makeRotationZ(p.sway).setPosition(ax, ay + p.bob, az);
+      else if (def.group === 'umbrella') this.local.makeRotationZ(p.sway * 0.3).setPosition(ax, ay + p.bob, az);
       else if (def.group === 'tool') this.local.makeRotationY(p.sway).setPosition(ax, ay + p.bob, az);
       else this.local.makeRotationX(def.limb ? p.limbs[def.limb] : 0).setPosition(ax, ay + p.bob, az);
       this.out.multiplyMatrices(this.base, this.local);

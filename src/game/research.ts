@@ -26,6 +26,7 @@ export const RESEARCH: { id: string; points: number }[] = [
   { id: 'bumper', points: 4 },
   { id: 'hotdog', points: 2 },
   { id: 'balloons', points: 2 },
+  { id: 'umbrellas', points: 2 },
   { id: 'ferris', points: 4 },
   { id: 'popcorn', points: 2 },
   { id: 'fountain', points: 2 },

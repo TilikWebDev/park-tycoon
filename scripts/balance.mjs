@@ -41,6 +41,7 @@ try {
       guests: r.guests,
       'happy%': r.happy,
       rating: r.rating,
+      rain: r.rainDays,
       built: r.built.join(' '),
     })),
   );

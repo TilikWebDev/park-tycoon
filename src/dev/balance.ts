@@ -24,6 +24,8 @@ export interface MonthRow {
   visitors: number;
   happy: number;
   rating: number;
+  /** Rainy game days this month. */
+  rainDays: number;
   built: string[];
   /** Average coins a guest leaving this month spent, and how many left broke. */
   avgSpent: number;
@@ -32,7 +34,7 @@ export interface MonthRow {
 /** What the "player" builds, in order, as soon as the money allows (keeping a small reserve). */
 export const DEFAULT_PLAN = [
   'carousel', 'burger', 'drinks', 'toilet', 'icecream', 'bumper', 'hotdog', 'ferris', 'popcorn', 'ghost', 'coffee',
-  'foodcourt', 'toilet', 'coaster', 'cottoncandy', 'balloons', 'info', 'atm',
+  'foodcourt', 'toilet', 'coaster', 'cottoncandy', 'balloons', 'umbrellas', 'info', 'atm',
 ];
 
 export interface BalanceOptions {
@@ -71,6 +73,7 @@ export function runBalance(months = 12, plan = DEFAULT_PLAN, opts: BalanceOption
   for (let y = SPINE_FROM - 3; y >= SPINE_TO; y -= 6) world.placeBench(X, y);
   const rows: MonthRow[] = [];
   const todo = [...plan];
+  const rainDays: number[] = [];
   const left: number[] = [];
   exits.length = 0;
   const seen = new Set<number>();
@@ -98,7 +101,9 @@ export function runBalance(months = 12, plan = DEFAULT_PLAN, opts: BalanceOption
     world.hired.mechanic = Math.ceil(rides / 3);
     const visitorsBefore = sim.totalVisitors;
     for (let t = 0; t < MONTH_SECONDS; t += 0.1) {
+      const day = Math.floor(world.time / (MONTH_SECONDS / 30));
       sim.update(0.1);
+      if (world.raining && Math.floor(world.time / (MONTH_SECONDS / 30)) !== day) rainDays.push(day);
       for (const g of sim.guests) {
         if (g.state === 'departing' && !seen.has(g.id)) {
           seen.add(g.id);
@@ -121,6 +126,7 @@ export function runBalance(months = 12, plan = DEFAULT_PLAN, opts: BalanceOption
       visitors: sim.totalVisitors - visitorsBefore,
       happy: sim.guests.length ? Math.round((happy / sim.guests.length) * 100) : 0,
       rating: world.parkRating,
+      rainDays: rainDays.splice(0).length,
       built,
       avgSpent: spentThisMonth.length ? Math.round(spentThisMonth.reduce((a, b) => a + b, 0) / spentThisMonth.length) : 0,
     });

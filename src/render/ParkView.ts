@@ -44,6 +44,14 @@ const NIGHT_SKY = new THREE.Color(0x5a68a8);
 const DAY_GROUND = new THREE.Color(0x6b8f5a);
 const NIGHT_GROUND = new THREE.Color(0x26324a);
 const DAY_BACKGROUND = new THREE.Color(BACKGROUND);
+/** Grey, cool light under clouds and rain; `GLOOM` = how much of it (0 sunny). */
+const GLOOM_SKY = new THREE.Color(0x8e9bb0);
+const GLOOM_BACKGROUND = new THREE.Color(0x4a5a52);
+const GLOOM: Record<string, number> = { sunny: 0, cloudy: 0.3, rain: 0.55 };
+/** Raindrops: how many streaks, how long, how fast they fall (world units). */
+const RAIN_DROPS = 1600;
+const RAIN_LEN = 0.4;
+const RAIN_SPEED = 9;
 const NIGHT_BACKGROUND = new THREE.Color(0x0f1a2a);
 /** Where a lamp stands in its path cell (the far corner; bins and benches use other sides). */
 const LAMP_OFFSET = 0.38;
@@ -133,12 +141,12 @@ const EMOTE_ICON: Record<Emote, string> = {
   thrilled: '🤩', happy: '😊', bored: '🥱', scared: '😱', queasy: '🥴', sick: '🤮', yum: '😋', relief: '😌',
   expensive: '💸', waitTooLong: '⌛', lineFull: '😤', broken: '🔧', dirty: '🗑️', hungry: '🍔', thirsty: '🥤', toilet: '🚻',
   nothingToDo: '😐', leaving: '😞', scenery: '😍', tired: '😩', dark: '😨', picky: '🤷',
-  lost: '😵‍💫', noCash: '💳', balloonGone: '🎈',
+  lost: '😵‍💫', noCash: '💳', balloonGone: '🎈', wet: '🌧️',
 };
 const EMOTE_MOOD: Record<Emote, 'good' | 'bad' | 'meh'> = {
   thrilled: 'good', happy: 'good', yum: 'good', relief: 'good', scenery: 'good',
   bored: 'meh', tired: 'meh', dark: 'meh', picky: 'meh', hungry: 'meh', thirsty: 'meh', toilet: 'meh', nothingToDo: 'meh', queasy: 'meh',
-  lost: 'bad', noCash: 'bad', balloonGone: 'meh',
+  lost: 'bad', noCash: 'bad', balloonGone: 'meh', wet: 'bad',
   scared: 'bad', sick: 'bad', expensive: 'bad', waitTooLong: 'bad', lineFull: 'bad', broken: 'bad', dirty: 'bad', leaving: 'bad',
 };
 const ARROW_OK = new THREE.MeshBasicMaterial({ color: 0x5be36b, side: THREE.DoubleSide });
@@ -190,6 +198,13 @@ export class ParkView {
   private readonly ghost: THREE.Mesh;
   private readonly ghostMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.45, depthWrite: false });
   private readonly sun = new THREE.DirectionalLight(0xffffff, 2.2);
+  /** Rain streaks around the camera target; `gloom` / `rainAmount` ease towards the weather. */
+  private readonly rain: THREE.InstancedMesh;
+  /** x, y, z of each drop (the bottom of its streak). */
+  private readonly rainDrops = new Float32Array(RAIN_DROPS * 3);
+  private readonly rainMatrix = new THREE.Matrix4();
+  private gloom = 0;
+  private rainAmount = 0;
   private readonly hemi = new THREE.HemisphereLight(0xffffff, 0x6b8f5a, 1.4);
   /** Path lamps: pole, glowing head, cap. Their light is in the night light map (see rebuildLamps). */
   private readonly lampHeadMat = toonMaterial(0xffe8a0, { emissive: 0xffd27a, emissiveIntensity: 0.4 });
@@ -233,6 +248,15 @@ export class ParkView {
 
     this.scene.background = new THREE.Color(BACKGROUND);
     this.scene.add(this.hemi);
+    {
+      // A thin streak (visible at any screen density, unlike 1-pixel lines), leaning a little with the wind.
+      const geo = new THREE.BoxGeometry(0.012, RAIN_LEN, 0.012).translate(0, RAIN_LEN / 2, 0);
+      geo.applyMatrix4(new THREE.Matrix4().makeRotationZ(0.2));
+      this.rain = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial({ color: 0xe6f0ff, transparent: true, opacity: 0, depthWrite: false }), RAIN_DROPS);
+      this.rain.frustumCulled = false;
+      this.rain.visible = false;
+      this.scene.add(this.rain);
+    }
     for (const m of [this.lampPoles, this.lampHeads, this.lampCaps]) {
       m.count = 0;
       m.castShadow = true;
@@ -371,7 +395,8 @@ export class ParkView {
   }
 
   render(time: number): void {
-    const dt = this.lastTime ? Math.min(0.1, time - this.lastTime) : 0;
+    // Never negative (a clock that jumps back would run animations backwards).
+    const dt = this.lastTime ? Math.max(0, Math.min(0.1, time - this.lastTime)) : 0;
     this.lastTime = time;
     if (this.dirty) {
       this.dirty = false;
@@ -402,6 +427,7 @@ export class ParkView {
     // Gentle current: the water texture drifts.
     this.waterTex.offset.set((time * 0.05) % 1, (time * 0.02) % 1);
     this.followSun();
+    this.updateWeather(dt);
     this.updateDaylight();
     // Glowing bulbs: brighter at night, and chasing like fairground lights.
     const dark = darkness(this.world.time);
@@ -793,23 +819,66 @@ export class ParkView {
    * Light for the time of day: bright warm-white sun by day, orange at dusk and dawn, dim blue moonlight at night.
    * Glowing things (bulbs, windows, lamp heads) and the pools of lamp light get brighter as it gets dark.
    */
+  /**
+   * Clouds and rain: the light turns grey and softer (gloom), raindrops fall around the camera target. Both ease in
+   * and out over a few seconds when the weather changes.
+   */
+  private updateWeather(dt: number): void {
+    const kind = this.world.weather.kind;
+    const k = Math.min(1, dt * 0.5);
+    this.gloom += ((GLOOM[kind] ?? 0) - this.gloom) * k;
+    this.rainAmount += ((kind === 'rain' ? 1 : 0) - this.rainAmount) * k;
+    if (Math.abs(this.gloom) < 1e-3) this.gloom = 0;
+    const mat = this.rain.material as THREE.MeshBasicMaterial;
+    mat.opacity = 0.4 * this.rainAmount;
+    this.rain.visible = this.rainAmount > 0.01;
+    if (!this.rain.visible) return;
+    // The drops live in a box over the visible area; each falls and starts again at the top.
+    const t = this.rig.target;
+    const half = this.rig.viewSize * 0.9;
+    const top = 8;
+    const p = this.rainDrops;
+    const m = this.rainMatrix;
+    for (let i = 0; i < RAIN_DROPS; i++) {
+      const o = i * 3;
+      let x = p[o];
+      let y = p[o + 1] - RAIN_SPEED * dt;
+      let z = p[o + 2];
+      if (y < 0 || Math.abs(x - t.x) > half || Math.abs(z - t.z) > half) {
+        x = t.x + (Math.random() * 2 - 1) * half;
+        z = t.z + (Math.random() * 2 - 1) * half;
+        y = y < 0 ? top : Math.random() * top;
+      }
+      p[o] = x;
+      p[o + 1] = y;
+      p[o + 2] = z;
+      // The streak geometry is slanted a little by the wind; only its position changes.
+      m.makeTranslation(x, y, z);
+      this.rain.setMatrixAt(i, m);
+    }
+    this.rain.instanceMatrix.needsUpdate = true;
+  }
+
   private updateDaylight(): void {
     const d = darkness(this.world.time);
-    if (d === this.shownDarkness) return;
+    const gl = this.gloom;
+    if (d === this.shownDarkness && gl === this.shownGloom) return;
     this.shownDarkness = d;
-    const warm = 4 * d * (1 - d); // peaks halfway through dusk and dawn
+    this.shownGloom = gl;
+    const warm = 4 * d * (1 - d) * (1 - gl); // peaks halfway through dusk and dawn; no sunset glow under clouds
     this.sun.color.copy(DAY_SUN).lerp(MOON, d).lerp(DUSK_SUN, warm * 0.7);
-    this.sun.intensity = 2.2 + (0.5 - 2.2) * d;
-    this.hemi.intensity = 1.4 + (0.65 - 1.4) * d;
-    this.hemi.color.copy(DAY_SKY).lerp(NIGHT_SKY, d);
+    this.sun.intensity = (2.2 + (0.5 - 2.2) * d) * (1 - gl * 0.95);
+    this.hemi.intensity = (1.4 + (0.65 - 1.4) * d) * (1 - gl * 0.2);
+    this.hemi.color.copy(DAY_SKY).lerp(GLOOM_SKY, gl).lerp(NIGHT_SKY, d);
     this.hemi.groundColor.copy(DAY_GROUND).lerp(NIGHT_GROUND, d);
-    (this.scene.background as THREE.Color).copy(DAY_BACKGROUND).lerp(NIGHT_BACKGROUND, d);
+    (this.scene.background as THREE.Color).copy(DAY_BACKGROUND).lerp(GLOOM_BACKGROUND, gl).lerp(NIGHT_BACKGROUND, d);
     this.lampHeadMat.emissiveIntensity = 0.3 + 1.8 * d;
     // Lamps and lit rides light their surroundings as it gets dark.
     NIGHT_LIGHT.lampStrength.value = NIGHT_LIGHT_STRENGTH * Math.min(1, d / DARK);
   }
 
   private shownDarkness = -1;
+  private shownGloom = -1;
 
   /**
    * Path lamps at the far corner of their cell, and the night light map: warm light around every lamp (and old lamp

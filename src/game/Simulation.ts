@@ -7,6 +7,7 @@ import { INSPECT_TIME, needsInspection, REPAIR_TIME, service, wearAndBreak } fro
 import { computeParkRating, visitChance, type ParkRatingParts } from './parkRating';
 import { DARK, darkness } from './daynight';
 import { findPath } from './pathfinding';
+import { RAIN_VISITORS } from './weather';
 import { PATH, QUEUE, RATING_HISTORY, STAFF_KINDS, type Building, type StaffKind, type World } from './World';
 
 /**
@@ -96,6 +97,8 @@ export interface Guest {
   danceWith: number;
   /** Has a park map (from an info kiosk): never gets lost. */
   map: boolean;
+  /** Umbrella color (from an umbrella stall), 0 = none: keeps the guest dry in the rain. */
+  umbrella: number;
   /** Seconds left wandering lost (without a map, a far-away goal can't be found); 0 = not lost. */
   lost: number;
   /** Times the guest took cash from an ATM (at most ATM_VISITS). */
@@ -118,7 +121,7 @@ export interface Thought {
 const EMOTE_BITS: Emote[] = [
   'thrilled', 'happy', 'bored', 'scared', 'queasy', 'sick', 'yum', 'relief', 'expensive', 'waitTooLong', 'lineFull',
   'broken', 'dirty', 'hungry', 'thirsty', 'toilet', 'nothingToDo', 'leaving', 'scenery', 'tired', 'dark', 'picky',
-  'lost', 'noCash', 'balloonGone',
+  'lost', 'noCash', 'balloonGone', 'wet',
 ];
 
 /** How many thoughts and visits a guest remembers for the guest window. */
@@ -132,7 +135,7 @@ const VISITS_KEPT = 8;
 export type Emote =
   | 'thrilled' | 'happy' | 'bored' | 'scared' | 'queasy' | 'sick' | 'yum' | 'relief'
   | 'expensive' | 'waitTooLong' | 'lineFull' | 'broken' | 'dirty' | 'hungry' | 'thirsty' | 'toilet' | 'nothingToDo'
-  | 'leaving' | 'scenery' | 'tired' | 'dark' | 'picky' | 'lost' | 'noCash' | 'balloonGone';
+  | 'leaving' | 'scenery' | 'tired' | 'dark' | 'picky' | 'lost' | 'noCash' | 'balloonGone' | 'wet';
 
 /** A balloon a guest let go of: floats up and away (the view draws it); x, y in cells, `age` in seconds. */
 export interface LooseBalloon {
@@ -230,6 +233,16 @@ const LOST_MAX = 0.5;
 const LOST_TIME: [number, number] = [10, 18];
 const LOST_ANNOYANCE = 0.4;
 const LOST_KIOSK_SIGHT = 10;
+/**
+ * Rain: guests out on the paths without an umbrella lose RAIN_ANNOYANCE happiness a second. They buy an umbrella at
+ * a stall they can see within UMBRELLA_SIGHT cells (UMBRELLA_WANT chance per look-around in the rain, a little on
+ * cloudy days just in case).
+ */
+const RAIN_ANNOYANCE = 0.35;
+const UMBRELLA_SIGHT = 10;
+const UMBRELLA_WANT = 0.6;
+const UMBRELLA_CLOUDY = 0.02;
+const UMBRELLA_COLORS = [0x4a7fd6, 0xe84a5f, 0xffc93c, 0x6cc860, 0xa77bd6, 0x2b2b2b];
 /** ATM: guests with less cash than LOW_CASH go to withdraw (at most ATM_VISITS times a visit), getting CASH coins. */
 const LOW_CASH = 6;
 const ATM_VISITS = 2;
@@ -344,6 +357,8 @@ export class Simulation {
   breakdownCount = 0;
   /** Last time a queuing guest gave up because the ride broke down. */
   lastBrokenQueue = -1e9;
+  /** Last time a guest got wet in the rain (notices). */
+  lastWet = -1e9;
   /** Last time a guest got lost / left for lack of cash (notices). */
   lastLost = -1e9;
   lastNoCash = -1e9;
@@ -501,6 +516,8 @@ export class Simulation {
       this.lastLowRating = this.time;
       return;
     }
+    // Rain keeps part of the visitors at home.
+    if (this.world.raining && Math.random() > RAIN_VISITORS) return;
     // An entrance fee above what the park is worth (its rides) scares visitors away.
     const fee = this.world.entranceFee;
     if (fee > 0 && Math.random() > Math.min(1, 1.4 - fee / (5 + rideValue * 0.6))) {
@@ -551,6 +568,7 @@ export class Simulation {
       seat: -1,
       danceWith: -1,
       map: false,
+      umbrella: 0,
       lost: 0,
       withdrawals: 0,
       thoughts: [],
@@ -862,6 +880,11 @@ export class Simulation {
 
   /** Things the guest carries: a balloon cheers up and may slip away; being lost spoils the mood. */
   private carry(g: Guest, dt: number): void {
+    if (this.world.raining && !g.umbrella && g.state !== 'sitting') {
+      g.happiness -= RAIN_ANNOYANCE * dt;
+      this.lastWet = this.time;
+      if (Math.random() < 0.06 * dt) this.emote(g, 'wet');
+    }
     if (g.lost > 0) {
       g.lost = Math.max(0, g.lost - dt);
       g.happiness -= LOST_ANNOYANCE * dt;
@@ -901,14 +924,19 @@ export class Simulation {
     this.position(g, this.gpos);
     for (const b of this.world.buildings.values()) {
       const item = b.def.item;
-      if (item !== 'balloon' && item !== 'map') continue;
-      if (item === 'balloon' ? g.balloon !== 0 : g.map) continue;
+      if (item !== 'balloon' && item !== 'map' && item !== 'umbrella') continue;
+      if (item === 'balloon' ? g.balloon !== 0 : item === 'map' ? g.map : g.umbrella !== 0) continue;
       if (b.id === g.lastVisited || g.money < b.price + 2) continue;
       const lostForMap = item === 'map' && g.lost > 0;
-      const sight = lostForMap ? LOST_KIOSK_SIGHT : ITEM_SIGHT;
+      const sight = lostForMap ? LOST_KIOSK_SIGHT : item === 'umbrella' ? UMBRELLA_SIGHT : ITEM_SIGHT;
       const c = this.center(b);
       if ((c.x - this.gpos.x) ** 2 + (c.y - this.gpos.y) ** 2 > sight * sight) continue;
-      const chance = lostForMap ? 1 : IMPULSE[item] * (item === 'balloon' && g.kid ? KID_BALLOON : 1);
+      const weather = this.world.weather.kind;
+      const chance = lostForMap
+        ? 1
+        : item === 'umbrella'
+          ? weather === 'rain' ? UMBRELLA_WANT : weather === 'cloudy' ? UMBRELLA_CLOUDY : 0
+          : IMPULSE[item] * (item === 'balloon' && g.kid ? KID_BALLOON : 1);
       if (Math.random() >= chance) continue;
       if (this.goToAny(g, [b])) {
         g.lost = 0;
@@ -1392,7 +1420,8 @@ export class Simulation {
       else if (item === 'map') {
         g.map = true;
         g.lost = 0;
-      } else if (item === 'cash') {
+      } else if (item === 'umbrella') g.umbrella = pick(UMBRELLA_COLORS);
+      else if (item === 'cash') {
         g.money += Math.round(rand(...CASH));
         g.withdrawals++;
       }
