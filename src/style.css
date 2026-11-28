@@ -572,6 +572,10 @@ body {
   color: var(--muted);
 }
 
+.card .upkeep {
+  color: #b5523e;
+}
+
 .card.active {
   background: var(--gold-bg) !important;
   box-shadow: inset 0 0 0 2px var(--gold);
@@ -579,6 +583,12 @@ body {
 
 .card.expensive {
   opacity: 0.5;
+}
+
+/* Not researched yet: greyed out, the icon faded. */
+.card.locked {
+  opacity: 0.55;
+  filter: grayscale(0.8);
 }
 
 .card.expensive .cost {

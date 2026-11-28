@@ -133,10 +133,12 @@ const EMOTE_ICON: Record<Emote, string> = {
   thrilled: '🤩', happy: '😊', bored: '🥱', scared: '😱', queasy: '🥴', sick: '🤮', yum: '😋', relief: '😌',
   expensive: '💸', waitTooLong: '⌛', lineFull: '😤', broken: '🔧', dirty: '🗑️', hungry: '🍔', thirsty: '🥤', toilet: '🚻',
   nothingToDo: '😐', leaving: '😞', scenery: '😍', tired: '😩', dark: '😨', picky: '🤷',
+  lost: '😵‍💫', noCash: '💳', balloonGone: '🎈',
 };
 const EMOTE_MOOD: Record<Emote, 'good' | 'bad' | 'meh'> = {
   thrilled: 'good', happy: 'good', yum: 'good', relief: 'good', scenery: 'good',
   bored: 'meh', tired: 'meh', dark: 'meh', picky: 'meh', hungry: 'meh', thirsty: 'meh', toilet: 'meh', nothingToDo: 'meh', queasy: 'meh',
+  lost: 'bad', noCash: 'bad', balloonGone: 'meh',
   scared: 'bad', sick: 'bad', expensive: 'bad', waitTooLong: 'bad', lineFull: 'bad', broken: 'bad', dirty: 'bad', leaving: 'bad',
 };
 const ARROW_OK = new THREE.MeshBasicMaterial({ color: 0x5be36b, side: THREE.DoubleSide });

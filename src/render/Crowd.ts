@@ -19,7 +19,7 @@ import {
   pathLength,
   type Point3,
 } from '../game/gate';
-import { BENCH_OFFSET, BENCH_SEAT_Y, ENTER_TIME, EXIT_TIME, type Guest, type Simulation, type Worker } from '../game/Simulation';
+import { BENCH_OFFSET, BENCH_SEAT_Y, ENTER_TIME, ENTERTAIN_RADIUS, EXIT_TIME, LOOSE_BALLOON_LIFE, type Guest, type Simulation, type Worker } from '../game/Simulation';
 import type { Building, World } from '../game/World';
 import { toonMaterial, type Model } from './models';
 
@@ -58,6 +58,11 @@ interface Look {
   /** Park staff uniform: a vest over the shirt with a reflective stripe; the color tells the job. */
   vest?: number;
   stripe?: number;
+  /** Mascot costume (entertainers): ears and a bigger head. */
+  costume?: 'bear' | 'panda' | 'bunny';
+  ears?: number;
+  /** Head size factor on top of the kid factor (mascots have big heads). */
+  headScale?: number;
 }
 
 interface PartDef {
@@ -129,6 +134,11 @@ const PARTS: PartDef[] = [
   { geo: box(0.025, 0.14, 0.025, 0, -0.22, 0.035), color: () => 0xb8c0c8, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR', show: (l) => l.tool === 'wrench' },
   { geo: box(0.07, 0.035, 0.03, 0, -0.3, 0.035), color: () => 0xb8c0c8, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR', show: (l) => l.tool === 'wrench' },
   { geo: box(0.06, 0.08, 0.14, 0, -0.2, 0), color: () => 0xd63c2f, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL', show: (l) => l.tool === 'wrench' },
+  // Mascot ears: round ones (bear, panda) or long ones (bunny), on top of the head.
+  { geo: sph(0.045, -0.078, 0.18, -0.01), color: (l) => l.ears ?? 0, group: 'head', at: [0, NECK, 0], show: (l) => l.costume === 'bear' || l.costume === 'panda' },
+  { geo: sph(0.045, 0.078, 0.18, -0.01), color: (l) => l.ears ?? 0, group: 'head', at: [0, NECK, 0], show: (l) => l.costume === 'bear' || l.costume === 'panda' },
+  { geo: caps(0.026, 0.12, -0.04, 0.27, -0.01).rotateZ(0.12), color: (l) => l.ears ?? 0, group: 'head', at: [0, NECK, 0], show: (l) => l.costume === 'bunny' },
+  { geo: caps(0.026, 0.12, 0.04, 0.27, -0.01).rotateZ(-0.12), color: (l) => l.ears ?? 0, group: 'head', at: [0, NECK, 0], show: (l) => l.costume === 'bunny' },
   // Balloon on a string from the right hand.
   { geo: box(0.008, 0.5, 0.008, 0, 0.25, 0), color: () => STRING, group: 'balloon', at: [0.14, 0.25, 0.04], show: (l) => !!l.balloon },
   { geo: new THREE.SphereGeometry(0.1, 18, 14).scale(1, 1.15, 1).translate(0, 0.6, 0), color: (l) => l.balloon, group: 'balloon', at: [0.14, 0.25, 0.04], show: (l) => !!l.balloon },
@@ -147,6 +157,14 @@ interface Pose {
 }
 
 const SKINS = [0xf5d0b0, 0xe8b48f, 0xc68c63, 0x9a6440];
+
+/** Mascot costumes for entertainers: fur color everywhere, a big head, ears. */
+const MASCOT_BASE = { kid: false, hair: 0, hairStyle: 2, cap: 0, balloon: 0, headScale: 1.35 };
+const MASCOTS: Look[] = [
+  { ...MASCOT_BASE, costume: 'bear', shirt: 0xb07444, pants: 0xb07444, shoes: 0x7a4a2a, skin: 0xd9a26e, ears: 0x7a4a2a },
+  { ...MASCOT_BASE, costume: 'panda', shirt: 0xf6f6f6, pants: 0x2b2b2b, shoes: 0x2b2b2b, skin: 0xfafafa, ears: 0x2b2b2b },
+  { ...MASCOT_BASE, costume: 'bunny', shirt: 0xffb6cf, pants: 0xffb6cf, shoes: 0xff8fb5, skin: 0xfff0f5, ears: 0xffb6cf },
+];
 
 /** Park staff uniform (operators, vendors, cashiers); hired staff change the colors for their job. */
 const PARK_UNIFORM: Look = {
@@ -179,6 +197,9 @@ export class Crowd {
   /** Ride operators and vendors: the park uniform — white shirt, red vest with a yellow band, red cap. */
   private readonly staffLook: Look = { ...PARK_UNIFORM, skin: 0, hair: 0x2b1d14 };
   private count = 0;
+  /** Balloons guests let go of: a balloon and its string per instance, rising and drifting. */
+  private readonly loose: THREE.InstancedMesh;
+  private readonly looseString: THREE.InstancedMesh;
 
   constructor(
     scene: THREE.Scene,
@@ -195,6 +216,37 @@ export class Crowd {
       scene.add(mesh);
       this.parts.push({ mesh, def });
     }
+    this.loose = new THREE.InstancedMesh(new THREE.SphereGeometry(0.1, 18, 14).scale(1, 1.15, 1), toonMaterial(0xffffff), 32);
+    this.looseString = new THREE.InstancedMesh(new THREE.BoxGeometry(0.008, 0.4, 0.008).translate(0, -0.3, 0), toonMaterial(STRING), 32);
+    for (const m of [this.loose, this.looseString]) {
+      m.count = 0;
+      m.frustumCulled = false;
+      m.castShadow = true;
+      scene.add(m);
+    }
+    this.loose.setColorAt(0, this.color.set(0xffffff));
+  }
+
+  private drawLooseBalloons(time: number): void {
+    const list = this.sim.looseBalloons;
+    const n = Math.min(list.length, 32);
+    for (let i = 0; i < n; i++) {
+      const b = list[list.length - n + i];
+      const a = b.age;
+      // Rises faster and faster, drifting downwind with a little wobble; shrinks away near the end.
+      const y = 1.05 + a * 0.5 + a * a * 0.06;
+      const x = b.x + a * 0.12 + Math.sin(time * 2 + i) * 0.05;
+      const z = b.y - a * 0.08;
+      const s = Math.min(1, (LOOSE_BALLOON_LIFE - a) / 2);
+      this.q.setFromAxisAngle(this.v.set(0, 0, 1), Math.sin(time * 1.7 + i) * 0.2);
+      this.out.compose(this.v.set(x, y, z), this.q, this.s.set(s, s, s));
+      this.loose.setMatrixAt(i, this.out);
+      this.looseString.setMatrixAt(i, this.out);
+      this.loose.setColorAt(i, this.color.set(b.color));
+    }
+    this.loose.count = this.looseString.count = n;
+    this.loose.instanceMatrix.needsUpdate = this.looseString.instanceMatrix.needsUpdate = true;
+    if (this.loose.instanceColor) this.loose.instanceColor.needsUpdate = true;
   }
 
   update(time: number): void {
@@ -209,7 +261,11 @@ export class Crowd {
       model.staff.forEach((a, i) => this.draw(this.staffPose(b, a, i, time), this.lookOf(b, i)));
     }
     this.draw(this.cashierPose(BOOTH_SIDE, time), this.cashierLook(BOOTH_SIDE));
-    for (const w of this.sim.workers) this.draw(this.workerPose(w, time), w.kind === 'mechanic' ? this.mechanic : this.janitor);
+    for (const w of this.sim.workers) {
+      const look = w.kind === 'mechanic' ? this.mechanic : w.kind === 'entertainer' ? MASCOTS[w.id % MASCOTS.length] : this.janitor;
+      this.draw(this.workerPose(w, time), look);
+    }
+    this.drawLooseBalloons(time);
     for (const { mesh } of this.parts) {
       mesh.count = this.count;
       mesh.instanceMatrix.needsUpdate = true;
@@ -221,7 +277,7 @@ export class Crowd {
     if (this.count >= MAX) return;
     const n = this.count++;
     const scale = look.kid ? KID_SCALE : 1;
-    const head = look.kid ? KID_HEAD : 1;
+    const head = (look.kid ? KID_HEAD : 1) * (look.headScale ?? 1);
     this.q.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, p.yaw);
     this.base.compose(this.v.set(p.x, p.y, p.z), this.q, this.s.set(scale, scale, scale));
     for (const { mesh, def } of this.parts) {
@@ -294,6 +350,7 @@ export class Crowd {
     }
     if (b && g.state === 'queuing') {
       this.inQueue(g, b, p, time);
+      this.clapAtShow(g, p, time);
       return p;
     }
 
@@ -308,7 +365,40 @@ export class Crowd {
       this.walking(p, g, time);
     }
     p.yaw = this.yaws.get(g.id) ?? 0;
+    if (g.state === 'dancing') this.dancing(g, p, time);
     return p;
+  }
+
+  /** Dancing with a mascot: facing it, hips swaying, stepping from foot to foot, arms up in time with the music. */
+  private dancing(g: Guest, p: Pose, time: number): void {
+    const w = this.sim.workers.find((o) => o.id === g.danceWith);
+    if (!w) return;
+    this.sim.workerPosition(w, this.wPos);
+    const yaw = Math.atan2(this.wPos.x - p.x, this.wPos.y - p.z);
+    this.yaws.set(g.id, yaw);
+    p.yaw = yaw;
+    // Everyone dances to the mascot's beat; the partner mirrors it, the others are a little off.
+    const beat = time * 7 + w.id + (w.partner === g.id ? Math.PI : g.id * 0.7);
+    const s = Math.sin(beat);
+    const up = w.partner === g.id ? -2.4 : -1.6 - (g.id % 3) * 0.35;
+    this.setLimbs(p, s * 0.3, -s * 0.3, up + s * 0.5, up - s * 0.5);
+    p.bob = Math.abs(s) * 0.05;
+    p.sway = s * 0.25;
+  }
+
+  /** In a line next to a mascot's show: turn to it and clap along. */
+  private clapAtShow(g: Guest, p: Pose, time: number): void {
+    for (const w of this.sim.workers) {
+      if (w.kind !== 'entertainer' || w.work <= 0) continue;
+      this.sim.workerPosition(w, this.wPos);
+      const dx = this.wPos.x - p.x;
+      const dz = this.wPos.y - p.z;
+      if (dx * dx + dz * dz > ENTERTAIN_RADIUS * ENTERTAIN_RADIUS) continue;
+      p.yaw = Math.atan2(dx, dz);
+      const clap = Math.abs(Math.sin(time * 9 + g.id));
+      this.setLimbs(p, p.limbs.legL, p.limbs.legR, -1.3 + clap * 0.35, -1.3 + clap * 0.35);
+      return;
+    }
   }
 
   private readonly queuePts: THREE.Vector3[] = [];
@@ -508,7 +598,7 @@ export class Crowd {
   };
   private readonly wPos = { x: 0, y: 0 };
 
-  /** Worker walking the paths; a janitor sweeping on the spot, a mechanic hammering away at a ride. */
+  /** Worker walking the paths; a janitor sweeping, a mechanic hammering away at a ride, a mascot dancing. */
   private workerPose(w: Worker, time: number): Pose {
     const p = this.pose;
     this.sim.workerPosition(w, this.wPos);
@@ -526,6 +616,16 @@ export class Crowd {
       const s = Math.sin(time * 11 * w.speed + w.id) * 0.6;
       this.setLimbs(p, s, -s, -s * 0.8, -0.35);
       p.bob = Math.abs(Math.sin(time * 11 * w.speed + w.id)) * 0.02;
+    } else if (w.work > 0 && w.kind === 'entertainer') {
+      // Dance: arms up waving in turn, little hops; facing the partner, or turning round to call guests over.
+      const s = Math.sin(time * 7 + w.id);
+      this.setLimbs(p, s * 0.25, -s * 0.25, -2.6 + s * 0.5, -2.6 - s * 0.5);
+      p.bob = Math.abs(Math.sin(time * 7 + w.id)) * 0.07;
+      const partner = w.partner >= 0 ? this.sim.guest(w.partner) : undefined;
+      if (partner?.state === 'dancing') {
+        this.sim.position(partner, this.pos);
+        this.yaws.set(-w.id, Math.atan2(this.pos.x - p.x, this.pos.y - p.z) + Math.sin(time * 1.5 + w.id) * 0.25);
+      } else this.yaws.set(-w.id, time * 1.4 + w.id);
     } else if (w.work > 0 && w.kind === 'mechanic') {
       // Face the ride and work on it with the wrench.
       const b = this.world.buildings.get(w.job);

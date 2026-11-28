@@ -4,9 +4,9 @@
  */
 
 export type IncomeKind = 'entry' | 'rides' | 'food';
-export type ExpenseKind = 'construction' | 'upkeep' | 'wages' | 'goods' | 'interest';
+export type ExpenseKind = 'construction' | 'upkeep' | 'wages' | 'goods' | 'interest' | 'research';
 export const INCOME_KINDS: IncomeKind[] = ['entry', 'rides', 'food'];
-export const EXPENSE_KINDS: ExpenseKind[] = ['construction', 'upkeep', 'wages', 'goods', 'interest'];
+export const EXPENSE_KINDS: ExpenseKind[] = ['construction', 'upkeep', 'wages', 'goods', 'research', 'interest'];
 
 /** Real seconds in one game month; running costs are charged every game day. */
 export const MONTH_SECONDS = 120;
@@ -21,7 +21,7 @@ export const STAFF_WAGE = 40;
 export const LOAN_STEP = 1000;
 export const MAX_LOAN = 50_000;
 /** A new park starts with this debt (the money it starts with). */
-export const START_LOAN = 10_000;
+export const START_LOAN = 5_000;
 /** Interest per month, share of the loan. */
 export const INTEREST_RATE = 0.01;
 
@@ -41,16 +41,17 @@ export function emptyReport(month: number): MonthReport {
   return {
     month,
     income: { entry: 0, rides: 0, food: 0 },
-    expense: { construction: 0, upkeep: 0, wages: 0, goods: 0, interest: 0 },
+    expense: { construction: 0, upkeep: 0, wages: 0, goods: 0, interest: 0, research: 0 },
   };
 }
 
 export function totalIncome(r: MonthReport): number {
-  return INCOME_KINDS.reduce((s, k) => s + r.income[k], 0);
+  return INCOME_KINDS.reduce((s, k) => s + (r.income[k] ?? 0), 0);
 }
 
 export function totalExpense(r: MonthReport): number {
-  return EXPENSE_KINDS.reduce((s, k) => s + r.expense[k], 0);
+  // Reports from older saves lack newer kinds (research).
+  return EXPENSE_KINDS.reduce((s, k) => s + (r.expense[k] ?? 0), 0);
 }
 
 /**

@@ -1221,7 +1221,318 @@ const drinksShop: Builder = (g, def) => {
   return { staff: [anchor(g, 0.5, 0.05, 0.52)] };
 };
 
-Object.assign(builders, { burger: burgerShop, icecream: iceCreamShop, drinks: drinksShop });
+/** Coffee stall: kiosk with a giant steaming mug on the roof. */
+const coffeeShop: Builder = (g, def) => {
+  kiosk(g, def.color);
+  const y = ROOF_TOP;
+  puck(g, 0.24, 0.4, WHITE, 0.5, y, 0.5, 0.04);
+  puck(g, 0.245, 0.1, def.color, 0.5, y + 0.14, 0.5, 0.02);
+  puck(g, 0.2, 0.02, 0x5a3420, 0.5, y + 0.385, 0.5, 0.008);
+  const handle = add(g, new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.03, 10, 24), mat(WHITE)));
+  handle.position.set(0.76, y + 0.22, 0.5);
+  // Steam: three soft puffs rising and fading in turn.
+  const steamMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.7, depthWrite: false });
+  const puffs: THREE.Mesh[] = [];
+  for (let i = 0; i < 3; i++) {
+    const p = new THREE.Mesh(new THREE.SphereGeometry(0.07, 12, 8), steamMat.clone());
+    g.add(p);
+    puffs.push(p);
+  }
+  return {
+    staff: [anchor(g, 0.5, 0.05, 0.52)],
+    update(t) {
+      puffs.forEach((p, i) => {
+        const k = (t * 0.45 + i / 3) % 1;
+        p.position.set(0.5 + Math.sin(t * 2 + i * 2) * 0.06, y + 0.45 + k * 0.45, 0.5);
+        p.scale.setScalar(0.7 + k * 0.8);
+        (p.material as THREE.MeshBasicMaterial).opacity = 0.7 * (1 - k);
+      });
+    },
+  };
+};
+
+/** Hot dog stall: kiosk with a giant hot dog (bun, sausage, a zigzag of mustard) on the roof. */
+const hotdogShop: Builder = (g, def) => {
+  kiosk(g, def.color);
+  const y = ROOF_TOP;
+  for (const dz of [-0.07, 0.07]) {
+    const bun = capsule(g, 0.1, 0.62, 0xe8b06a, 0.5, y, 0.5 + dz);
+    bun.rotation.z = Math.PI / 2;
+    bun.position.y = y + 0.1;
+  }
+  const sausage = capsule(g, 0.085, 0.8, 0xc0503a, 0.5, y, 0.5);
+  sausage.rotation.z = Math.PI / 2;
+  sausage.position.y = y + 0.17;
+  for (let i = 0; i < 9; i++) ball(g, 0.024, 0xffd23f, 0.2 + i * 0.075, y + 0.255, 0.5 + (i % 2 ? 0.03 : -0.03));
+  return { staff: [anchor(g, 0.5, 0.05, 0.52)] };
+};
+
+/** Popcorn stall: kiosk with a striped popcorn bucket overflowing on the roof; kernels pop out now and then. */
+const popcornShop: Builder = (g) => {
+  kiosk(g, 0xe05a4a);
+  const y = ROOF_TOP;
+  const bucket = add(g, new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.17, 0.38, 28), patternMat('stripes', 0xe05a4a, WHITE, 4)));
+  bucket.position.set(0.5, y + 0.19, 0.5);
+  ring(g, 0.245, 0.02, WHITE, 0.5, y + 0.38, 0.5);
+  const corn = [0xfff4d6, 0xffe9a8, 0xfff8e8];
+  for (let i = 0; i < 22; i++) {
+    const a = i * 2.4;
+    const r = 0.04 + (i % 5) * 0.042;
+    ball(g, 0.055, corn[i % 3], 0.5 + Math.cos(a) * r, y + 0.42 + (0.2 - r) * 0.5 + (i % 3) * 0.02, 0.5 + Math.sin(a) * r);
+  }
+  const pops: THREE.Mesh[] = [];
+  for (let i = 0; i < 3; i++) pops.push(ball(g, 0.04, corn[i], 0.5, y + 0.5, 0.5));
+  return {
+    staff: [anchor(g, 0.5, 0.05, 0.52)],
+    update(t) {
+      pops.forEach((p, i) => {
+        const k = (t * 0.6 + i / 3) % 1;
+        const a = i * 2.1 + Math.floor(t * 0.6 + i / 3) * 1.3;
+        p.position.set(0.5 + Math.cos(a) * k * 0.25, y + 0.55 + k * 0.45 - k * k * 0.5, 0.5 + Math.sin(a) * k * 0.25);
+      });
+    },
+  };
+};
+
+/**
+ * Cotton candy stall: kiosk with a giant cotton candy on the roof — one big oval fluffy cloud covered in soft
+ * bumps (lighter on top, deeper pink below) on a thin white paper stick.
+ */
+const cottonCandyShop: Builder = (g, def) => {
+  kiosk(g, def.color);
+  const y = ROOF_TOP;
+  // Paper stick: a thin tube with a slightly wider grip at the bottom.
+  capsule(g, 0.022, 0.5, WHITE, 0.5, y, 0.5);
+  capsule(g, 0.03, 0.14, 0xf3e6d0, 0.5, y, 0.5);
+  const cy = y + 0.62;
+  const R = 0.27;
+  const body = ball(g, R, def.color, 0.5, cy, 0.5);
+  body.scale.set(1, 1.15, 1);
+  // Fluffy surface: bumps spread evenly over the oval (golden-angle spiral), pinker below, lighter on top.
+  const n = 46;
+  for (let i = 0; i < n; i++) {
+    const k = (i + 0.5) / n;
+    const phi = Math.acos(1 - 2 * k);
+    const th = i * 2.39996;
+    const nx = Math.sin(phi) * Math.cos(th);
+    const ny = Math.cos(phi);
+    const nz = Math.sin(phi) * Math.sin(th);
+    // Close shades and big, deeply sunk bumps: they melt into one soft surface instead of reading as beads.
+    const color = ny > 0.45 ? 0xffc6e4 : ny > -0.2 ? 0xffb6dd : 0xffa4d4;
+    ball(g, 0.105 + ((i * 7) % 5) * 0.008, color, 0.5 + nx * R * 0.8, cy + ny * R * 0.95, 0.5 + nz * R * 0.8);
+  }
+  // A couple of wisps sticking out.
+  for (const [dx, dy, dz] of [[0.2, 0.1, 0.12], [-0.18, 0.22, -0.1], [0.05, 0.3, -0.2]]) ball(g, 0.07, 0xffc6e4, 0.5 + dx, cy + dy, 0.5 + dz);
+  return { staff: [anchor(g, 0.5, 0.05, 0.52)] };
+};
+
+/** Balloon stall: kiosk with a big bunch of balloons on strings tied to the roof, swaying in the breeze. */
+const balloonShop: Builder = (g, def) => {
+  kiosk(g, def.color);
+  const y = ROOF_TOP;
+  puck(g, 0.06, 0.06, 0x8a5a36, 0.5, y, 0.5);
+  const colors = [0xe84a5f, 0xffc93c, 0x4aa8e8, 0x6cc860, 0xa77bd6, 0xff8fc8, 0xff9f43];
+  const bunch: { grp: THREE.Group; phase: number }[] = [];
+  colors.forEach((c, i) => {
+    const a = i * 2.39996;
+    const r = i === 0 ? 0 : 0.16 + (i % 2) * 0.05;
+    const top = v(0.5 + Math.cos(a) * r, y + 0.62 + (i % 3) * 0.1, 0.5 + Math.sin(a) * r);
+    const grp = new THREE.Group();
+    grp.position.set(0.5, y + 0.05, 0.5);
+    g.add(grp);
+    const rel = v(top.x - 0.5, top.y - y - 0.05, top.z - 0.5);
+    beam(grp, v(0, 0, 0), rel, 0.005, 0xf3ead8, 4);
+    ball(grp, 0.12, c, rel.x, rel.y + 0.1, rel.z).scale.set(1, 1.2, 1);
+    ball(grp, 0.025, c, rel.x, rel.y - 0.04, rel.z);
+    // A soft highlight on each balloon.
+    ball(grp, 0.03, 0xffffff, rel.x - 0.04, rel.y + 0.17, rel.z + 0.06).scale.set(1, 1.4, 0.6);
+    bunch.push({ grp, phase: i * 1.3 });
+  });
+  return {
+    staff: [anchor(g, 0.5, 0.05, 0.52)],
+    update(t) {
+      for (const b of bunch) {
+        b.grp.rotation.z = Math.sin(t * 1.1 + b.phase) * 0.06;
+        b.grp.rotation.x = Math.cos(t * 0.9 + b.phase) * 0.05;
+      }
+    },
+  };
+};
+
+let parkMapTexture: THREE.CanvasTexture | null = null;
+/** A cartoon park map: cream paper, grass, a lake, winding paths, little rides and red pins. */
+function parkMap(): THREE.CanvasTexture {
+  if (parkMapTexture) return parkMapTexture;
+  const W = 384;
+  const H = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const c = canvas.getContext('2d')!;
+  c.fillStyle = '#fbf1d8';
+  c.fillRect(0, 0, W, H);
+  c.fillStyle = '#9fd67a';
+  c.beginPath();
+  c.roundRect(14, 14, W - 28, H - 28, 26);
+  c.fill();
+  c.fillStyle = '#6fc0ea';
+  c.beginPath();
+  c.ellipse(300, 70, 56, 36, 0.2, 0, Math.PI * 2);
+  c.fill();
+  c.strokeStyle = '#e9c98f';
+  c.lineWidth = 16;
+  c.lineCap = 'round';
+  c.beginPath();
+  c.moveTo(40, 220);
+  c.bezierCurveTo(110, 150, 150, 210, 200, 130);
+  c.bezierCurveTo(240, 70, 170, 50, 110, 60);
+  c.moveTo(200, 130);
+  c.bezierCurveTo(260, 160, 300, 190, 350, 200);
+  c.stroke();
+  // Little rides: a striped tent, a wheel, a coaster loop.
+  c.fillStyle = '#e0457b';
+  c.beginPath();
+  c.moveTo(80, 120);
+  c.lineTo(110, 80);
+  c.lineTo(140, 120);
+  c.fill();
+  c.strokeStyle = '#f2a33c';
+  c.lineWidth = 6;
+  c.beginPath();
+  c.arc(250, 205, 24, 0, Math.PI * 2);
+  c.stroke();
+  c.strokeStyle = '#d63c2f';
+  c.beginPath();
+  c.arc(320, 150, 18, 0, Math.PI * 2);
+  c.stroke();
+  for (const [x, y] of [[110, 60], [200, 130], [350, 200]]) {
+    c.fillStyle = '#e8463a';
+    c.beginPath();
+    c.arc(x, y - 16, 11, 0, Math.PI * 2);
+    c.fill();
+    c.beginPath();
+    c.moveTo(x - 9, y - 12);
+    c.lineTo(x, y);
+    c.lineTo(x + 9, y - 12);
+    c.fill();
+    c.fillStyle = '#ffffff';
+    c.beginPath();
+    c.arc(x, y - 16, 4, 0, Math.PI * 2);
+    c.fill();
+  }
+  c.strokeStyle = 'rgba(120, 90, 50, 0.35)';
+  c.lineWidth = 3;
+  for (const x of [W / 3, (2 * W) / 3]) {
+    c.beginPath();
+    c.moveTo(x, 0);
+    c.lineTo(x, H);
+    c.stroke();
+  }
+  parkMapTexture = new THREE.CanvasTexture(canvas);
+  parkMapTexture.colorSpace = THREE.SRGBColorSpace;
+  parkMapTexture.anisotropy = 4;
+  return parkMapTexture;
+}
+
+/**
+ * Info kiosk: blue kiosk with its "product" on the roof — a giant unfolded park map standing up like a folding
+ * screen, and a big round "i" badge over it.
+ */
+const infoKiosk: Builder = (g, def) => {
+  kiosk(g, def.color);
+  const y = ROOF_TOP;
+  const tex = parkMap();
+  // Three panels in a gentle zigzag, each showing its third of the map; paper edges behind.
+  for (let i = 0; i < 3; i++) {
+    const panel = new THREE.Group();
+    panel.position.set(0.5 + (i - 1) * 0.3, y + 0.02, 0.5 + (i === 1 ? -0.04 : 0));
+    panel.rotation.y = (i - 1) * -0.3;
+    g.add(panel);
+    rbox(panel, 0.32, 0.46, 0.025, 0xf3e6c8, 0, 0, 0, 0.01);
+    const t = tex.clone();
+    t.repeat.set(1 / 3, 1);
+    t.offset.set(i / 3, 0);
+    t.needsUpdate = true;
+    const face = new THREE.Mesh(new THREE.PlaneGeometry(0.3, 0.44), toonMaterial(0xffffff, { map: t }));
+    face.position.set(0, 0.23, 0.0135);
+    panel.add(face);
+    // Printed on both sides, so it reads from any camera angle.
+    const back = face.clone();
+    back.position.z = -0.0135;
+    back.rotation.y = Math.PI;
+    panel.add(back);
+  }
+  // Round "i" badge on a short post above the map (blue rim, white letter on both sides).
+  capsule(g, 0.025, 0.72, 0x8a8f98, 0.5, y, 0.42);
+  const rim = puck(g, 0.2, 0.05, 0x24589a, 0.5, 0, 0.42);
+  rim.rotation.x = Math.PI / 2;
+  rim.position.set(0.5, y + 0.78, 0.42);
+  for (const side of [1, -1]) {
+    const badge = new THREE.Mesh(new THREE.CircleGeometry(0.18, 32), signMaterial('i', true));
+    badge.position.set(0.5, y + 0.78, 0.42 + side * 0.027);
+    if (side < 0) badge.rotation.y = Math.PI;
+    g.add(badge);
+  }
+  return { staff: [anchor(g, 0.5, 0.05, 0.52)] };
+};
+
+/**
+ * ATM: a real-looking cash machine — a brushed-metal cabinet with a lit blue "ATM" header, a hood over a glowing
+ * screen, a sloped keypad, a card slot with a green light and a cash slot; a little blue roof on top.
+ */
+const atm: Builder = (g) => {
+  const METAL = 0xc9d2da;
+  const DARK = 0x2a3440;
+  const BLUE = 0x2f6fb5;
+  rbox(g, 0.74, 0.05, 0.62, 0xc9c2b4, 0.5, 0, 0.5, 0.02);
+  rbox(g, 0.62, 0.08, 0.46, DARK, 0.5, 0.04, 0.44, 0.02);
+  rbox(g, 0.6, 1.08, 0.44, METAL, 0.5, 0.1, 0.44, 0.05);
+  // Side trims in bank blue.
+  for (const x of [0.2, 0.8]) rbox(g, 0.03, 1.0, 0.46, BLUE, x, 0.14, 0.44, 0.012);
+  // Lit header with "ATM".
+  rbox(g, 0.54, 0.18, 0.04, BLUE, 0.5, 0.98, 0.665, 0.015);
+  const head = new THREE.Mesh(new THREE.PlaneGeometry(0.48, 0.15), signMaterial('ATM'));
+  head.position.set(0.5, 1.07, 0.6865);
+  g.add(head);
+  // Screen in a dark bezel under a hood.
+  rbox(g, 0.46, 0.3, 0.04, DARK, 0.5, 0.6, 0.665, 0.015);
+  const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.38, 0.23), new THREE.MeshBasicMaterial({ color: 0x8fe3ff }));
+  screen.position.set(0.5, 0.75, 0.6865);
+  g.add(screen);
+  rbox(g, 0.36, 0.03, 0.01, 0xd8f6ff, 0.5, 0.78, 0.689, 0.004);
+  rbox(g, 0.24, 0.03, 0.01, 0xd8f6ff, 0.47, 0.71, 0.689, 0.004);
+  const hood = rbox(g, 0.52, 0.03, 0.12, METAL, 0.5, 0.9, 0.71, 0.012);
+  hood.rotation.x = -0.25;
+  // Sloped keypad shelf with keys, card slot with a green light, cash slot below.
+  const shelf = new THREE.Group();
+  shelf.position.set(0.5, 0.52, 0.71);
+  shelf.rotation.x = 0.45;
+  g.add(shelf);
+  rbox(shelf, 0.46, 0.04, 0.16, 0xe8eef2, 0, -0.02, 0, 0.012);
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) rbox(shelf, 0.045, 0.018, 0.032, 0x55616c, -0.14 + c * 0.055, 0.02, -0.045 + r * 0.042, 0.006);
+  for (const [i, col] of [[0, 0xe5483a], [1, 0xffc93c], [2, 0x5cc35a]] as const) rbox(shelf, 0.06, 0.018, 0.032, col, 0.11, 0.02, -0.045 + i * 0.042, 0.006);
+  rbox(g, 0.16, 0.05, 0.03, DARK, 0.62, 0.4, 0.67, 0.01);
+  ball(g, 0.014, 0x5cff7a, 0.72, 0.425, 0.685);
+  rbox(g, 0.3, 0.05, 0.03, DARK, 0.45, 0.28, 0.67, 0.012);
+  rbox(g, 0.24, 0.012, 0.01, 0x7fbf7f, 0.45, 0.296, 0.686, 0.004);
+  // Little roof over the machine.
+  rbox(g, 0.72, 0.06, 0.6, BLUE, 0.5, 1.18, 0.47, 0.03);
+  // No attendant; the guest stands at the machine, facing the screen.
+  return { gate: anchor(g, 0.5, 0.05, 0.86), staff: [] };
+};
+
+Object.assign(builders, {
+  burger: burgerShop,
+  balloons: balloonShop,
+  info: infoKiosk,
+  atm,
+  icecream: iceCreamShop,
+  drinks: drinksShop,
+  coffee: coffeeShop,
+  hotdog: hotdogShop,
+  popcorn: popcornShop,
+  cottoncandy: cottonCandyShop,
+});
 
 /** 1x1 food stall, cozy style: painted-wood booth, chunky counter, striped awning with scallops, big product sign. */
 const stall: Builder = (g, def) => {

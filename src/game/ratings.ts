@@ -10,6 +10,9 @@ const SCENERY_MAX = 0.8;
 const AGE_GRACE_MONTHS = 6;
 const AGE_LOSS_PER_MONTH = 0.02;
 const AGE_MIN_VALUE = 0.6;
+/** Fair ticket price of a ride: base + per point of excitement (carousel 5, bumper cars 8, coaster 13). */
+const FAIR_BASE = 2;
+const FAIR_PER_EXCITEMENT = 1.6;
 
 export type RatingLevel = 'low' | 'medium' | 'high' | 'veryHigh' | 'extreme';
 
@@ -67,5 +70,5 @@ export function fairPrice(world: World, b: Building): number {
   if (!r) return b.def.price;
   // Very intense rides are a little less "worth it" for most people.
   const thrillPenalty = r.intensity > 8 ? 0.85 : 1;
-  return Math.max(1, Math.round((1 + r.excitement * 1.3) * thrillPenalty * ageFactor(world, b)));
+  return Math.max(1, Math.round((FAIR_BASE + r.excitement * FAIR_PER_EXCITEMENT) * thrillPenalty * ageFactor(world, b)));
 }

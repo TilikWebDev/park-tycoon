@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { BUILDING_BY_ID, footprint, type BuildingDef, type Rotation } from '../game/buildings';
-import { EMPTY, PATH, type Building, type World } from '../game/World';
+import { BUILDING, EMPTY, PATH, QUEUE, type Building, type World } from '../game/World';
 import { t } from '../i18n';
 import type { Ghost, ParkView } from '../render/ParkView';
 import type { Ui } from '../ui/Ui';
@@ -325,7 +325,7 @@ export class InputController {
       else this.ui.hidePanel();
       return;
     }
-    const rot = this.ui.placeRot;
+    const rot = this.placementRot(def, cell);
     const a = anchor(def, rot, cell);
     const err = this.world.placeBuilding(def, a.x, a.y, rot);
     if (err) {
@@ -364,9 +364,51 @@ export class InputController {
     }
     const def = BUILDING_BY_ID.get(tool);
     if (!def) return this.view.setGhost(null);
-    const rot = this.ui.placeRot;
+    const rot = this.placementRot(def, cell);
     const a = anchor(def, rot, cell);
     this.view.setGhost(this.ghostFor(def, a.x, a.y, rot, this.world.checkBuilding(def, a.x, a.y, rot) === null));
+  }
+
+  /**
+   * Rotation for placing `def` around `cell`: turned so its entrance (and a ride's exit) faces the nearest path or
+   * queue — unless the player turned it by hand. The choice becomes the current rotation, so ⟳ continues from it.
+   */
+  private placementRot(def: BuildingDef, cell: { x: number; y: number }): Rotation {
+    if (this.ui.manualRot || !def.entrance) return this.ui.placeRot;
+    let best = this.ui.placeRot;
+    let bestScore = Infinity;
+    for (let k = 0; k < 4; k++) {
+      const rot = ((this.ui.placeRot + k) % 4) as Rotation;
+      const a = anchor(def, rot, cell);
+      let score = this.world.checkBuilding(def, a.x, a.y, rot) === 'occupied' ? 100 : 0;
+      const e = this.world.entranceAt(def, a.x, a.y, rot);
+      if (e) score += this.distanceToWalkway(e.x, e.y);
+      const ex = this.world.exitAt(def, a.x, a.y, rot);
+      if (ex) score += this.distanceToWalkway(ex.x, ex.y) * 0.7;
+      if (score < bestScore - 1e-6) {
+        bestScore = score;
+        best = rot;
+      }
+    }
+    this.ui.placeRot = best;
+    return best;
+  }
+
+  /** Cells (Manhattan) from (x, y) to the nearest path or queue tile; big if out of the park or under a building. */
+  private distanceToWalkway(x: number, y: number): number {
+    const w = this.world;
+    if (!w.inBounds(x, y)) return 50;
+    const R = 8;
+    let best = 30;
+    for (let dy = -R; dy <= R; dy++) {
+      for (let dx = -R; dx <= R; dx++) {
+        const d = Math.abs(dx) + Math.abs(dy);
+        if (d >= best || !w.inBounds(x + dx, y + dy)) continue;
+        const c = w.cells[w.idx(x + dx, y + dy)];
+        if (c === PATH || c === QUEUE) best = d;
+      }
+    }
+    return best + (w.cells[w.idx(x, y)] === BUILDING ? 20 : 0);
   }
 
   private refreshGhost() {

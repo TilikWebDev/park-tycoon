@@ -6,7 +6,7 @@ export const TILE = 32;
 export const ENTRANCE_X = Math.floor(GRID_SIZE / 2);
 export const ENTRANCE_Y = GRID_SIZE - 1;
 
-export const START_MONEY = 10_000;
+export const START_MONEY = 5_000;
 export const PATH_COST = 10;
 export const QUEUE_COST = 15;
 export const BIN_COST = 30;

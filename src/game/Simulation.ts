@@ -1,4 +1,4 @@
-import { footprint, NEEDS, type Need } from './buildings';
+import { footprint, NEEDS, type Item, type Need } from './buildings';
 import { DAY_SECONDS, FEE_PRICE_EXPECTATION, willPay } from './economy';
 import { fairPrice, rideRatings } from './ratings';
 import { GRID_SIZE } from './config';
@@ -24,6 +24,7 @@ export type GuestState =
   | 'inside'
   | 'exiting'
   | 'sitting'
+  | 'dancing'
   | 'leaving'
   | 'departing'
   | 'gone';
@@ -91,6 +92,14 @@ export interface Guest {
   /** Bench cell the guest walks to or sits on, -1 if none; `seat` = which seat on it while sitting. */
   bench: number;
   seat: number;
+  /** Entertainer (worker id) the guest dances with while `dancing`, -1 if none. */
+  danceWith: number;
+  /** Has a park map (from an info kiosk): never gets lost. */
+  map: boolean;
+  /** Seconds left wandering lost (without a map, a far-away goal can't be found); 0 = not lost. */
+  lost: number;
+  /** Times the guest took cash from an ATM (at most ATM_VISITS). */
+  withdrawals: number;
   /** Recent thoughts, newest last (the guest window lists them); `b` = building it is about, -1 if none. */
   thoughts: Thought[];
   /** Buildings visited (rides ridden, shops used), newest last; coins spent in the park (entry, tickets, food). */
@@ -109,6 +118,7 @@ export interface Thought {
 const EMOTE_BITS: Emote[] = [
   'thrilled', 'happy', 'bored', 'scared', 'queasy', 'sick', 'yum', 'relief', 'expensive', 'waitTooLong', 'lineFull',
   'broken', 'dirty', 'hungry', 'thirsty', 'toilet', 'nothingToDo', 'leaving', 'scenery', 'tired', 'dark', 'picky',
+  'lost', 'noCash', 'balloonGone',
 ];
 
 /** How many thoughts and visits a guest remembers for the guest window. */
@@ -122,7 +132,16 @@ const VISITS_KEPT = 8;
 export type Emote =
   | 'thrilled' | 'happy' | 'bored' | 'scared' | 'queasy' | 'sick' | 'yum' | 'relief'
   | 'expensive' | 'waitTooLong' | 'lineFull' | 'broken' | 'dirty' | 'hungry' | 'thirsty' | 'toilet' | 'nothingToDo'
-  | 'leaving' | 'scenery' | 'tired' | 'dark' | 'picky';
+  | 'leaving' | 'scenery' | 'tired' | 'dark' | 'picky' | 'lost' | 'noCash' | 'balloonGone';
+
+/** A balloon a guest let go of: floats up and away (the view draws it); x, y in cells, `age` in seconds. */
+export interface LooseBalloon {
+  x: number;
+  y: number;
+  color: number;
+  age: number;
+}
+export const LOOSE_BALLOON_LIFE = 10;
 
 /** Money earned somewhere in the park, for the "+N" popup. */
 export interface IncomeEvent {
@@ -140,7 +159,9 @@ export const EXIT_TIME = 1.5;
  * Need growth per second (0..100 scale). Fun grows slower than it used to (1.2): guests also stroll, eat and sit,
  * like in tycoon games, instead of rushing to the next ride every half minute.
  */
-const NEED_RATE: Record<Need, number> = { fun: 0.7, hunger: 0.6, thirst: 0.8, bladder: 0.5, rest: 0.45 };
+const NEED_RATE: Record<Need, number> = { fun: 0.55, hunger: 0.45, thirst: 0.5, bladder: 0.5, rest: 0.45 };
+/** Happiness lost per second for each need at 90 or more. */
+const NEED_URGENT_ANNOYANCE = 1;
 /** From this value a guest goes looking for a building that satisfies the need. */
 const NEED_THRESHOLD: Record<Need, number> = { fun: 35, hunger: 55, thirst: 55, bladder: 65, rest: 60 };
 /** Where a bench stands in its path cell (x offset from the cell center) and its seat top height; for drawing. */
@@ -160,6 +181,18 @@ const TIRED_SLOW = 75;
 const TIRED_SPEED = 0.7;
 /** Seconds a guest stays before heading home. */
 const MAX_STAY = 420;
+/** Guest cap (see Simulation.guestCap) and how often a new one arrives: SPAWN_PER_RIDE / rides seconds, at least SPAWN_MIN. */
+const GUESTS_BASE = 35;
+const GUESTS_PER_SEAT = 3;
+const GUESTS_PER_SHOP = 4;
+const SPAWN_PER_RIDE = 4;
+const SPAWN_MIN = 0.4;
+/** Seconds in a line before the wait starts to spoil the mood (rides, shops). */
+const QUEUE_PATIENCE_RIDE = 25;
+const QUEUE_PATIENCE_SHOP = 8;
+/** Happiness after a ride: base + per point of excitement (a carousel ≈ +9, a coaster ≈ +24). */
+const RIDE_JOY_BASE = 4;
+const RIDE_JOY_PER_EXCITEMENT = 3;
 /** Seconds a guest waits in a queue before giving up. */
 const MAX_WAIT_SHOP = 25;
 const MAX_WAIT_RIDE = 60;
@@ -175,6 +208,32 @@ const BIN_SEARCH = 10;
 const SCENERY_MIN = 2;
 const SCENERY_FULL = 8;
 const SCENERY_JOY = 0.25;
+/**
+ * Items. A balloon cheers its owner up a little all the time, until they let go of it (on average after
+ * BALLOON_KEEP seconds). Guests notice an item stall within ITEM_SIGHT cells and sometimes buy on impulse
+ * (chance per look-around; kids want balloons more).
+ */
+const BALLOON_JOY = 0.12;
+const BALLOON_KEEP = 150;
+const BALLOON_COLORS = [0xe84a5f, 0xffc93c, 0x4aa8e8, 0x6cc860, 0xa77bd6, 0xff8fc8];
+const ITEM_SIGHT = 6;
+const IMPULSE: Record<'balloon' | 'map', number> = { balloon: 0.05, map: 0.03 };
+const KID_BALLOON = 3;
+/**
+ * Getting lost: a guest without a map heading for a goal more than LOST_FROM path cells away may lose the way
+ * (chance grows with the distance, up to LOST_MAX), wanders for LOST_TIME seconds and loses happiness meanwhile.
+ * A lost guest who sees an info kiosk within LOST_KIOSK_SIGHT cells goes and buys a map.
+ */
+const LOST_FROM = 15;
+const LOST_PER_CELL = 0.02;
+const LOST_MAX = 0.5;
+const LOST_TIME: [number, number] = [10, 18];
+const LOST_ANNOYANCE = 0.4;
+const LOST_KIOSK_SIGHT = 10;
+/** ATM: guests with less cash than LOW_CASH go to withdraw (at most ATM_VISITS times a visit), getting CASH coins. */
+const LOW_CASH = 6;
+const ATM_VISITS = 2;
+const CASH: [number, number] = [20, 45];
 /** Happiness lost per second on an unlit path at night. */
 const DARK_ANNOYANCE = 0.2;
 /** Happiness lost per second per point of dirt around a guest (litter, vomit). */
@@ -197,6 +256,8 @@ export interface Worker {
   work: number;
   /** Seconds until the next search for work (searching the whole park every frame would be wasteful). */
   think: number;
+  /** Entertainer: id of the guest dancing face to face with the mascot during the show, -1 if none. */
+  partner: number;
   speed: number;
   offX: number;
   offY: number;
@@ -204,14 +265,37 @@ export interface Worker {
 
 /** Seconds a janitor sweeps one cell. */
 export const SWEEP_TIME = 2;
+/**
+ * Entertainers (mascots): walk the paths, now and then stop and dance for a while. Guests within ENTERTAIN_RADIUS
+ * cells cheer up (happiness per second), and guests waiting in a line nearby get less impatient.
+ */
+export const ENTERTAIN_RADIUS = 3;
+const ENTERTAIN_JOY = 1.6;
+const ENTERTAIN_PATIENCE = 0.6;
+const SHOW_TIME: [number, number] = [6, 10];
+const STROLL_TIME: [number, number] = [5, 9];
+/**
+ * During a show the mascot invites guests strolling past to dance: the nearest one becomes the partner and steps up
+ * face to face, up to DANCERS_MAX more dance around within DANCE_RADIUS cells. Dancers cheer up faster than onlookers.
+ */
+export const DANCE_RADIUS = 1.8;
+const DANCERS_MAX = 3;
+const DANCE_JOY = 3;
+const PARTNER_JOY = 4.5;
+/** How far from the mascot the partner and the other dancers stand, cells; how fast they step there, cells/s. */
+const PARTNER_GAP = 0.42;
+const CIRCLE_GAP = 0.85;
+const DANCE_STEP = 0.8;
+/** Offsets inside the cell larger than this slowly come back (after dancing). */
+const OFFSET_MAX = 0.22;
 
 /** Distance between guests standing in a line, cells; how many fit per queue tile. */
 export const QUEUE_SPACING = 0.28;
 const PER_TILE = 4;
 /** Places in a line without queue tiles (guests wait at the entrance). */
-const NO_QUEUE_PLACES = 3;
+const NO_QUEUE_PLACES = 6;
 /** Seconds a step-loading wheel takes to turn by one place. */
-const STEP_TURN_TIME = 0.8;
+const STEP_TURN_TIME = 0.5;
 /** A ride starts once at least half the seats are taken and MIN_LOAD passed, or MAX_LOAD after the first rider, or when full. */
 const MIN_LOAD = 4;
 const MAX_LOAD = 12;
@@ -260,6 +344,11 @@ export class Simulation {
   breakdownCount = 0;
   /** Last time a queuing guest gave up because the ride broke down. */
   lastBrokenQueue = -1e9;
+  /** Last time a guest got lost / left for lack of cash (notices). */
+  lastLost = -1e9;
+  lastNoCash = -1e9;
+  /** Balloons let go of, floating away. */
+  readonly looseBalloons: LooseBalloon[] = [];
   /** Income since the last read; the view drains it to show popups. */
   readonly income: IncomeEvent[] = [];
   /** Guest reactions since the last read; the view drains them to show bubbles. */
@@ -281,6 +370,8 @@ export class Simulation {
     this.syncWorkers();
     for (const w of this.workers) this.updateWorker(w, dt);
     this.updateRating(dt);
+    for (const lb of this.looseBalloons) lb.age += dt;
+    while (this.looseBalloons.length && this.looseBalloons[0].age > LOOSE_BALLOON_LIFE) this.looseBalloons.shift();
     let j = 0;
     for (const g of this.guests) {
       if (g.state !== 'gone') this.guests[j++] = g;
@@ -380,21 +471,31 @@ export class Simulation {
     return { x: b.x + f.w / 2, y: b.y + f.h / 2 };
   }
 
+  /**
+   * How many guests the park draws at most: every ride brings GUESTS_PER_SEAT per seat (what its line can carry),
+   * every shop or facility a few more (tycoon style: the park rating decides how many of them actually come).
+   */
+  guestCap(seats: number, others: number): number {
+    return GUESTS_BASE + seats * GUESTS_PER_SEAT + others * GUESTS_PER_SHOP;
+  }
+
   private spawn(dt: number): void {
     let rides = 0;
+    let seats = 0;
     let others = 0;
     let rideValue = 0;
     for (const b of this.world.buildings.values()) {
       if (b.def.category === 'ride') {
         rides++;
+        seats += b.def.capacity;
         rideValue += b.def.price;
       } else if (b.def.category !== 'decor') others++;
     }
     if (!rides) return;
     this.spawnTimer -= dt;
     if (this.spawnTimer > 0) return;
-    this.spawnTimer = Math.max(0.5, 5 / rides) * rand(0.6, 1.4);
-    if (this.guests.length >= 10 + rides * 12 + others * 3) return;
+    this.spawnTimer = Math.max(SPAWN_MIN, SPAWN_PER_RIDE / rides) * rand(0.6, 1.4);
+    if (this.guests.length >= this.guestCap(seats, others)) return;
     // A poor park rating keeps visitors away (tycoon style); the first ratings come a moment after opening.
     if (Math.random() > this.visitChance()) {
       this.lastLowRating = this.time;
@@ -419,7 +520,7 @@ export class Simulation {
       target: null,
       slot: -1,
       timer: 0,
-      needs: { fun: rand(30, 60), hunger: rand(0, 40), thirst: rand(0, 40), bladder: rand(0, 30), rest: rand(0, 20) },
+      needs: { fun: rand(15, 40), hunger: rand(0, 40), thirst: rand(0, 40), bladder: rand(0, 30), rest: rand(0, 20) },
       happiness: 75,
       money: Math.round(kid ? rand(20, 60) : rand(40, 120)),
       speed: kid ? rand(1.0, 1.4) : rand(1.2, 1.8),
@@ -431,7 +532,7 @@ export class Simulation {
       shoes: pick(SHOES),
       hairStyle: kid ? pick([0, 1, 3]) : pick([0, 0, 1, 1, 2, 3]),
       cap: pick(SHIRTS),
-      // Balloons will come from a balloon stall (not built yet); nobody brings one.
+      // Balloons are bought at a balloon stall; nobody brings one.
       balloon: 0,
       paid: false,
       // Kids like gentle rides; adults range from calm to thrill seekers.
@@ -448,6 +549,10 @@ export class Simulation {
       emoteAt: -1e9,
       bench: -1,
       seat: -1,
+      danceWith: -1,
+      map: false,
+      lost: 0,
+      withdrawals: 0,
       thoughts: [],
       visited: [],
       spent: 0,
@@ -568,9 +673,12 @@ export class Simulation {
     const busy = g.state === 'entering' || g.state === 'inside' || g.state === 'exiting';
     if (!busy) {
       for (const n of NEEDS) {
-        // Sitting on a bench is the one time a guest doesn't get more tired.
-        if (n !== 'rest' || g.state !== 'sitting') g.needs[n] = Math.min(100, g.needs[n] + NEED_RATE[n] * dt);
-        if (g.needs[n] >= 90) g.happiness -= 1.5 * dt;
+        // Sitting on a bench is the one time a guest doesn't get more tired; waiting for a ride, they look forward
+        // to it rather than get bored.
+        if (n === 'rest' && g.state === 'sitting') continue;
+        if (n === 'fun' && g.state === 'queuing' && this.queuingForRide(g)) continue;
+        g.needs[n] = Math.min(100, g.needs[n] + NEED_RATE[n] * dt);
+        if (g.needs[n] >= 90) g.happiness -= NEED_URGENT_ANNOYANCE * dt;
       }
     }
     // Sickness wears off; past the limit the guest is sick (later: vomit on the path for cleaners).
@@ -602,8 +710,16 @@ export class Simulation {
       return;
     }
     this.trashAndDirt(g, dt);
-    if (g.state !== 'leaving' && (g.happiness <= 15 || g.money < 1 || g.age > MAX_STAY)) {
+    this.carry(g, dt);
+    const broke = g.money < 1 && !this.headingFor(g, 'cash');
+    if (g.state !== 'leaving' && (g.happiness <= 15 || broke || g.age > MAX_STAY)) {
+      // Out of cash: an ATM first, if there is one.
+      if (g.happiness > 15 && g.age <= MAX_STAY && this.goToAtm(g)) return;
       if (g.happiness <= 15) this.emote(g, 'leaving', true);
+      else if (broke) {
+        this.emote(g, 'noCash', true);
+        this.lastNoCash = this.time;
+      }
       this.leave(g);
       return;
     }
@@ -627,7 +743,109 @@ export class Simulation {
       case 'sitting':
         this.sitting(g, dt);
         break;
+      case 'dancing':
+        this.dancing(g, dt);
+        break;
     }
+    if (g.state !== 'dancing') this.relaxOffset(g, dt);
+  }
+
+  /** Dancing with a mascot: mood goes up; the partner steps up face to face; ends with the show. */
+  private dancing(g: Guest, dt: number): void {
+    const w = this.workers.find((o) => o.id === g.danceWith);
+    if (!w || w.work <= 0) {
+      this.emote(g, 'happy');
+      this.rebase(g);
+      return this.toIdle(g);
+    }
+    const partner = w.partner === g.id;
+    g.happiness = Math.min(100, g.happiness + (partner ? PARTNER_JOY : DANCE_JOY) * dt);
+    // Step into a circle round the mascot (the partner right in front), keeping the side the guest came from.
+    const gap = partner ? PARTNER_GAP : CIRCLE_GAP;
+    this.workerPosition(w, this.wpos);
+    this.position(g, this.gpos);
+    const dx = this.gpos.x - this.wpos.x;
+    const dy = this.gpos.y - this.wpos.y;
+    const d = Math.hypot(dx, dy) || 1;
+    const tx = this.wpos.x + (dx / d) * gap;
+    const ty = this.wpos.y + (dy / d) * gap;
+    const ex = tx - this.gpos.x;
+    const ey = ty - this.gpos.y;
+    const e = Math.hypot(ex, ey);
+    const k = e > 1e-4 ? Math.min(1, (DANCE_STEP * dt) / e) : 0;
+    g.offX += ex * k;
+    g.offY += ey * k;
+  }
+
+  /** After dancing: the guest belongs to the path cell they now stand on (offsets measured from its center). */
+  private rebase(g: Guest): void {
+    this.position(g, this.gpos);
+    const c = Math.floor(this.gpos.y) * GRID_SIZE + Math.floor(this.gpos.x);
+    if (c === g.cell || this.world.cells[c] !== PATH) return;
+    g.cell = g.next = g.prevCell = c;
+    g.offX = this.gpos.x - ((c % GRID_SIZE) + 0.5);
+    g.offY = this.gpos.y - (((c / GRID_SIZE) | 0) + 0.5);
+  }
+
+  /** Offsets pushed past OFFSET_MAX (a guest stopped mid-step to dance) slowly come back. */
+  private relaxOffset(g: Guest, dt: number): void {
+    const step = 0.25 * dt;
+    if (Math.abs(g.offX) > OFFSET_MAX) g.offX -= Math.sign(g.offX) * Math.min(step, Math.abs(g.offX) - OFFSET_MAX);
+    if (Math.abs(g.offY) > OFFSET_MAX) g.offY -= Math.sign(g.offY) * Math.min(step, Math.abs(g.offY) - OFFSET_MAX);
+  }
+
+  /** Guests the mascot can invite: strolling on the path (not in a line, on a bench, leaving or busy). */
+  private canDance(g: Guest): boolean {
+    return (g.state === 'idle' || g.state === 'walking') && this.world.cells[g.cell] === PATH &&
+      (g.next === g.cell || this.world.cells[g.next] === PATH);
+  }
+
+  /** Stops the guest where they are (mid-step: on the nearer cell, without a visible jump) and starts the dance. */
+  private startDance(g: Guest, w: Worker): void {
+    this.position(g, this.gpos);
+    this.toIdle(g);
+    const c = g.next !== g.cell && g.progress >= 0.5 ? g.next : g.cell;
+    g.cell = g.next = g.prevCell = c;
+    g.progress = 0;
+    g.route = [];
+    g.offX = this.gpos.x - ((c % GRID_SIZE) + 0.5);
+    g.offY = this.gpos.y - (((c / GRID_SIZE) | 0) + 0.5);
+    g.state = 'dancing';
+    g.danceWith = w.id;
+    this.emote(g, 'happy');
+  }
+
+  /** Invites guests within DANCE_RADIUS: the nearest becomes the partner if there's none, others join up to the limit. */
+  private inviteDancers(w: Worker): void {
+    this.workerPosition(w, this.wpos);
+    let dancers = 0;
+    let partnerOk = false;
+    for (const g of this.guests) {
+      if (g.state !== 'dancing' || g.danceWith !== w.id) continue;
+      dancers++;
+      if (g.id === w.partner) partnerOk = true;
+    }
+    if (!partnerOk) w.partner = -1;
+    if (dancers >= DANCERS_MAX + 1) return;
+    const r2 = DANCE_RADIUS * DANCE_RADIUS;
+    let best: Guest | null = null;
+    let bestD = Infinity;
+    for (const g of this.guests) {
+      if (!this.canDance(g)) continue;
+      this.position(g, this.gpos);
+      const d = (this.gpos.x - this.wpos.x) ** 2 + (this.gpos.y - this.wpos.y) ** 2;
+      if (d <= r2 && d < bestD) {
+        best = g;
+        bestD = d;
+      }
+    }
+    if (!best) return;
+    this.startDance(best, w);
+    if (w.partner < 0) w.partner = best.id;
+  }
+
+  private queuingForRide(g: Guest): boolean {
+    return g.target !== null && this.world.buildings.get(g.target)?.def.category === 'ride';
   }
 
   /** Resting on a bench: tiredness goes away, mood goes up a little; gets up when rested or the bench is gone. */
@@ -640,6 +858,64 @@ export class Simulation {
       this.emote(g, 'relief');
       this.toIdle(g);
     }
+  }
+
+  /** Things the guest carries: a balloon cheers up and may slip away; being lost spoils the mood. */
+  private carry(g: Guest, dt: number): void {
+    if (g.lost > 0) {
+      g.lost = Math.max(0, g.lost - dt);
+      g.happiness -= LOST_ANNOYANCE * dt;
+    }
+    if (!g.balloon) return;
+    g.happiness = Math.min(100, g.happiness + BALLOON_JOY * dt);
+    if (Math.random() < dt / BALLOON_KEEP) {
+      this.position(g, this.gpos);
+      this.looseBalloons.push({ x: this.gpos.x, y: this.gpos.y, color: g.balloon, age: 0 });
+      g.balloon = 0;
+      g.happiness -= 4;
+      this.emote(g, 'balloonGone', true);
+    }
+  }
+
+  /** Is the guest on the way to (or in line at) a building giving this item? */
+  private headingFor(g: Guest, item: Item): boolean {
+    return g.target !== null && this.world.buildings.get(g.target)?.def.item === item;
+  }
+
+  private buildingsWith(item: Item): Building[] {
+    return [...this.world.buildings.values()].filter((b) => b.def.item === item);
+  }
+
+  /** Short of cash: to the nearest reachable ATM (a couple of times a visit at most). */
+  private goToAtm(g: Guest): boolean {
+    if (g.withdrawals >= ATM_VISITS || g.state === 'leaving') return false;
+    const atms = this.buildingsWith('cash');
+    return atms.length > 0 && this.goToAny(g, atms);
+  }
+
+  /**
+   * Impulse buy: an item stall in sight (ITEM_SIGHT cells) tempts the guest — a balloon if they have none, a map if
+   * they have none. Lost guests go for a map at any info kiosk they can see from further away.
+   */
+  private shopForItem(g: Guest): boolean {
+    this.position(g, this.gpos);
+    for (const b of this.world.buildings.values()) {
+      const item = b.def.item;
+      if (item !== 'balloon' && item !== 'map') continue;
+      if (item === 'balloon' ? g.balloon !== 0 : g.map) continue;
+      if (b.id === g.lastVisited || g.money < b.price + 2) continue;
+      const lostForMap = item === 'map' && g.lost > 0;
+      const sight = lostForMap ? LOST_KIOSK_SIGHT : ITEM_SIGHT;
+      const c = this.center(b);
+      if ((c.x - this.gpos.x) ** 2 + (c.y - this.gpos.y) ** 2 > sight * sight) continue;
+      const chance = lostForMap ? 1 : IMPULSE[item] * (item === 'balloon' && g.kid ? KID_BALLOON : 1);
+      if (Math.random() >= chance) continue;
+      if (this.goToAny(g, [b])) {
+        g.lost = 0;
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Sends a tired guest to the nearest bench with a free seat; false if there is none. */
@@ -703,7 +979,7 @@ export class Simulation {
       for (let n = mine.length; n < this.world.hired[kind]; n++) {
         const e = this.world.entrance;
         this.workers.push({
-          id: this.nextWorkerId++, kind, cell: e, next: e, progress: 0, prevCell: e, route: [], task: -1, job: -1, work: 0, think: 0,
+          id: this.nextWorkerId++, kind, cell: e, next: e, progress: 0, prevCell: e, route: [], task: -1, job: -1, work: 0, think: 0, partner: -1,
           speed: rand(1.3, 1.6), offX: rand(-0.15, 0.15), offY: rand(-0.15, 0.15),
         });
       }
@@ -721,6 +997,7 @@ export class Simulation {
    */
   private updateWorker(w: Worker, dt: number): void {
     const world = this.world;
+    if (w.kind === 'entertainer') return this.updateEntertainer(w, dt);
     if (world.cells[w.cell] !== PATH) {
       // The path was removed under them: back to the gate.
       w.cell = w.next = w.prevCell = world.entrance;
@@ -773,6 +1050,80 @@ export class Simulation {
     const forward = opts.filter((o) => o !== w.prevCell);
     const pool = forward.length ? forward : opts;
     if (pool.length) w.route = [pick(pool)];
+  }
+
+  /**
+   * Entertainer: strolls along the paths for a few seconds, then stops and performs (`work` > 0) if there are guests
+   * around; while performing, cheers up everyone within ENTERTAIN_RADIUS and calms the waiting in lines nearby.
+   */
+  private updateEntertainer(w: Worker, dt: number): void {
+    const world = this.world;
+    if (world.cells[w.cell] !== PATH) {
+      w.cell = w.next = w.prevCell = world.entrance;
+      w.route = [];
+      w.work = 0;
+    }
+    if (w.work > 0) {
+      w.work -= dt;
+      // Invite passers-by now and then (not all at once: one by one, as they come up).
+      if (Math.random() < dt * 1.5) this.inviteDancers(w);
+      this.workerPosition(w, this.wpos);
+      const r2 = ENTERTAIN_RADIUS * ENTERTAIN_RADIUS;
+      for (const g of this.guests) {
+        if (g.state === 'arriving' || g.state === 'departing' || g.state === 'inside') continue;
+        this.position(g, this.gpos);
+        const dx = this.gpos.x - this.wpos.x;
+        const dy = this.gpos.y - this.wpos.y;
+        if (dx * dx + dy * dy > r2) continue;
+        g.happiness = Math.min(100, g.happiness + ENTERTAIN_JOY * dt);
+        if (g.state === 'queuing') g.timer = Math.max(0, g.timer - ENTERTAIN_PATIENCE * dt);
+        if (Math.random() < dt * 0.08) this.emote(g, 'happy');
+      }
+      if (w.work <= 0) {
+        w.think = rand(...STROLL_TIME);
+        w.partner = -1;
+      }
+      return;
+    }
+    // Walking one cell at a time, like a guest strolling.
+    if (w.next !== w.cell) {
+      w.progress += w.speed * 0.8 * dt;
+      if (w.progress >= 1) {
+        w.prevCell = w.cell;
+        w.cell = w.next;
+        w.progress = 0;
+      }
+      return;
+    }
+    w.think -= dt;
+    if (w.think <= 0 && this.guestsNear(w) > 0) {
+      w.work = rand(...SHOW_TIME);
+      w.partner = -1;
+      this.inviteDancers(w);
+      return;
+    }
+    const opts = world.neighbors(w.cell).filter((n) => world.cells[n] === PATH);
+    const forward = opts.filter((o) => o !== w.prevCell);
+    const pool = forward.length ? forward : opts;
+    if (pool.length) {
+      w.next = pick(pool);
+      w.progress = 0;
+    }
+  }
+
+  private readonly wpos = { x: 0, y: 0 };
+  private readonly gpos = { x: 0, y: 0 };
+
+  private guestsNear(w: Worker): number {
+    this.workerPosition(w, this.wpos);
+    const r2 = ENTERTAIN_RADIUS * ENTERTAIN_RADIUS;
+    let n = 0;
+    for (const g of this.guests) {
+      if (g.state === 'arriving' || g.state === 'departing' || g.state === 'inside') continue;
+      this.position(g, this.gpos);
+      if ((this.gpos.x - this.wpos.x) ** 2 + (this.gpos.y - this.wpos.y) ** 2 <= r2) n++;
+    }
+    return n;
   }
 
   /** Route to the nearest cell to clean that no other janitor is heading to. */
@@ -988,7 +1339,8 @@ export class Simulation {
       return;
     }
     g.timer += dt;
-    g.happiness -= (isRide ? 0.3 : 0.8) * dt;
+    // A short wait is fine; a long one spoils the mood.
+    if (g.timer > (isRide ? QUEUE_PATIENCE_RIDE : QUEUE_PATIENCE_SHOP)) g.happiness -= (isRide ? 0.25 : 0.6) * dt;
     if (g.timer > (isRide ? MAX_WAIT_RIDE : MAX_WAIT_SHOP)) {
       this.emote(g, 'waitTooLong', true, b);
       g.happiness -= 8;
@@ -1018,7 +1370,7 @@ export class Simulation {
     if (r) {
       // The more exciting the ride, the more fun; intense rides above taste scare, nausea builds up.
       g.needs.fun = Math.max(0, g.needs.fun - Math.min(95, 25 + r.excitement * 10));
-      let joy = 2 + r.excitement * 2.2;
+      let joy = RIDE_JOY_BASE + r.excitement * RIDE_JOY_PER_EXCITEMENT;
       if (r.intensity > g.thrill + 1) joy -= 6;
       g.happiness = Math.min(100, g.happiness + joy);
       g.nausea = Math.min(100, g.nausea + r.nausea * 12 * (1.2 - g.stomach));
@@ -1032,10 +1384,21 @@ export class Simulation {
       for (const [n, amount] of Object.entries(b.def.satisfies) as [Need, number][]) {
         g.needs[n] = Math.max(0, g.needs[n] - amount);
       }
+      // Salty food makes guests thirsty.
+      if (b.def.salty) g.needs.thirst = Math.min(100, g.needs.thirst + b.def.salty);
       g.happiness = Math.min(100, g.happiness + b.def.joy);
+      const item = b.def.item;
+      if (item === 'balloon') g.balloon = pick(BALLOON_COLORS);
+      else if (item === 'map') {
+        g.map = true;
+        g.lost = 0;
+      } else if (item === 'cash') {
+        g.money += Math.round(rand(...CASH));
+        g.withdrawals++;
+      }
       // Food and drinks leave a wrapper or a cup once finished.
-      if (b.def.goods) g.trash = rand(6, 18);
-      this.emote(g, b.def.satisfies.bladder ? 'relief' : 'yum', true, b);
+      if (b.def.goods && !item) g.trash = rand(6, 18);
+      this.emote(g, b.def.satisfies.bladder || item === 'cash' ? 'relief' : item ? 'happy' : 'yum', true, b);
     }
     g.visited.push(b.id);
     if (g.visited.length > VISITS_KEPT) g.visited.shift();
@@ -1089,22 +1452,30 @@ export class Simulation {
     if (g.seat >= 0) this.world.leaveSeat(g.bench, g.seat);
     g.bench = -1;
     g.seat = -1;
+    g.danceWith = -1;
     g.state = 'idle';
     g.target = null;
     g.slot = -1;
   }
 
   private decide(g: Guest): void {
+    // Lost: wander about, unless an info kiosk is in sight.
+    if (g.lost > 0) {
+      if (!g.map && this.shopForItem(g)) return;
+      return this.wander(g);
+    }
     if (g.cooldown <= 0) {
+      if (g.money < LOW_CASH && this.goToAtm(g)) return;
       const need = this.urgentNeed(g);
       if (need) {
-        if (need === 'rest' ? this.goToBench(g) : this.goTo(g, need)) return;
+        // Tired: a bench first, otherwise a coffee (shops that ease `rest`).
+        if (need === 'rest' ? this.goToBench(g) || this.goTo(g, 'rest') : this.goTo(g, need)) return;
         this.lastComplaint[need] = this.time;
         // "No ride suits me" was just thought (goTo); don't also think "nothing to do".
         if (!(need === 'fun' && this.lastNoRideForMe === this.time)) this.emote(g, NEED_EMOTE[need]);
         g.happiness -= 4;
         g.cooldown = 6;
-      }
+      } else if (this.shopForItem(g)) return;
     }
     this.wander(g);
   }
@@ -1136,23 +1507,39 @@ export class Simulation {
       }
     }
     if (!all.length) return false;
+    // Guests see how long a line is: a full one only if every other choice is full too.
+    const roomy = all.filter((b) => b.queue.length < this.queuePlaces(b));
+    if (roomy.length) all = roomy;
     const attempts = [all];
     // For fun, guests pick a ride they haven't just been on, more exciting ones more often.
     if (need === 'fun') {
       const fresh = all.filter((b) => b.id !== g.lastVisited);
       if (fresh.length) attempts.unshift([this.pickByExcitement(fresh)]);
     }
-    for (const candidates of attempts) {
-      const goals = new Map<number, number>();
-      for (const b of candidates) for (const c of this.world.accessCells(b)) goals.set(c, b.id);
-      const route = findPath(this.world, g.next, (c) => goals.has(c));
-      if (!route) continue;
-      g.target = goals.get(route.length ? route[0] : g.next)!;
-      g.route = route;
-      g.state = 'walking';
+    for (const candidates of attempts) if (this.goToAny(g, candidates, true)) return true;
+    return false;
+  }
+
+  /**
+   * Sends the guest to the nearest reachable building of these; false if none can be reached. `mayGetLost`: a guest
+   * without a map may lose the way to a far goal and wander instead (still true: they set off).
+   */
+  private goToAny(g: Guest, candidates: Building[], mayGetLost = false): boolean {
+    const goals = new Map<number, number>();
+    for (const b of candidates) for (const c of this.world.accessCells(b)) goals.set(c, b.id);
+    const route = findPath(this.world, g.next, (c) => goals.has(c));
+    if (!route) return false;
+    if (mayGetLost && !g.map && route.length > LOST_FROM && Math.random() < Math.min(LOST_MAX, (route.length - LOST_FROM) * LOST_PER_CELL + 0.1)) {
+      g.lost = rand(...LOST_TIME);
+      this.lastLost = this.time;
+      this.emote(g, 'lost', true);
+      this.wander(g);
       return true;
     }
-    return false;
+    g.target = goals.get(route.length ? route[0] : g.next)!;
+    g.route = route;
+    g.state = 'walking';
+    return true;
   }
 
   /** Does the guest want to ride this? Tested, intensity within taste, not too sickening when already queasy. */

@@ -1,3 +1,4 @@
+import { advance, isUnlocked, monthlyCost, newResearch, RESEARCH, type Funding, type ResearchState } from './research';
 import { BUILDING_BY_ID, footprint, rotateCell, type BuildingDef, type Rotation } from './buildings';
 import { NEW_RELIABILITY } from './maintenance';
 import {
@@ -89,7 +90,7 @@ export interface Building {
   downtime: number;
 }
 
-export type PlaceError = 'outOfBounds' | 'occupied' | 'noMoney';
+export type PlaceError = 'outOfBounds' | 'occupied' | 'noMoney' | 'locked';
 
 export interface SaveData {
   v: number;
@@ -114,6 +115,8 @@ export interface SaveData {
   /** Park rating and its history (one value per game day). */
   pr?: number;
   rh?: number[];
+  /** Research: funding level, points into the current item, items done. Older saves: everything researched. */
+  rs?: { f: number; p: number; d: number };
 }
 
 /** Rides are entered through a queue line, like in tycoon games; shops and toilets straight from a path. */
@@ -122,8 +125,8 @@ export function needsQueue(def: BuildingDef): boolean {
 }
 
 /** Workers the player hires (walk the park on their own), as opposed to the fixed workers at each building. */
-export type StaffKind = 'janitor' | 'mechanic';
-export const STAFF_KINDS: StaffKind[] = ['janitor', 'mechanic'];
+export type StaffKind = 'janitor' | 'mechanic' | 'entertainer';
+export const STAFF_KINDS: StaffKind[] = ['janitor', 'mechanic', 'entertainer'];
 
 /** Guests notice decor this many cells away from the path they walk on. */
 const SCENERY_REACH = 2;
@@ -171,7 +174,12 @@ export class World {
   /** Bumped whenever litter, vomit, bins or benches change (the view redraws them). */
   dirtVersion = 0;
   /** Hired staff by kind; each is paid STAFF_WAGE a month. */
-  hired: Record<StaffKind, number> = { janitor: 0, mechanic: 0 };
+  hired: Record<StaffKind, number> = { janitor: 0, mechanic: 0, entertainer: 0 };
+
+  /** What has been researched and how research is funded (research.ts). */
+  research: ResearchState = newResearch();
+  /** Ids researched since the UI last looked (it shows a toast for each). */
+  readonly researched: string[] = [];
 
   /** Park rating 0..999 (see parkRating.ts), updated by the simulation; one value per game day, oldest first. */
   parkRating = 0;
@@ -234,7 +242,8 @@ export class World {
   /** Pays an expense (a negative amount is a refund, e.g. demolition). Money may go below zero. */
   spend(kind: ExpenseKind, amount: number): void {
     this.money -= amount;
-    this.report.expense[kind] += amount;
+    // Reports from older saves may lack newer kinds (research).
+    this.report.expense[kind] = (this.report.expense[kind] ?? 0) + amount;
   }
 
   /** Ticket or sale money from a building. */
@@ -259,13 +268,16 @@ export class World {
       }
       // Lamps on paths pay for electricity.
       let upkeep = this.lampCount * LAMP_UPKEEP;
-      let staff = STAFF_KINDS.reduce((s, k) => s + this.hired[k], 0);
-      for (const b of this.buildings.values()) {
-        upkeep += b.def.upkeep;
-        staff += b.def.staff;
-      }
+      const staff = STAFF_KINDS.reduce((s, k) => s + this.hired[k], 0);
+      // Operators and vendors at buildings are part of the building's running cost (its upkeep), as in tycoon
+      // games; only hired staff get wages.
+      for (const b of this.buildings.values()) upkeep += b.def.upkeep;
       this.spend('upkeep', Math.round(upkeep / DAYS_PER_MONTH));
       this.spend('wages', Math.round((staff * STAFF_WAGE) / DAYS_PER_MONTH));
+      // Research is paid for day by day and moves on a day's worth.
+      const cost = monthlyCost(this.research);
+      if (cost) this.spend('research', Math.round(cost / DAYS_PER_MONTH));
+      this.researched.push(...advance(this.research, 1 / DAYS_PER_MONTH));
     }
   }
 
@@ -490,6 +502,7 @@ export class World {
         if (this.cells[i] !== EMPTY && !(moving && this.owner[i] === moving.id)) return 'occupied';
       }
     }
+    if (!moving && !isUnlocked(this.research, def.id)) return 'locked';
     if (!moving && this.money < def.cost) return 'noMoney';
     return null;
   }
@@ -678,6 +691,39 @@ export class World {
    * Path cells where guests join the line: the one path cell at the far end of the queue (see queueJoin); shops and
    * facilities may also be entered straight from a path. A ride needs a queue line (at least one tile) at its entrance.
    */
+  private reach = new Uint8Array(GRID_SIZE * GRID_SIZE);
+  private reachVersion = -1;
+
+  /** Path cells guests can walk to from the park gate (1 = reachable); rebuilt when the park changes. */
+  private gateReach(): Uint8Array {
+    if (this.reachVersion === this.version) return this.reach;
+    this.reachVersion = this.version;
+    this.reach.fill(0);
+    const stack = [this.entrance];
+    this.reach[this.entrance] = 1;
+    while (stack.length) {
+      const c = stack.pop()!;
+      for (const n of this.neighbors(c)) {
+        if (this.reach[n] || this.cells[n] !== PATH) continue;
+        this.reach[n] = 1;
+        stack.push(n);
+      }
+    }
+    return this.reach;
+  }
+
+  /**
+   * Guests can get to the building from the gate and back: its entrance (queue) joins a path that leads to the gate,
+   * and a ride's exit opens onto such a path. Decor has no entrance and counts as connected.
+   */
+  connected(b: Building): boolean {
+    if (!b.def.entrance) return true;
+    const reach = this.gateReach();
+    if (!this.joinCells(b).some((c) => reach[c])) return false;
+    const e = this.exitAt(b.def, b.x, b.y, b.rot);
+    return !e || (this.inBounds(e.x, e.y) && reach[this.idx(e.x, e.y)] === 1);
+  }
+
   private joinCells(b: Building): number[] {
     const chain = this.queueChain(b);
     if (!chain.length) return [];
@@ -773,6 +819,7 @@ export class World {
       reports: this.reports,
       pr: this.parkRating,
       rh: this.ratingHistory,
+      rs: { f: this.research.funding, p: Math.round(this.research.points * 1000) / 1000, d: this.research.done },
     };
   }
 
@@ -787,6 +834,10 @@ export class World {
     this.reports = data.reports?.length ? data.reports : [emptyReport(this.month)];
     this.parkRating = data.pr ?? 0;
     this.ratingHistory = (data.rh ?? []).slice(-RATING_HISTORY);
+    // Parks saved before research existed keep everything they could build.
+    this.research = data.rs
+      ? { funding: Math.max(0, Math.min(3, data.rs.f | 0)) as Funding, points: data.rs.p || 0, done: Math.max(0, Math.min(RESEARCH.length, data.rs.d | 0)) }
+      : { ...newResearch(), done: RESEARCH.length };
     for (const i of data.paths) if (i >= 0 && i < this.cells.length) this.cells[i] = PATH;
     for (const i of data.q ?? []) if (i >= 0 && i < this.cells.length) this.cells[i] = QUEUE;
     const onPath = (i: number) => i >= 0 && i < this.cells.length && this.cells[i] === PATH;

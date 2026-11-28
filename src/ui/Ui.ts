@@ -1,3 +1,4 @@
+import { current as currentResearch, FUNDING_COST, isUnlocked, monthsLeft, progress as researchProgress, type Funding } from '../game/research';
 import { BUILDING_BY_ID, BUILDINGS, footprint, MENU, NEEDS, type BuildingDef, type MenuId, type Rotation } from '../game/buildings';
 import { BENCH_COST, BIN_COST, LAMP_COST, PATH_COST, QUEUE_COST } from '../game/config';
 import { DARK, darkness, dayPart } from '../game/daynight';
@@ -37,7 +38,7 @@ const NEED_ICONS: Record<string, string> = { fun: '🎢', hunger: '🍔', thirst
 /** Notice kinds; each has help texts `help.<id>.why` / `help.<id>.do` (steps separated by \n). */
 type NoticeId =
   | 'start' | 'fun' | 'hunger' | 'thirst' | 'bladder' | 'rest' | 'price' | 'noRideForMe' | 'sick' | 'queueFull' | 'dirty' | 'fee'
-  | 'broken' | 'brokenQueue' | 'needQueue' | 'lowRating' | 'dark';
+  | 'broken' | 'brokenQueue' | 'needQueue' | 'lowRating' | 'dark' | 'lost' | 'noCash' | 'cutOff';
 type Notice = [NoticeId, string, string];
 
 const MENU_ICONS: Record<MenuId, string> = { paths: '🛤️', rides: '🎠', food: '🍔', facilities: '🚻', decor: '🌳' };
@@ -62,6 +63,8 @@ export class Ui {
   tool: Tool = 'pan';
   /** Rotation for the next building placed with the build tool. */
   placeRot: Rotation = 0;
+  /** The player turned the building being placed (⟳ / R): don't auto-turn it towards the paths any more. */
+  manualRot = false;
 
   private readonly commands = new Set<(cmd: Command, b?: Building) => void>();
   private readonly moveCtrl: HTMLElement;
@@ -221,6 +224,7 @@ export class Ui {
 
   /** Turns the building about to be placed by 90°. */
   rotatePlacement(): void {
+    this.manualRot = true;
     this.placeRot = ((this.placeRot + 1) % 4) as Rotation;
     this.emit('rotatePlacement');
   }
@@ -258,6 +262,7 @@ export class Ui {
   }
 
   setTool(tool: Tool): void {
+    if (tool !== this.tool) this.manualRot = false;
     this.tool = tool;
     for (const [id, b] of this.toolButtons) b.classList.toggle('active', id === tool);
     for (const [id, c] of this.cards) c.classList.toggle('active', id === tool);
@@ -380,7 +385,10 @@ export class Ui {
           : [b?.def.icon ?? '🏠', t('guest.status.inside').replace('{b}', at)];
       case 'sitting':
         return ['🪑', t('guest.status.sitting')];
+      case 'dancing':
+        return ['💃', t('guest.status.dancing')];
       default:
+        if (g.lost > 0) return ['😵‍💫', t('guest.status.lost')];
         if (g.bench >= 0) return ['🚶', t('guest.status.toBench')];
         return ['🚶', at ? t('guest.status.walkingTo').replace('{b}', at) : t('guest.status.walking')];
     }
@@ -418,6 +426,8 @@ export class Ui {
     bar(`🤢 ${t('guest.need.nausea')}`, g.nausea, false);
     row(t('money'), this.price(Math.floor(g.money)));
     row(t('guest.spent'), this.price(g.spent));
+    const items = [g.balloon ? `🎈 ${t('guest.item.balloon')}` : '', g.map ? `🗺️ ${t('guest.item.map')}` : ''].filter(Boolean);
+    row(t('guest.items'), items.length ? items.join(', ') : '—');
     row(t('guest.time'), `${Math.floor(g.age / DAY_SECONDS)} ${t('guest.days')}`);
     row(t('guest.likes'), t(g.thrill < 3 ? 'guest.likes.gentle' : g.thrill < 6 ? 'guest.likes.medium' : 'guest.likes.thrill'));
     if (g.visited.length) row(t('guest.visited'), [...new Set([...g.visited].reverse())].slice(0, 4).map((id) => this.buildingName(id)).join(', '));
@@ -625,6 +635,25 @@ export class Ui {
     const stepper = el('span', 'stepper');
     stepper.append(minus, feeValue, plus);
     opts.append(optRow(t('fin.fee'), t('fin.feeHint'), stepper));
+
+    // Research: funding level stepper; the hint says what is being researched and how far along it is.
+    const resValue = el('b');
+    this.finCells.set('research', resValue);
+    const resHint = el('span');
+    this.finCells.set('researchHint', resHint);
+    const rMinus = el('button', 'step', '−');
+    const rPlus = el('button', 'step', '+');
+    const setFunding = (v: number) => {
+      this.world.research.funding = Math.max(0, Math.min(3, v)) as Funding;
+      this.refreshFinance();
+    };
+    rMinus.addEventListener('click', () => setFunding(this.world.research.funding - 1));
+    rPlus.addEventListener('click', () => setFunding(this.world.research.funding + 1));
+    const rStepper = el('span', 'stepper');
+    rStepper.append(rMinus, resValue, rPlus);
+    const resRow = optRow(t('fin.research'), '', rStepper);
+    resRow.querySelector('.opt-hint')!.append(resHint);
+    opts.append(resRow);
     f.append(opts);
     return f;
   }
@@ -652,6 +681,19 @@ export class Ui {
     (this.finCells.get('repay') as HTMLButtonElement).disabled = this.world.loan < LOAN_STEP || this.world.money < LOAN_STEP;
     (this.finCells.get('borrow') as HTMLButtonElement).disabled = this.world.loan + LOAN_STEP > MAX_LOAN;
     this.finCells.get('fee')!.textContent = this.world.entranceFee ? this.price(this.world.entranceFee) : t('free');
+    const r = this.world.research;
+    const cur = currentResearch(r);
+    this.finCells.get('research')!.textContent = t(`fin.funding.${r.funding}`);
+    const hint = this.finCells.get('researchHint')!;
+    if (!cur) hint.textContent = t('fin.researchDone');
+    else {
+      const left = monthsLeft(r);
+      hint.textContent = t('fin.researchNow')
+        .replace('{b}', t(`b.${cur.id}`))
+        .replace('{p}', String(Math.floor(researchProgress(r) * 100)))
+        .replace('{c}', this.price(FUNDING_COST[r.funding]))
+        .replace('{m}', Number.isFinite(left) ? String(Math.ceil(left)) : '∞');
+    }
   }
 
   private hudItem(parent: HTMLElement, icon: string, title: string): HTMLElement {
@@ -753,9 +795,22 @@ export class Ui {
   private card(d: BuildingDef): HTMLButtonElement {
     const c = el('button', 'card');
     c.classList.toggle('active', this.tool === d.id);
+    if (!isUnlocked(this.world.research, d.id)) {
+      // Not researched yet: shown so the player knows what's coming, but can't be built.
+      const next = currentResearch(this.world.research)?.id === d.id;
+      c.classList.add('locked');
+      c.append(el('span', 'icon', d.icon), el('span', 'name', t(`b.${d.id}`)));
+      const meta = el('span', 'meta');
+      meta.append(el('span', 'cost', this.price(d.cost)), el('span', 'size', next ? t('fin.research.next') : t('fin.research.locked')));
+      c.append(meta);
+      c.addEventListener('click', () => this.toast(`🔬 ${t(next ? 'fin.research.nextToast' : 'fin.research.lockedToast')}`));
+      return c;
+    }
     c.append(el('span', 'icon', d.icon), el('span', 'name', t(`b.${d.id}`)));
     const meta = el('span', 'meta');
     meta.append(el('span', 'cost', this.price(d.cost)), el('span', 'size', `${d.w}×${d.h}`));
+    // Running cost a month: what the building takes from the budget even with no guests.
+    if (d.upkeep) meta.append(el('span', 'upkeep', `−${this.price(d.upkeep)}${t('perMonth')}`));
     c.append(meta);
     c.addEventListener('click', () => {
       this.setTool(d.id);
@@ -807,6 +862,10 @@ export class Ui {
   // ---------- periodic refresh ----------
 
   private refresh(): void {
+    // Newly researched buildings: a toast each, and the open build menu shows them unlocked.
+    const done = this.world.researched.splice(0);
+    for (const id of done) this.toast(`🔬 ${t(`b.${id}`)}: ${t('toast.researched')}`);
+    if (done.length && this.openMenu) this.renderMenu(this.openMenu);
     this.money.textContent = this.fmt.format(this.world.money);
     this.money.parentElement!.classList.toggle('negative', this.world.money < 0);
     const m = this.world.month + FIRST_MONTH;
@@ -858,6 +917,9 @@ export class Ui {
     else if ([...this.world.buildings.values()].some((b) => needsQueue(b.def) && !this.world.hasEntrance(b))) {
       notes.push(['needQueue', '🚧', t('warn.needQueue')]);
     }
+    // Buildings guests can't reach from the gate still cost upkeep every month.
+    const cut = [...this.world.buildings.values()].filter((b) => this.world.hasEntrance(b) && !this.world.connected(b)).length;
+    if (cut) notes.push(['cutOff', '🛤️', t('warn.cutOff').replace('{n}', String(cut))]);
     this.renderNotices(notes);
 
     if (this.shown) {
@@ -959,8 +1021,14 @@ export class Ui {
         return [...show(rides.find((b) => b.phase === 'broken')), staff];
       case 'needQueue':
         return [...show(rides.find((b) => !this.world.hasEntrance(b))), queue];
+      case 'cutOff':
+        return [...show(all.find((b) => this.world.hasEntrance(b) && !this.world.connected(b))), tool('path', '🟫', t('tool.path'))];
       case 'dark':
         return [menu('paths'), { icon: '💡', label: t('b.lamp'), run: () => this.setTool('light') }];
+      case 'lost':
+        return [{ icon: 'ℹ️', label: t('b.info'), run: () => this.setTool('info') }];
+      case 'noCash':
+        return [{ icon: '🏧', label: t('b.atm'), run: () => this.setTool('atm') }];
       case 'lowRating':
         return [{ icon: '⭐', label: t('park'), run: () => this.toggleParkWindow() }];
     }
@@ -1046,15 +1114,14 @@ export class Ui {
         row(t('panel.inspected'), `${Math.floor((this.world.time - b.inspected) / DAY_SECONDS)} ${t('daysAgo')}`);
         if (b.breakdowns) row(t('panel.breakdowns'), this.fmt.format(b.breakdowns));
       }
-      const upkeep = d.upkeep + d.staff * STAFF_WAGE;
-      row(t('panel.upkeep'), `${this.price(upkeep)}${t('perMonth')}`);
+      row(t('panel.upkeep'), `${this.price(d.upkeep)}${t('perMonth')}`);
       if (b.refusals) row(t('panel.refusals'), this.fmt.format(b.refusals));
       row(t('panel.visits'), this.fmt.format(b.visits));
       row(t('panel.revenue'), this.price(b.revenue));
     }
     if (d.entrance && !this.world.hasEntrance(b)) {
       this.panel.append(el('div', 'ctx-warn', `⚠️ ${t(needsQueue(d) ? 'warn.needQueue' : 'warn.noEntrance')}`));
-    }
+    } else if (!this.world.connected(b)) this.panel.append(el('div', 'ctx-warn', `⚠️ ${t('warn.cutOffOne')}`));
     if (b.phase === 'broken') this.panel.append(el('div', 'ctx-warn', `🔧 ${t('warn.rideBroken')}`));
     if (d.exit && !this.world.hasExit(b)) this.panel.append(el('div', 'ctx-warn', `⚠️ ${t('warn.noExit')}`));
     const actions = el('div', 'ctx-actions');
@@ -1080,6 +1147,7 @@ const EMOTE_ICONS: Record<Emote, string> = {
   thrilled: '🤩', happy: '😊', bored: '🥱', scared: '😱', queasy: '🥴', sick: '🤮', yum: '😋', relief: '😌',
   expensive: '💸', waitTooLong: '⌛', lineFull: '😤', broken: '🔧', dirty: '🗑️', hungry: '🍔', thirsty: '🥤', toilet: '🚻',
   nothingToDo: '😐', leaving: '😞', scenery: '😍', tired: '😩', dark: '😨', picky: '🤷',
+  lost: '😵‍💫', noCash: '💳', balloonGone: '🎈',
 };
 
 /**
@@ -1089,13 +1157,13 @@ const EMOTE_ICONS: Record<Emote, string> = {
 const COMPLAINTS: [NoticeId, Emote][] = [
   ['fun', 'nothingToDo'], ['hunger', 'hungry'], ['thirst', 'thirsty'], ['bladder', 'toilet'], ['rest', 'tired'],
   ['price', 'expensive'], ['noRideForMe', 'picky'], ['sick', 'sick'], ['queueFull', 'lineFull'], ['dirty', 'dirty'],
-  ['brokenQueue', 'broken'], ['dark', 'dark'],
+  ['brokenQueue', 'broken'], ['dark', 'dark'], ['lost', 'lost'], ['noCash', 'noCash'],
 ];
 const COMPLAINT_WINDOW = 30;
 const COMPLAINT_SHARE = 0.06;
 const COMPLAINT_MIN_GUESTS = 3;
 const NOTICE_ICONS: Partial<Record<NoticeId, string>> = {
-  price: '💸', noRideForMe: '🤷', sick: '🤢', queueFull: '🚧', dirty: '🗑️', brokenQueue: '😤', dark: '🌙',
+  price: '💸', noRideForMe: '🤷', sick: '🤢', queueFull: '🚧', dirty: '🗑️', brokenQueue: '😤', dark: '🌙', lost: '🗺️', noCash: '🏧',
 };
 
 /** Below this park rating the HUD shows it in red and a notice explains what to do. */
