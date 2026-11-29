@@ -17,6 +17,8 @@ document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && ['Equal', 'Minus', 'NumpadAdd', 'NumpadSubtract', 'Digit0', 'Numpad0'].includes(e.code)) e.preventDefault();
 });
 document.addEventListener('touchmove', (e) => e.touches.length > 1 && e.preventDefault(), { passive: false });
+// Double tap never zooms the page (iPhone); the CSS `touch-action` on the UI does the main job, this is a backup.
+document.addEventListener('dblclick', (e) => e.preventDefault(), { passive: false });
 
 loadFonts();
 const platform = new LocalPlatform();
@@ -48,16 +50,28 @@ const view = new ParkView(document.getElementById('game')!, world, sim);
 // After "Reset all" nothing may save again, or the reload would bring the old park back.
 let resetting = false;
 const save = () => (resetting ? Promise.resolve() : platform.save(JSON.stringify({ ...world.serialize(), sim: sim.serialize() })));
-const ui = new Ui(document.getElementById('ui')!, world, sim, view.rig, async () => {
-  resetting = true;
-  await platform.save('');
-  location.reload();
-});
+const ui = new Ui(
+  document.getElementById('ui')!,
+  world,
+  sim,
+  view.rig,
+  async () => {
+    resetting = true;
+    await platform.save('');
+    location.reload();
+  },
+  platform.fullscreen,
+);
 const input = new InputController(view, world, ui);
 ui.onGuestSelection((id, follow, firstPerson) => {
   view.selectedGuest = id;
   view.followGuest = follow;
   view.setFirstPerson(firstPerson ? id : null);
+});
+ui.onZonesView((zones) => view.setZones(zones));
+ui.onWorkerSelection((id, follow) => {
+  view.selectedWorker = id;
+  if (id !== null) view.followGuest = follow;
 });
 // The guest whose eyes we look through left the park: back to the normal view.
 view.onFirstPersonEnd = () => ui.endFirstPerson();

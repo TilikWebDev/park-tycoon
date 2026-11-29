@@ -96,6 +96,8 @@ export interface Building {
   breakdown: Breakdown;
   /** This session stops with an emergency at this share of it; -1 = no stop planned. */
   stopAt: number;
+  /** Refurbishing is paid for: done as soon as nobody is on the ride (Simulation `updateRide`). */
+  refurbish: boolean;
 }
 
 export type Breakdown = '' | 'stop' | 'worn';
@@ -110,6 +112,8 @@ export type PlaceError = 'outOfBounds' | 'occupied' | 'noMoney' | 'locked';
  * the tile it stands at, which way a bench faces). Any non-zero value still means "there is one here".
  */
 export type PathItem = 'bin' | 'lamp' | 'bench';
+/** Bits of World `broken` per path item kind. */
+export const ITEM_BIT: Record<PathItem, number> = { bin: 1, lamp: 2, bench: 4 };
 export const PATH_ITEMS: PathItem[] = ['bin', 'lamp', 'bench'];
 
 /** An offset from a cell center turned by `turn` quarter turns (+x towards +z per turn), as the views draw it. */
@@ -150,6 +154,9 @@ export interface SaveData {
   /** Park rating and its history (one value per game day). */
   pr?: number;
   rh?: number[];
+  /** v9: park value and its history (one value per game day). */
+  pv?: number;
+  vh?: number[];
   /**
    * Research: funding level, points into the current item; v4+: researched ids `ids`, current item `c`, checked
    * categories `cat`. v3 had `d` — how many items of RESEARCH were done, in order. No `rs`: everything researched.
@@ -157,6 +164,11 @@ export interface SaveData {
   rs?: { f: number; p: number; d?: number; ids?: string[]; c?: string | null; cat?: string[] };
   /** Weather: kind and game days left in the spell. */
   wx?: { k: Weather; d: number };
+  /** v11: path items smashed by vandals: [cell, ITEM_BIT mask]. */
+  bk?: [number, number][];
+  /** v10: work zones [id, color, cells, staff by kind] and the next zone id. */
+  zn?: { i: number; c: number; cells: number[]; s: Partial<Record<StaffKind, number>> }[];
+  zi?: number;
   /** v8: thought bubbles setting (World `bubbles`). */
   bb?: Bubbles;
   /** v7: path tiles with a surface other than cobblestones: [cell, surface]. */
@@ -184,6 +196,8 @@ export interface BuildingLive {
   iv?: number;
   bk?: Breakdown;
   sa?: number;
+  /** v11: refurbishing paid for and waiting. */
+  rb?: 1;
 }
 const RIDE_PHASES: RidePhase[] = ['testing', 'loading', 'running', 'unloading', 'broken'];
 
@@ -193,8 +207,22 @@ export function needsQueue(def: BuildingDef): boolean {
 }
 
 /** Workers the player hires (walk the park on their own), as opposed to the fixed workers at each building. */
-export type StaffKind = 'janitor' | 'mechanic' | 'entertainer';
-export const STAFF_KINDS: StaffKind[] = ['janitor', 'mechanic', 'entertainer'];
+export type StaffKind = 'janitor' | 'mechanic' | 'entertainer' | 'guard';
+export const STAFF_KINDS: StaffKind[] = ['janitor', 'mechanic', 'guard', 'entertainer'];
+
+/**
+ * Work zone (Planet Coaster style staff zones): an area the player paints on the map, with staff hired into it.
+ * Its workers keep to it — janitors clean, mechanics inspect and fix only there. Staff without a zone work
+ * anywhere and share the park among themselves. `cells` is replaced on every change, never edited in place.
+ */
+export interface WorkZone {
+  id: number;
+  /** Index in ZONE_COLORS. */
+  color: number;
+  cells: number[];
+  staff: Record<StaffKind, number>;
+}
+export const ZONE_COLORS = [0x4f9fe0, 0xe0884f, 0x7bc46a, 0xc46ab8, 0xe0c64f, 0x4fc4b8];
 
 /** Guests notice decor this many cells away from the path they walk on. */
 const SCENERY_REACH = 2;
@@ -237,6 +265,11 @@ export class World {
   /** 1 = a lamp stands on this path cell (at its far corner). */
   readonly lamps = new Uint8Array(GRID_SIZE * GRID_SIZE);
   lampCount = 0;
+  /**
+   * Path items smashed by vandals, per cell: a bit per kind (ITEM_BIT). A broken bench seats nobody, a broken lamp
+   * gives no light, a broken bin takes no rubbish; a janitor repairs them (like sweeping, only longer).
+   */
+  readonly broken = new Uint8Array(GRID_SIZE * GRID_SIZE);
   /** Surface of each path cell (`PathSurface`; 0 elsewhere). */
   readonly surface = new Uint8Array(GRID_SIZE * GRID_SIZE);
   /** Taken seats per bench as a bit mask (bit k = seat k), not saved: guests stand up on load. */
@@ -244,7 +277,57 @@ export class World {
   /** Bumped whenever litter, vomit, bins or benches change (the view redraws them). */
   dirtVersion = 0;
   /** Hired staff by kind; each is paid STAFF_WAGE a month. */
-  hired: Record<StaffKind, number> = { janitor: 0, mechanic: 0, entertainer: 0 };
+  /** Staff working the whole park (no zone), by kind. */
+  hired: Record<StaffKind, number> = { janitor: 0, mechanic: 0, entertainer: 0, guard: 0 };
+  /** Work zones and the staff hired into each. */
+  zones: WorkZone[] = [];
+  private nextZoneId = 1;
+
+  /** All staff of a kind: the whole park's plus every zone's. */
+  staffCount(kind: StaffKind): number {
+    return this.zones.reduce((n, z) => n + z.staff[kind], this.hired[kind]);
+  }
+
+  /** A new, empty zone in the next free color. */
+  addZone(): WorkZone {
+    const used = new Set(this.zones.map((z) => z.color));
+    const color = ZONE_COLORS.findIndex((_, i) => !used.has(i));
+    const z: WorkZone = { id: this.nextZoneId++, color: color >= 0 ? color : this.zones.length % ZONE_COLORS.length, cells: [], staff: { janitor: 0, mechanic: 0, entertainer: 0, guard: 0 } };
+    this.zones.push(z);
+    return z;
+  }
+
+  /** Removes a zone; its staff stay hired and work the whole park. */
+  /** Working areas of zones, per cells array (zones replace the array on change, so the area is rebuilt then). */
+  private readonly zoneAreas = new WeakMap<number[], Set<number>>();
+
+  /**
+   * Where a zone's staff work: the painted cells and the cells touching them, so a path running along a zone painted
+   * around a ride belongs to it (painting the ride and not the path left the staff without anywhere to work).
+   */
+  zoneArea(z: WorkZone): Set<number> {
+    let area = this.zoneAreas.get(z.cells);
+    if (!area) {
+      area = new Set(z.cells);
+      for (const c of z.cells) for (const n of this.neighbors(c)) area.add(n);
+      this.zoneAreas.set(z.cells, area);
+    }
+    return area;
+  }
+
+  /** Path cells in a zone's working area (0 — its staff have nowhere to work). */
+  zonePaths(z: WorkZone): number {
+    let n = 0;
+    for (const c of this.zoneArea(z)) if (this.cells[c] === PATH) n++;
+    return n;
+  }
+
+  removeZone(id: number): void {
+    const z = this.zones.find((o) => o.id === id);
+    if (!z) return;
+    for (const k of STAFF_KINDS) this.hired[k] += z.staff[k];
+    this.zones = this.zones.filter((o) => o !== z);
+  }
   /**
    * Thought bubbles over guests' heads (a setting): only the important ones (complaints that need the player), all,
    * or none. In RCT1/2 thoughts were only in the guest window; every thought is still kept there either way.
@@ -265,6 +348,9 @@ export class World {
   /** Park rating 0..999 (see parkRating.ts), updated by the simulation; one value per game day, oldest first. */
   parkRating = 0;
   ratingHistory: number[] = [];
+  /** Park value in coins (see parkValue.ts), updated with the rating; history: one value per game day. */
+  parkValue = 0;
+  valueHistory: number[] = [];
 
   /** Bumped on every change of cells or buildings (for caches such as ride ratings). */
   version = 0;
@@ -354,7 +440,7 @@ export class World {
       }
       // Lamps on paths pay for electricity.
       let upkeep = this.lampCount * LAMP_UPKEEP;
-      const staff = STAFF_KINDS.reduce((s, k) => s + this.hired[k], 0);
+      const staff = STAFF_KINDS.reduce((s, k) => s + this.staffCount(k), 0);
       // Operators and vendors at buildings are part of the building's running cost (its upkeep), as in tycoon
       // games; only hired staff get wages.
       for (const b of this.buildings.values()) upkeep += b.def.upkeep;
@@ -414,7 +500,7 @@ export class World {
 
   /** A bin on this cell or next to it that still has room, or -1. */
   binNear(i: number): number {
-    for (const c of [i, ...this.neighbors(i)]) if (this.bins[c] && this.binFill[c] < BIN_CAPACITY) return c;
+    for (const c of [i, ...this.neighbors(i)]) if (this.bins[c] && !this.isBroken('bin', c) && this.binFill[c] < BIN_CAPACITY) return c;
     return -1;
   }
 
@@ -430,11 +516,12 @@ export class World {
 
   /** Something for a cleaner here: litter, vomit, or a bin more than half full. */
   needsCleaning(i: number): boolean {
-    return this.litter[i] > 0 || this.vomit[i] > 0 || (this.bins[i] > 0 && this.binFill[i] >= BIN_CAPACITY / 2);
+    return this.litter[i] > 0 || this.vomit[i] > 0 || (this.bins[i] > 0 && this.binFill[i] >= BIN_CAPACITY / 2) || this.hasBroken(i);
   }
 
-  /** Sweeps the cell and empties its bin. */
+  /** Sweeps the cell, empties its bin and repairs what vandals smashed there. */
   clean(i: number): void {
+    this.broken[i] = 0;
     this.litter[i] = 0;
     this.vomit[i] = 0;
     this.binFill[i] = 0;
@@ -480,6 +567,51 @@ export class World {
   // ---------- moving path tiles and the things on them (free, like moving buildings) ----------
 
   /** What is on a path cell, in the order a long press picks it up (the same order demolishing takes them). */
+  /** Whether the item of this kind on the cell is smashed. */
+  isBroken(kind: PathItem, i: number): boolean {
+    return (this.broken[i] & ITEM_BIT[kind]) !== 0;
+  }
+
+  /** A vandal smashes the item (guests on a smashed bench get up). */
+  breakItem(kind: PathItem, i: number): void {
+    if (!this.itemArray(kind)[i]) return;
+    this.broken[i] |= ITEM_BIT[kind];
+    if (kind === 'bench') this.benchSeats[i] = 0;
+    this.dirtVersion++;
+  }
+
+  /**
+   * Refurbishing a ride: as good as demolishing it and building it anew — so it costs the same: the build cost less
+   * what demolishing would give back.
+   */
+  refurbishCost(b: Building): number {
+    return b.def.cost - Math.floor(b.def.cost * REFUND_RATE);
+  }
+
+  /** Pays for refurbishing; the ride is renewed once nobody is on it. */
+  orderRefurbish(b: Building): 'noMoney' | null {
+    if (b.refurbish || b.def.category !== 'ride') return null;
+    const cost = this.refurbishCost(b);
+    if (this.money < cost) return 'noMoney';
+    this.spend('construction', cost);
+    b.refurbish = true;
+    return null;
+  }
+
+  /** Smashed items in the park (for the staff window and warnings). */
+  brokenCount(): number {
+    let n = 0;
+    for (let i = 0; i < this.broken.length; i++) {
+      for (const kind of PATH_ITEMS) if (this.broken[i] & ITEM_BIT[kind] && this.itemArray(kind)[i]) n++;
+    }
+    return n;
+  }
+
+  /** The cell has a smashed item that is still there (vandals' work for a janitor to repair). */
+  hasBroken(i: number): boolean {
+    return this.broken[i] !== 0 && PATH_ITEMS.some((k) => this.broken[i] & ITEM_BIT[k] && this.itemArray(k)[i]);
+  }
+
   itemAt(i: number): PathItem | null {
     return this.bins[i] ? 'bin' : this.lamps[i] ? 'lamp' : this.benches[i] ? 'bench' : null;
   }
@@ -499,6 +631,10 @@ export class World {
     if (from === to || !arr[from] || !this.canPutItem(kind, to)) return false;
     // Keeps its turn.
     [arr[to], arr[from]] = [arr[from], 0];
+    // A smashed item stays smashed where it is carried to.
+    const bit = this.broken[from] & ITEM_BIT[kind];
+    this.broken[from] &= ~bit;
+    this.broken[to] |= bit;
     if (kind === 'bin') [this.binFill[to], this.binFill[from]] = [this.binFill[from], 0];
     if (kind === 'bench') this.benchSeats[from] = this.benchSeats[to] = 0;
     this.dirtVersion++;
@@ -527,6 +663,7 @@ export class World {
     const arr = this.itemArray(kind);
     if (!arr[i]) return false;
     arr[i] = 0;
+    this.broken[i] &= ~ITEM_BIT[kind];
     if (kind === 'bin') this.binFill[i] = 0;
     if (kind === 'bench') this.benchSeats[i] = 0;
     if (kind === 'lamp') this.lampCount--;
@@ -553,6 +690,7 @@ export class World {
       [arr[to], arr[from]] = [arr[from], 0];
     }
     [this.binFill[to], this.binFill[from]] = [this.binFill[from], 0];
+    [this.broken[to], this.broken[from]] = [this.broken[from], 0];
     this.benchSeats[from] = this.benchSeats[to] = 0;
     this.litter[from] = this.vomit[from] = 0;
     this.dirtVersion++;
@@ -582,7 +720,8 @@ export class World {
         for (let x = Math.max(0, cx - R); x <= Math.min(this.size - 1, cx + R); x++) this.lit[this.idx(x, y)] = 1;
       }
     };
-    for (let i = 0; i < this.lamps.length; i++) if (this.lamps[i]) light(i % this.size, Math.floor(i / this.size));
+    // Smashed lamps give no light.
+    for (let i = 0; i < this.lamps.length; i++) if (this.lamps[i] && !this.isBroken('lamp', i)) light(i % this.size, Math.floor(i / this.size));
     for (const b of this.buildings.values()) if (b.def.id === 'lamp') light(b.x, b.y);
     // Lit-up rides and shops light the paths around them too.
     for (const b of this.buildings.values()) {
@@ -597,7 +736,7 @@ export class World {
 
   /** A free seat index on the bench of this cell, or -1. */
   freeSeat(i: number): number {
-    if (!this.benches[i]) return -1;
+    if (!this.benches[i] || this.isBroken('bench', i)) return -1;
     for (let k = 0; k < BENCH_SEATS; k++) if (!(this.benchSeats[i] & (1 << k))) return k;
     return -1;
   }
@@ -756,6 +895,7 @@ export class World {
       inspectEvery: INSPECT_DEFAULT,
       breakdown: '',
       stopAt: -1,
+      refurbish: false,
     };
     this.fill(b, BUILDING, b.id);
     this.buildings.set(b.id, b);
@@ -773,7 +913,7 @@ export class World {
     }
   }
 
-  /** Removes a path or the building on the cell, refunds part of the cost. */
+  /** Removes a path (full refund) or the item / building on the cell (part of the cost back). */
   bulldoze(x: number, y: number): boolean {
     if (!this.inBounds(x, y)) return false;
     const i = this.idx(x, y);
@@ -781,6 +921,7 @@ export class World {
       // A bin goes first; the path under it stays.
       this.bins[i] = 0;
       this.binFill[i] = 0;
+      this.broken[i] &= ~ITEM_BIT.bin;
       this.dirtVersion++;
       this.spend('construction', -Math.floor(BIN_COST * REFUND_RATE));
       return true;
@@ -789,6 +930,7 @@ export class World {
       // Then a lamp.
       this.lamps[i] = 0;
       this.lampCount--;
+      this.broken[i] &= ~ITEM_BIT.lamp;
       this.dirtVersion++;
       this.spend('construction', -Math.floor(LAMP_COST * REFUND_RATE));
       return true;
@@ -797,6 +939,7 @@ export class World {
       // Then a bench; guests sitting on it get up (Simulation sees the bench gone).
       this.benches[i] = 0;
       this.benchSeats[i] = 0;
+      this.broken[i] &= ~ITEM_BIT.bench;
       this.dirtVersion++;
       this.spend('construction', -Math.floor(BENCH_COST * REFUND_RATE));
       return true;
@@ -809,11 +952,12 @@ export class World {
       const cost = this.cells[i] === QUEUE ? QUEUE_COST : (PATH_COSTS[this.surface[i] as PathSurface] ?? PATH_COSTS[0]);
       this.cells[i] = EMPTY;
       this.surface[i] = 0;
-      this.spend('construction', -Math.floor(cost * REFUND_RATE));
+      // Paths and queues come back at full price (only buildings and path items lose part of it).
+      this.spend('construction', -cost);
       this.changed();
       return true;
     }
-    const b = this.buildings.get(this.owner[i]);
+    const b =this.buildings.get(this.owner[i]);
     if (!b) return false;
     this.fill(b, EMPTY, -1);
     this.buildings.delete(b.id);
@@ -868,10 +1012,19 @@ export class World {
       if (this.cells[cur] === PATH) chain.push(cur);
       else if (this.cells[cur] === QUEUE) {
         chain.push(cur);
+        // Another ride's line touching this one must not take it over: its entrance tile is never stepped on, and
+        // the line goes straight on where it can (two lines side by side stay two lines).
         const seen = new Set(chain);
+        for (const o of this.buildings.values()) {
+          const oe = o !== b ? this.entranceAt(o.def, o.x, o.y, o.rot) : null;
+          if (oe && this.inBounds(oe.x, oe.y)) seen.add(this.idx(oe.x, oe.y));
+        }
+        let dir = 0;
         for (;;) {
-          const next = this.neighbors(cur).find((n) => this.cells[n] === QUEUE && !seen.has(n));
-          if (next === undefined) break;
+          const options = this.neighbors(cur).filter((n) => this.cells[n] === QUEUE && !seen.has(n));
+          if (!options.length) break;
+          const next = options.find((n) => n - cur === dir) ?? options[0];
+          dir = next - cur;
           chain.push(next);
           seen.add(next);
           cur = next;
@@ -1004,7 +1157,7 @@ export class World {
       buildings: [...this.buildings.values()].map((b) => ({ d: b.def.id, x: b.x, y: b.y, r: b.rot, n: b.visits, m: b.revenue, p: b.price, bt: b.built,
         ...(b.def.category === 'ride' ? { rl: Math.round(b.reliability * 10) / 10, ins: b.inspected, bd: b.breakdowns, ...(b.phase === 'broken' ? { brk: 1 as const } : {}) } : {}),
         i: b.id,
-        st: { ph: b.phase, pt: b.phaseTime, q: b.queue, s: b.slots, pd: b.pending, rf: b.refusals, tn: b.turn, tg: b.turnGoal, dt: b.downtime, ok: b.tested, iv: b.inspectEvery, bk: b.breakdown, sa: b.stopAt },
+        st: { ph: b.phase, pt: b.phaseTime, q: b.queue, s: b.slots, pd: b.pending, rf: b.refusals, tn: b.turn, tg: b.turnGoal, dt: b.downtime, ok: b.tested, iv: b.inspectEvery, bk: b.breakdown, sa: b.stopAt, ...(b.refurbish ? { rb: 1 as const } : {}) },
       })),
       t: this.time,
       litter: this.sparse(this.litter),
@@ -1025,6 +1178,8 @@ export class World {
       reports: this.reports,
       pr: this.parkRating,
       rh: this.ratingHistory,
+      pv: this.parkValue,
+      vh: this.valueHistory,
       rs: {
         f: this.research.funding,
         p: Math.round(this.research.points * 1000) / 1000,
@@ -1033,6 +1188,9 @@ export class World {
         cat: [...this.research.categories],
       },
       wx: { k: this.weather.kind, d: this.weather.days },
+      zn: this.zones.map((z) => ({ i: z.id, c: z.color, cells: z.cells, s: z.staff })),
+      bk: [...this.broken.keys()].filter((i) => this.broken[i]).map((i) => [i, this.broken[i]] as [number, number]),
+      zi: this.nextZoneId,
     };
   }
 
@@ -1050,6 +1208,9 @@ export class World {
     this.reports = data.reports?.length ? data.reports : [emptyReport(this.month)];
     this.parkRating = data.pr ?? 0;
     this.ratingHistory = (data.rh ?? []).slice(-RATING_HISTORY);
+    // v1–8 had no park value: the simulation computes it within seconds, the graph starts empty.
+    this.parkValue = data.pv ?? 0;
+    this.valueHistory = (data.vh ?? []).slice(-RATING_HISTORY);
     // Parks saved before research existed keep everything they could build.
     // v3 saves researched in a fixed order: the first `d` items are done, the next one is in progress.
     const rs = data.rs;
@@ -1074,6 +1235,18 @@ export class World {
       if (kind && i >= 0 && i < this.cells.length && this.itemArray(kind)[i]) this.itemArray(kind)[i] = 1 + (turn & 3);
     }
     for (const k of STAFF_KINDS) this.hired[k] = Math.max(0, Math.floor(data.hired?.[k] ?? 0));
+    // v11: smashed items (only where the item still is).
+    for (const [i, mask] of data.bk ?? []) {
+      if (i >= 0 && i < this.cells.length) for (const k of PATH_ITEMS) if (mask & ITEM_BIT[k] && this.itemArray(k)[i]) this.broken[i] |= ITEM_BIT[k];
+    }
+    // v10: work zones (older saves: none, everyone works the whole park).
+    this.zones = (data.zn ?? []).map((z) => ({
+      id: z.i,
+      color: Math.abs(z.c | 0) % ZONE_COLORS.length,
+      cells: (z.cells ?? []).filter((c) => c >= 0 && c < this.cells.length),
+      staff: { janitor: Math.max(0, z.s?.janitor ?? 0), mechanic: Math.max(0, z.s?.mechanic ?? 0), entertainer: Math.max(0, z.s?.entertainer ?? 0), guard: Math.max(0, z.s?.guard ?? 0) },
+    }));
+    this.nextZoneId = Math.max(data.zi ?? 1, ...this.zones.map((z) => z.id + 1));
     for (const s of data.buildings) {
       const def = BUILDING_BY_ID.get(s.d);
       if (!def) continue;
@@ -1114,6 +1287,7 @@ export class World {
         if (b.phase === 'broken' && (st.bk === 'stop' || st.bk === 'worn')) b.breakdown = st.bk;
         else if (b.phase === 'broken') b.breakdown = 'worn';
         if (typeof st.sa === 'number' && b.phase === 'running') b.stopAt = st.sa;
+        b.refurbish = st.rb === 1;
       } else if (b.phase === 'broken') b.breakdown = 'worn';
     }
     this.cells[this.entrance] = PATH;

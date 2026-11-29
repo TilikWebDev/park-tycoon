@@ -6,10 +6,13 @@ import type { Building, World } from './World';
 const SCENERY_RADIUS = 3;
 const SCENERY_PER_ITEM = 0.06;
 const SCENERY_MAX = 0.8;
-/** Rides keep full value for this many months, then lose 2% a month down to 60%. */
+/**
+ * Rides keep full value for this many months, then lose 1.5 % a month down to 70 % (was 2 % down to 60 %: the
+ * first ride of a park spent most of its life at 60 % of its price and never paid back — balance audit).
+ */
 const AGE_GRACE_MONTHS = 6;
-const AGE_LOSS_PER_MONTH = 0.02;
-const AGE_MIN_VALUE = 0.6;
+const AGE_LOSS_PER_MONTH = 0.015;
+const AGE_MIN_VALUE = 0.7;
 /** Fair ticket price of a ride: base + per point of excitement (carousel 5, bumper cars 8, coaster 13). */
 const FAIR_BASE = 2;
 const FAIR_PER_EXCITEMENT = 1.6;

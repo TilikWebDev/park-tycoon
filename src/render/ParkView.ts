@@ -16,8 +16,8 @@ import {
 } from '../game/gate';
 import { REPAIR_TIME } from '../game/maintenance';
 import { DARK, darkness } from '../game/daynight';
-import { BENCH_OFFSET, BENCH_SEAT_Y, type Emote, type Guest, type Simulation } from '../game/Simulation';
-import { BUILDING, PATH, QUEUE, turnOffset, type Building, type World } from '../game/World';
+import { BENCH_OFFSET, BENCH_SEAT_Y, type Emote, type Guest, type Simulation, type Worker } from '../game/Simulation';
+import { BUILDING, PATH, QUEUE, turnOffset, type Building, type PathItem, type World } from '../game/World';
 import { t } from '../i18n';
 import { CameraRig } from './CameraRig';
 import { Crowd } from './Crowd';
@@ -165,12 +165,14 @@ const SIGN_H = 0.55;
 const EMOTE_LIFE = 2;
 const MAX_EMOTES = 30;
 const EMOTE_ICON: Record<Emote, string> = {
+  angry: '😠', vandalism: '🏚️', calmed: '😌',
   thrilled: '🤩', happy: '😊', bored: '🥱', scared: '😱', queasy: '🥴', sick: '🤮', yum: '😋', relief: '😌',
   expensive: '💸', waitTooLong: '⌛', lineFull: '😤', broken: '🔧', dirty: '🗑️', hungry: '🍔', thirsty: '🥤', toilet: '🚻',
   nothingToDo: '😐', leaving: '😞', scenery: '😍', tired: '😩', dark: '😨', picky: '🤷',
   lost: '😵‍💫', noCash: '💳', balloonGone: '🎈', wet: '🌧️',
 };
 const EMOTE_MOOD: Record<Emote, 'good' | 'bad' | 'meh'> = {
+  angry: 'bad', vandalism: 'meh', calmed: 'good',
   thrilled: 'good', happy: 'good', yum: 'good', relief: 'good', scenery: 'good',
   bored: 'meh', tired: 'meh', dark: 'meh', picky: 'meh', hungry: 'meh', thirsty: 'meh', toilet: 'meh', nothingToDo: 'meh', queasy: 'meh',
   lost: 'bad', noCash: 'bad', balloonGone: 'meh', wet: 'bad',
@@ -180,7 +182,9 @@ const EMOTE_MOOD: Record<Emote, 'good' | 'bad' | 'meh'> = {
  * Thoughts shown over heads in the default mode: problems the player can fix (sick, leaving, broken ride, too
  * expensive, long wait, lost, out of cash). Everyday ones ("fun!", "yummy") stay in the guest window only.
  */
-const IMPORTANT_EMOTES = new Set<Emote>(['sick', 'leaving', 'broken', 'expensive', 'waitTooLong', 'lost', 'noCash']);
+/** Smash / repair effects started in one frame at most. */
+const MAX_BURSTS = 4;
+const IMPORTANT_EMOTES = new Set<Emote>(['sick', 'leaving', 'broken', 'expensive', 'waitTooLong', 'lost', 'noCash', 'angry', 'calmed']);
 const ARROW_OK = new THREE.MeshBasicMaterial({ color: 0x5be36b, side: THREE.DoubleSide });
 const ARROW_BAD = new THREE.MeshBasicMaterial({ color: 0xff4136, side: THREE.DoubleSide });
 const ARROW_GEOMETRY = (() => {
@@ -431,11 +435,94 @@ export class ParkView {
     this.ghostArrow.visible = !!g?.entrance;
     this.ghostExitArrow.visible = !!g?.exit;
     if (!g) return;
-    this.ghost.scale.set(g.w, 0.35, g.h);
-    this.ghost.position.set(g.x + g.w / 2, 0.18, g.y + g.h / 2);
+    // Under a see-through model the box is only a thin colored pad, so the model stays visible.
+    const hy = this.placeModel ? 0.06 : 0.35;
+    this.ghost.scale.set(g.w, hy, g.h);
+    this.ghost.position.set(g.x + g.w / 2, hy / 2 + 0.01, g.y + g.h / 2);
     this.ghostMat.color.set(GHOST_COLORS[g.state]);
     if (g.entrance) this.placeArrow(this.ghostArrow, g.entrance.x, g.entrance.y, g, g.entrance.ok);
     if (g.exit) this.placeArrow(this.ghostExitArrow, g.exit.x, g.exit.y, g, g.exit.ok, true);
+  }
+
+  /** Work zones: a see-through colored tile over each of their cells. */
+  private zoneMesh: THREE.InstancedMesh | null = null;
+
+  /** Shows work zones on the map (bright ones in their color, the others paler); null hides them. */
+  setZones(zones: { cells: number[]; color: number; strong: boolean }[] | null): void {
+    const total = (zones ?? []).reduce((n, z) => n + z.cells.length, 0);
+    if (!this.zoneMesh || this.zoneMesh.instanceMatrix.count < total) {
+      if (this.zoneMesh) {
+        this.scene.remove(this.zoneMesh);
+        this.zoneMesh.dispose();
+      }
+      const geo = new THREE.PlaneGeometry(0.96, 0.96);
+      geo.rotateX(-Math.PI / 2);
+      const material = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.42, depthWrite: false });
+      this.zoneMesh = new THREE.InstancedMesh(geo, material, Math.max(1024, total * 2));
+      this.zoneMesh.renderOrder = 2;
+      this.zoneMesh.frustumCulled = false;
+      this.scene.add(this.zoneMesh);
+    }
+    const m = this.zoneMesh;
+    const mat4 = new THREE.Matrix4();
+    const color = new THREE.Color();
+    const white = new THREE.Color(0xffffff);
+    let i = 0;
+    for (const z of zones ?? []) {
+      color.set(z.color);
+      if (!z.strong) color.lerp(white, 0.55);
+      for (const c of z.cells) {
+        m.setMatrixAt(i, mat4.makeTranslation((c % GRID_SIZE) + 0.5, 0.09, Math.floor(c / GRID_SIZE) + 0.5));
+        m.setColorAt(i, color);
+        i++;
+      }
+    }
+    m.count = i;
+    m.instanceMatrix.needsUpdate = true;
+    if (m.instanceColor) m.instanceColor.needsUpdate = true;
+    m.visible = !!zones;
+  }
+
+  /** See-through copy of the building being bought, drawn where it would stand. */
+  private placeModel: { id: string; model: Model; pivot: THREE.Group; mats: THREE.Material[] } | null = null;
+
+  /** Shows the building the player is about to buy at (x, y, rot); `ok` = it fits there. Null hides it. */
+  setPlaceModel(p: { def: BuildingDef; x: number; y: number; rot: Rotation; ok: boolean } | null): void {
+    if (this.placeModel && (!p || this.placeModel.id !== p.def.id)) {
+      this.scene.remove(this.placeModel.pivot);
+      disposeModel(this.placeModel.model);
+      for (const m of this.placeModel.mats) m.dispose();
+      this.placeModel = null;
+    }
+    if (!p) return;
+    if (!this.placeModel) {
+      const model = createModel(p.def);
+      const pivot = new THREE.Group();
+      model.object.position.set(-p.def.w / 2, 0, -p.def.h / 2);
+      pivot.add(model.object);
+      // Own see-through copies of the materials (the originals are shared with built buildings).
+      const copies = new Map<THREE.Material, THREE.Material>();
+      const copy = (m: THREE.Material) => {
+        let c = copies.get(m);
+        if (!c) {
+          c = m.clone();
+          c.transparent = true;
+          copies.set(m, c);
+        }
+        return c;
+      };
+      model.object.traverse((o) => {
+        if (!(o instanceof THREE.Mesh)) return;
+        o.castShadow = false;
+        o.material = Array.isArray(o.material) ? o.material.map(copy) : copy(o.material);
+      });
+      this.scene.add(pivot);
+      this.placeModel = { id: p.def.id, model, pivot, mats: [...copies.values()] };
+    }
+    const f = footprint(p.def, p.rot);
+    this.placeModel.pivot.position.set(p.x + f.w / 2, 0.02, p.y + f.h / 2);
+    this.placeModel.pivot.rotation.y = -p.rot * (Math.PI / 2);
+    for (const m of this.placeModel.mats) m.opacity = p.ok ? 0.8 : 0.45;
   }
 
   /** Lifts a building and draws it at another place/rotation while the player moves it; null puts it back. */
@@ -624,6 +711,27 @@ export class ParkView {
     this.renderer.render(this.scene, firstPerson ? this.fpCam : this.rig.camera);
 
     for (const e of this.sim.income.splice(0)) this.addPopup(e.x, e.y, e.amount);
+    // At most a few at once (after a pause many may have piled up).
+    for (const e of this.sim.vandalEvents.splice(0).slice(-MAX_BURSTS)) this.addShards(e.kind, e.cell);
+    for (const e of this.sim.repairEvents.splice(0).slice(-MAX_BURSTS)) this.addSparkles(e.cell);
+    this.updateShards(dt);
+    for (const id of this.sim.refurbished.splice(0)) {
+      const b = this.world.buildings.get(id);
+      if (!b) continue;
+      const f = footprint(b.def, b.rot);
+      const cx = b.x + f.w / 2;
+      const cz = b.y + f.h / 2;
+      this.addPuff(cx, cz, Math.max(f.w, f.h));
+      for (const [dx, dz] of [[0, 0], [-1, -1], [1, 1], [-1, 1], [1, -1]]) this.addSparkles(this.world.idx(Math.floor(cx + dx), Math.floor(cz + dz)));
+    }
+    for (const e of this.sim.levelUps.splice(0)) {
+      const w = this.sim.workers.find((o) => o.id === e.worker);
+      if (w) {
+        const p = this.sim.workerPosition(w, { x: 0, y: 0 });
+        this.addTextPop(p.x, p.y, `⭐ ${e.level}`, 'popup pop-level', 1.3);
+        this.addSparkles(w.cell);
+      }
+    }
     this.updatePopups(dt);
     for (const e of this.sim.emotes.splice(0)) this.addEmote(e.guest, e.emote);
     this.updateEmotes(dt, time);
@@ -1237,6 +1345,15 @@ export class ParkView {
       const x = cx + ox;
       const z = cz + oz;
       this.itemCells.lamp[n] = i;
+      if (w.isBroken('lamp', i)) {
+        // Smashed: the pole bent over, the lamp and its cap knocked off (shards flew when it broke); no light.
+        const a = 0.42;
+        this.placeTilted(this.lampPoles, n, cx, cz, turn, LAMP_OFFSET + Math.sin(a) * 0.44, 0.05 + Math.cos(a) * 0.44, LAMP_OFFSET, 0, -a);
+        this.placeTilted(this.lampHeads, n, cx, cz, turn, LAMP_OFFSET - 0.2, 0.07, LAMP_OFFSET - 0.08, 1.3, 0.4);
+        this.placePart(this.lampCaps, n, cx, cz, turn, 0, -5, 0);
+        n++;
+        continue;
+      }
       this.placePart(this.lampPoles, n, cx, cz, turn, LAMP_OFFSET, 0.05 + 0.39, LAMP_OFFSET);
       this.placePart(this.lampHeads, n, cx, cz, turn, LAMP_OFFSET, 0.05 + 0.84, LAMP_OFFSET);
       this.placePart(this.lampCaps, n, cx, cz, turn, LAMP_OFFSET, 0.05 + 0.94, LAMP_OFFSET);
@@ -1275,6 +1392,102 @@ export class ParkView {
   private placePart(mesh: THREE.InstancedMesh, index: number, cx: number, cz: number, turn: number, ox: number, oy: number, oz: number): void {
     this.m4.makeTranslation(cx, 0, cz).multiply(this.turnM4.makeRotationY(-turn * (Math.PI / 2))).multiply(this.partM4.makeTranslation(ox, oy, oz));
     mesh.setMatrixAt(index, this.m4);
+  }
+
+  /** Like placePart, the part also turned about its own middle (rx round x, rz round z): smashed things. */
+  private placeTilted(mesh: THREE.InstancedMesh, index: number, cx: number, cz: number, turn: number, ox: number, oy: number, oz: number, rx: number, rz: number): void {
+    this.m4
+      .makeTranslation(cx, 0, cz)
+      .multiply(this.turnM4.makeRotationY(-turn * (Math.PI / 2)))
+      .multiply(this.partM4.makeTranslation(ox, oy, oz))
+      .multiply(this.turnM4.makeRotationFromEuler(this.tiltE.set(rx, 0, rz)));
+    mesh.setMatrixAt(index, this.m4);
+  }
+
+  private readonly tiltE = new THREE.Euler();
+
+  // ---------- vandalism: shards when something is smashed, sparkles when it is repaired ----------
+
+  private readonly shards: { mesh: THREE.Mesh; v: THREE.Vector3; spin: THREE.Vector3; age: number }[] = [];
+  private readonly shardGeo = new THREE.BoxGeometry(0.07, 0.03, 0.05);
+  private readonly shardMats = new Map<number, THREE.MeshBasicMaterial>();
+  private readonly sparkGeo = new THREE.OctahedronGeometry(0.05, 0);
+  private readonly sparkMat = new THREE.MeshBasicMaterial({ color: 0xffe27a, transparent: true });
+  private readonly sparks: { mesh: THREE.Mesh; v: THREE.Vector3; age: number }[] = [];
+
+  /** Where on its cell a path item stands (world x, z). */
+  private itemSpot(kind: PathItem, cell: number): [number, number] {
+    const [ux, uz] = kind === 'bin' ? BIN_OFFSET : kind === 'lamp' ? [LAMP_OFFSET, LAMP_OFFSET] : [BENCH_OFFSET, 0];
+    const [ox, oz] = turnOffset(ux, uz, this.world.itemTurn(kind, cell));
+    return [(cell % GRID_SIZE) + 0.5 + ox, Math.floor(cell / GRID_SIZE) + 0.5 + oz];
+  }
+
+  /** Something smashed: splinters / bits of metal and glass fly up and fall, "💥" pops up. */
+  private addShards(kind: PathItem, cell: number): void {
+    const [x, z] = this.itemSpot(kind, cell);
+    const colors = kind === 'bench' ? [0x9c6b3f, 0xc8955e, 0x6d4a2b] : kind === 'lamp' ? [0x2d3436, 0xffe27a, 0xbfe3f5] : [0x4a7a5a, 0x2d3436, 0xe8e8e8];
+    const y = kind === 'lamp' ? 0.8 : 0.25;
+    for (let i = 0; i < 16; i++) {
+      const color = colors[i % colors.length];
+      let mat = this.shardMats.get(color);
+      if (!mat) this.shardMats.set(color, (mat = new THREE.MeshBasicMaterial({ color })));
+      const mesh = new THREE.Mesh(this.shardGeo, mat);
+      mesh.position.set(x, y, z);
+      const a = Math.random() * Math.PI * 2;
+      const sp = 0.8 + Math.random() * 1.4;
+      this.scene.add(mesh);
+      this.shards.push({ mesh, v: new THREE.Vector3(Math.cos(a) * sp, 1.6 + Math.random() * 1.8, Math.sin(a) * sp), spin: new THREE.Vector3(Math.random() * 12, Math.random() * 12, Math.random() * 12), age: 0 });
+    }
+    this.addPuff(x, z, 0.5);
+    this.addTextPop(x, z, '💥', 'popup pop-bang');
+  }
+
+  /** Repaired: golden sparkles rise and "✨" pops up. */
+  private addSparkles(cell: number): void {
+    const x = (cell % GRID_SIZE) + 0.5;
+    const z = Math.floor(cell / GRID_SIZE) + 0.5;
+    for (let i = 0; i < 12; i++) {
+      const mesh = new THREE.Mesh(this.sparkGeo, this.sparkMat);
+      const a = (i / 12) * Math.PI * 2;
+      mesh.position.set(x + Math.cos(a) * 0.3, 0.2, z + Math.sin(a) * 0.3);
+      this.scene.add(mesh);
+      this.sparks.push({ mesh, v: new THREE.Vector3(Math.cos(a) * 0.3, 0.9 + Math.random() * 0.6, Math.sin(a) * 0.3), age: 0 });
+    }
+    this.addTextPop(x, z, '✨', 'popup pop-fix');
+  }
+
+  private updateShards(dt: number): void {
+    for (let i = this.shards.length - 1; i >= 0; i--) {
+      const s = this.shards[i];
+      s.age += dt;
+      s.v.y -= 9 * dt;
+      s.mesh.position.addScaledVector(s.v, dt);
+      if (s.mesh.position.y < 0.06) {
+        // Landed: lies there a moment, then fades by shrinking.
+        s.mesh.position.y = 0.06;
+        s.v.set(0, 0, 0);
+      } else {
+        s.mesh.rotation.x += s.spin.x * dt;
+        s.mesh.rotation.y += s.spin.y * dt;
+        s.mesh.rotation.z += s.spin.z * dt;
+      }
+      if (s.age > 1.2) s.mesh.scale.setScalar(Math.max(0, 1 - (s.age - 1.2) / 0.5));
+      if (s.age > 1.7) {
+        this.scene.remove(s.mesh);
+        this.shards.splice(i, 1);
+      }
+    }
+    for (let i = this.sparks.length - 1; i >= 0; i--) {
+      const s = this.sparks[i];
+      s.age += dt;
+      s.mesh.position.addScaledVector(s.v, dt);
+      s.mesh.rotation.y += 6 * dt;
+      s.mesh.scale.setScalar(Math.max(0, 1 - s.age / 1.1) * (1 + Math.sin(s.age * 20) * 0.3));
+      if (s.age > 1.1) {
+        this.scene.remove(s.mesh);
+        this.sparks.splice(i, 1);
+      }
+    }
   }
 
   /** Litter pieces, vomit puddles and bins (with spilled litter around full ones). */
@@ -1322,9 +1535,17 @@ export class ParkView {
         const bx = x + ox;
         const bz = z + oz;
         this.itemCells.bin[bins] = i;
-        this.placePart(this.binBodies, bins, x, z, turn, BIN_OFFSET[0], 0.17, BIN_OFFSET[1]);
-        this.placePart(this.binLids, bins, x, z, turn, BIN_OFFSET[0], 0.3, BIN_OFFSET[1]);
-        bins++;
+        if (w.isBroken('bin', i)) {
+          // Kicked over: lying on its side, the lid off next to it, rubbish spilled out.
+          this.placeTilted(this.binBodies, bins, x, z, turn, BIN_OFFSET[0] - 0.05, 0.1, BIN_OFFSET[1], 0, Math.PI / 2);
+          this.placeTilted(this.binLids, bins, x, z, turn, BIN_OFFSET[0] - 0.2, 0.02, BIN_OFFSET[1] + 0.18, 0.25, 0.1);
+          bins++;
+          for (let k = 0; k < 3; k++) piece(bx - 0.15 + (hash(i, 50 + k) - 0.5) * 0.35, bz + (hash(i, 60 + k) - 0.5) * 0.35, i, 70 + k);
+        } else {
+          this.placePart(this.binBodies, bins, x, z, turn, BIN_OFFSET[0], 0.17, BIN_OFFSET[1]);
+          this.placePart(this.binLids, bins, x, z, turn, BIN_OFFSET[0], 0.3, BIN_OFFSET[1]);
+          bins++;
+        }
         if (w.binFill[i] >= BIN_CAPACITY) for (let k = 0; k < 4; k++) piece(bx + (hash(i, 20 + k) - 0.5) * 0.4, bz + (hash(i, 30 + k) - 0.5) * 0.4, i, 40 + k);
       }
       if (w.benches[i] && i !== carriedBench) {
@@ -1332,8 +1553,14 @@ export class ParkView {
         const turn = w.itemTurn('bench', i);
         this.itemCells.bench[benches] = i;
         this.placePart(this.benchLegs, benches, x, z, turn, BENCH_OFFSET, 0.11, 0);
-        this.placePart(this.benchSeats, benches, x, z, turn, BENCH_OFFSET, BENCH_SEAT_Y - 0.0175, 0);
-        this.placePart(this.benchBacks, benches, x, z, turn, BENCH_OFFSET - 0.085, BENCH_SEAT_Y + 0.065, 0);
+        if (w.isBroken('bench', i)) {
+          // Smashed: the seat broken and slanting down to one end, the backrest knocked off onto the ground.
+          this.placeTilted(this.benchSeats, benches, x, z, turn, BENCH_OFFSET, BENCH_SEAT_Y - 0.06, 0, 0.32, 0.12);
+          this.placeTilted(this.benchBacks, benches, x, z, turn, BENCH_OFFSET - 0.2, 0.03, 0.05, 0.15, -1.45);
+        } else {
+          this.placePart(this.benchSeats, benches, x, z, turn, BENCH_OFFSET, BENCH_SEAT_Y - 0.0175, 0);
+          this.placePart(this.benchBacks, benches, x, z, turn, BENCH_OFFSET - 0.085, BENCH_SEAT_Y + 0.065, 0);
+        }
         benches++;
       }
     }
@@ -1582,11 +1809,18 @@ export class ParkView {
   /** Guest shown in the guest window (a marker hangs over them), or null; `followGuest` = the camera follows. */
   selectedGuest: number | null = null;
   followGuest = false;
+  /** Worker shown in the worker window (the same marker), or null; the camera may follow them too. */
+  selectedWorker: number | null = null;
   private marker: HTMLElement | null = null;
 
   private updateGuestMarker(dt: number, time: number): void {
     const g = this.selectedGuest !== null ? this.sim.guest(this.selectedGuest) : undefined;
-    const visible = !!g && this.crowd.headOf(g, time, this.headPos);
+    const w = !g && this.selectedWorker !== null ? this.sim.workers.find((o) => o.id === this.selectedWorker) : undefined;
+    let visible = !!g && this.crowd.headOf(g, time, this.headPos);
+    if (w) {
+      this.crowd.workerHead(w, time, this.headPos);
+      visible = true;
+    }
     if (!this.marker) {
       this.marker = document.createElement('div');
       this.marker.className = 'guest-marker';
@@ -1594,7 +1828,7 @@ export class ParkView {
       this.popupLayer.appendChild(this.marker);
     }
     this.marker.hidden = !visible;
-    if (!g || !visible) return;
+    if ((!g && !w) || !visible) return;
     if (this.followGuest) {
       // Ease the camera towards the guest.
       const k = 1 - Math.exp(-dt * 6);
@@ -1626,6 +1860,28 @@ export class ParkView {
       if (hit && hit.distance < bestD) {
         bestD = hit.distance;
         best = b;
+      }
+    }
+    return best;
+  }
+
+  /** The worker drawn nearest the screen position, within `radius` px, or null. */
+  pickWorker(clientX: number, clientY: number, radius = PICK_RADIUS): Worker | null {
+    const rect = this.container.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const p = new THREE.Vector3();
+    let best: Worker | null = null;
+    let bestD = radius * radius;
+    for (const w of this.sim.workers) {
+      this.crowd.workerHead(w, this.lastTime, p);
+      p.y *= 0.55;
+      p.project(this.rig.camera);
+      const dx = ((p.x + 1) / 2) * this.container.clientWidth - px;
+      const dy = ((1 - p.y) / 2) * this.container.clientHeight - py;
+      if (dx * dx + dy * dy < bestD) {
+        bestD = dx * dx + dy * dy;
+        best = w;
       }
     }
     return best;
@@ -1700,12 +1956,17 @@ export class ParkView {
   }
 
   private addPopup(x: number, z: number, amount: number): void {
+    this.addTextPop(x, z, `+${amount} $`, 'popup', 1.6);
+  }
+
+  /** A floating text over a map point (money, "💥", "✨"). */
+  private addTextPop(x: number, z: number, text: string, cls: string, y = 1.0): void {
     if (this.popups.length > 40) this.popups.shift()?.el.remove();
     const el = document.createElement('div');
-    el.className = 'popup';
-    el.textContent = `+${amount} $`;
+    el.className = cls;
+    el.textContent = text;
     this.popupLayer.appendChild(el);
-    this.popups.push({ el, pos: new THREE.Vector3(x, 1.6, z), age: 0 });
+    this.popups.push({ el, pos: new THREE.Vector3(x, y, z), age: 0 });
   }
 
   private updatePopups(dt: number): void {

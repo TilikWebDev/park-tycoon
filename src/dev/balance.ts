@@ -6,11 +6,11 @@
 import { BUILDING_BY_ID, type BuildingDef, type Rotation } from '../game/buildings';
 import { totalExpense, totalIncome, type MonthReport } from '../game/economy';
 import { MONTH_SECONDS } from '../game/economy';
-import { LOAN_STEP } from '../game/economy';
+import { comfortableFee, feePriceExpectation, LOAN_STEP } from '../game/economy';
 import { fairPrice } from '../game/ratings';
-import { isUnlocked, type Funding } from '../game/research';
+import { isUnlocked, RESEARCH, type Funding } from '../game/research';
 import { Simulation } from '../game/Simulation';
-import { EMPTY, PATH, World } from '../game/World';
+import { EMPTY, PATH, QUEUE, World } from '../game/World';
 
 export interface MonthRow {
   month: number;
@@ -29,21 +29,29 @@ export interface MonthRow {
   built: string[];
   /** Average coins a guest leaving this month spent, and how many left broke. */
   avgSpent: number;
+  /** At the end of the month: litter pieces + vomit on the paths, rides standing broken, items still to research. */
+  dirt: number;
+  broken: number;
+  researchLeft: number;
 }
 
 /** What the "player" builds, in order, as soon as the money allows (keeping a small reserve). */
 export const DEFAULT_PLAN = [
   'carousel', 'burger', 'drinks', 'toilet', 'icecream', 'teacups', 'bumper', 'hotdog', 'spiral', 'ferris', 'popcorn', 'ghost', 'coffee', 'drop',
-  'foodcourt', 'toilet', 'coaster', 'cottoncandy', 'balloons', 'umbrellas', 'info', 'atm', 'souvenirs',
+  'foodcourt', 'toilet', 'coaster', 'cottoncandy', 'balloons', 'umbrellas', 'info', 'atm', 'souvenirs', 'firstaid',
 ];
 
 export interface BalanceOptions {
-  /** Entrance fee. */
+  /** Entrance fee the player aims for; charged only as high as visitors accept for the park so far. */
   fee?: number;
   /** Coins the player keeps aside before building. */
   reserve?: number;
   /** Research funding level 0–3; by default the player adjusts it to the money at hand each month. */
   funding?: Funding;
+  /** Every price (rides: their fair price, shops: the default) times this; 1 = a fair player. */
+  priceFactor?: number;
+  /** The player hires no janitors and no mechanics (to see what staff is worth). */
+  noStaff?: boolean;
 }
 
 /** The most a sensible player owes the bank. */
@@ -65,7 +73,6 @@ export function runBalance(months = 12, plan = DEFAULT_PLAN, opts: BalanceOption
   last.world = world;
   last.sim = sim;
   const reserve = opts.reserve ?? 300;
-  world.entranceFee = opts.fee ?? 0;
   // A straight main street north from the gate, with side streets every 10 cells, bins every 3 cells.
   for (let y = SPINE_FROM; y >= SPINE_TO; y--) world.placePath(X, y);
   for (let y = SPINE_FROM - 2; y >= SPINE_TO; y -= 3) world.placeBin(X, y);
@@ -80,7 +87,15 @@ export function runBalance(months = 12, plan = DEFAULT_PLAN, opts: BalanceOption
   for (let m = 0; m < months; m++) {
     const built: string[] = [];
     // Ticket prices follow what guests think is fair (rides lose value with age).
-    for (const b of world.buildings.values()) if (b.def.category === 'ride' && b.tested) b.price = fairPrice(world, b);
+    // An entrance fee (`fee` = the most the player wants) only as high as visitors accept for the park so far; with a
+    // fee, guests expect cheaper rides and food, so the player lowers prices (feePriceExpectation).
+    world.entranceFee = Math.min(opts.fee ?? 0, comfortableFee(sim.rideValue()));
+    const expect = feePriceExpectation(world.entranceFee);
+    for (const b of world.buildings.values()) if (b.def.category === 'ride' && b.tested) b.price = Math.max(1, Math.round(fairPrice(world, b) * expect));
+    if (expect !== 1) for (const b of world.buildings.values()) if (b.def.category !== 'ride' && b.def.price > 0) b.price = Math.max(1, Math.round(b.def.price * expect));
+    if (opts.priceFactor && opts.priceFactor !== 1) {
+      for (const b of world.buildings.values()) if (b.price > 0) b.price = Math.max(1, Math.round((b.def.category === 'ride' && b.tested ? b.price : b.def.price) * opts.priceFactor));
+    }
     // Build in plan order what is researched; save up for the next researched item before anything after it.
     // A profitable park borrows for it (up to LOAN_CAP), and pays the loan back when there's money to spare.
     const lastProfit = rows.length ? rows[rows.length - 1].income - rows[rows.length - 1].expense : 0;
@@ -97,8 +112,10 @@ export function runBalance(months = 12, plan = DEFAULT_PLAN, opts: BalanceOption
     world.research.funding = opts.funding ?? (world.money > 3000 ? 3 : world.money > 1200 ? 2 : world.money > 300 ? 1 : 0);
     // Staff like a sensible player: a janitor per ~40 guests, a mechanic per 3 rides.
     const rides = [...world.buildings.values()].filter((b) => b.def.category === 'ride').length;
-    world.hired.janitor = Math.max(1, Math.round(sim.guests.length / 40));
-    world.hired.mechanic = Math.ceil(rides / 3);
+    world.hired.janitor = opts.noStaff ? 0 : Math.max(1, Math.round(sim.guests.length / 40));
+    world.hired.mechanic = opts.noStaff ? 0 : Math.ceil(rides / 3);
+    // A guard per ~80 guests (vandals smash nothing near one).
+    world.hired.guard = opts.noStaff ? 0 : Math.floor(sim.guests.length / 80);
     const visitorsBefore = sim.totalVisitors;
     for (let t = 0; t < MONTH_SECONDS; t += 0.1) {
       const day = Math.floor(world.time / (MONTH_SECONDS / 30));
@@ -129,6 +146,12 @@ export function runBalance(months = 12, plan = DEFAULT_PLAN, opts: BalanceOption
       rainDays: rainDays.splice(0).length,
       built,
       avgSpent: spentThisMonth.length ? Math.round(spentThisMonth.reduce((a, b) => a + b, 0) / spentThisMonth.length) : 0,
+      dirt: (() => {
+        const d = world.dirtStats();
+        return d.litter + d.vomit;
+      })(),
+      broken: [...world.buildings.values()].filter((b) => b.phase === 'broken').length,
+      researchLeft: RESEARCH.filter((x) => !world.research.done.has(x.id)).length,
     });
   }
   return rows;
@@ -152,7 +175,8 @@ export function place(world: World, def: BuildingDef): boolean {
             if (world.cells[ei] !== PATH || world.placeBuilding(def, x, y, rot)) continue;
             return true;
           }
-          if (world.cells[ei] !== EMPTY) continue;
+          // Lines of different rides must not touch: the game couldn't tell whose tile is whose (v0.51.1).
+          if (world.cells[ei] !== EMPTY || nearQueue(world, ei)) continue;
           const ex = world.exitAt(def, x, y, rot);
           if (ex && (!world.inBounds(ex.x, ex.y) || inFootprint(def, x, y, rot, ex.x, ex.y))) continue;
           const cost = def.cost;
@@ -160,7 +184,7 @@ export function place(world: World, def: BuildingDef): boolean {
           const block = new Set<number>([ei]);
           const xi = ex ? world.idx(ex.x, ex.y) : -1;
           const exitLink = xi < 0 || world.cells[xi] === PATH ? [] : link(world, xi, new Set([ei]));
-          const queueLink = exitLink ? link(world, ei, new Set([xi, ...exitLink])) : null;
+          const queueLink = exitLink ? link(world, ei, new Set([xi, ...exitLink]), true) : null;
           if (!exitLink || !queueLink || queueLink.length < MIN_QUEUE) {
             // Doesn't connect here: take it back (full refund, it's a planning step) and look further.
             const b = [...world.buildings.values()].pop()!;
@@ -183,8 +207,16 @@ const LINK = 6;
 /** A sensible player gives every ride a line of a few tiles (4 guests per tile). */
 const MIN_QUEUE = 3;
 
-/** Free cells from `start` (included) to the cell next to the nearest path, or null; avoids `avoid`. */
-function link(world: World, start: number, avoid: Set<number>): number[] | null {
+/** Whether a queue tile of another line is next to the cell. */
+function nearQueue(world: World, c: number): boolean {
+  return world.neighbors(c).some((n) => world.cells[n] === QUEUE);
+}
+
+/**
+ * Free cells from `start` (included) to the cell next to the nearest path, or null; avoids `avoid`. `queue`: the
+ * cells are for a queue line, which must not touch another line.
+ */
+function link(world: World, start: number, avoid: Set<number>, queue = false): number[] | null {
   if (world.cells[start] !== EMPTY) return null;
   const prev = new Map<number, number>([[start, -1]]);
   let frontier = [start];
@@ -197,7 +229,7 @@ function link(world: World, start: number, avoid: Set<number>): number[] | null 
         return out;
       }
       for (const n of world.neighbors(c)) {
-        if (prev.has(n) || avoid.has(n) || world.cells[n] !== EMPTY) continue;
+        if (prev.has(n) || avoid.has(n) || world.cells[n] !== EMPTY || (queue && nearQueue(world, n))) continue;
         prev.set(n, c);
         nextFrontier.push(n);
       }

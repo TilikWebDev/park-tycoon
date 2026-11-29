@@ -19,6 +19,7 @@ import { BENCH_COST, BIN_COST, LAMP_COST, PATH_COSTS, QUEUE_COST } from '../game
 import { DARK, darkness, dayPart } from '../game/daynight';
 import {
   DAY_SECONDS,
+  comfortableFee,
   EXPENSE_KINDS,
   FIRST_MONTH,
   INCOME_KINDS,
@@ -31,11 +32,13 @@ import {
   totalIncome,
   type MonthReport,
 } from '../game/economy';
-import type { Emote, Guest, Simulation } from '../game/Simulation';
-import { BUBBLE_MODES, needsQueue, STAFF_KINDS, type Building, type PathSurface, type StaffKind, type World } from '../game/World';
+import { LEVEL_XP, mechanicSpeed, staffLevel, type Emote, type Guest, type Simulation, type Worker } from '../game/Simulation';
+import type { Fullscreen } from '../platform/Platform';
+import { BUBBLE_MODES, needsQueue, STAFF_KINDS, ZONE_COLORS, type Building, type PathSurface, type StaffKind, type World } from '../game/World';
 import { language, t } from '../i18n';
 import { INSPECT_INTERVALS, needsInspection } from '../game/maintenance';
 import { RATING_MAX, RATING_PART_MIN, RATING_PARTS } from '../game/parkRating';
+import { VALUE_PARTS } from '../game/parkValue';
 import { ageMonths, fairPrice, ratingLevel, rideRatings } from '../game/ratings';
 import type { CameraRig } from '../render/CameraRig';
 
@@ -50,12 +53,19 @@ export type Tool = string;
 export const PATH_TOOLS: Record<string, PathSurface> = { path: 0, asphalt: 1, bricks: 2 };
 
 /** Actions the UI asks the input controller to do. */
-export type Command = 'rotateMove' | 'finishMove' | 'deleteMove' | 'rotatePlacement';
+export type Command = 'rotateMove' | 'finishMove' | 'deleteMove' | 'rotatePlacement' | 'placeHere';
 
 /** White line icons for the round buttons over a lifted building (24×24, stroke = currentColor). */
 const ICON_TURN =
   '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">' +
   '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.8 3.8v4.4h-4.4"/></svg>';
+/** Full screen: four corners pointing out; and back: pointing in. */
+const ICON_FULL =
+  '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>';
+const ICON_FULL_EXIT =
+  '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/></svg>';
 const ICON_TRASH =
   '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
   '<path d="M4 7h16"/><path d="M9.5 7V4.5h5V7"/><path d="M6.5 7l1 12.5h9l1-12.5"/><path d="M10.2 11v5.5M13.8 11v5.5"/></svg>';
@@ -67,7 +77,7 @@ const NEED_ICONS: Record<string, string> = { fun: '🎢', hunger: '🍔', thirst
 /** Notice kinds; each has help texts `help.<id>.why` / `help.<id>.do` (steps separated by \n). */
 type NoticeId =
   | 'start' | 'fun' | 'hunger' | 'thirst' | 'bladder' | 'rest' | 'price' | 'noRideForMe' | 'sick' | 'queueFull' | 'dirty' | 'fee'
-  | 'broken' | 'brokenQueue' | 'needQueue' | 'lowRating' | 'dark' | 'lost' | 'noCash' | 'cutOff' | 'wet';
+  | 'broken' | 'brokenQueue' | 'needQueue' | 'lowRating' | 'dark' | 'lost' | 'noCash' | 'cutOff' | 'wet' | 'vandalism';
 type Notice = [NoticeId, string, string];
 
 /** Paths menu icon, drawn: a winding cobbled path with grass tufts (the emoji ones read as rails or roads). */
@@ -138,6 +148,20 @@ export class Ui {
   private readonly holdRing: HTMLElement;
 
   private readonly listeners = new Set<(tool: Tool) => void>();
+  /** Work zone being painted (tool `zone`), and whether this stroke paints or erases. */
+  zoneEditing: number | null = null;
+  /** The zone brush: paints or erases (chosen on the panel, not guessed from where a stroke starts). */
+  private zoneErase = false;
+  /** The zone's cells before each stroke or building tap, newest last: "undo" steps back through them. */
+  private zoneUndo: number[][] = [];
+  private zonesListener: (zones: ZoneView[] | null) => void = () => {};
+  private zonesViewKey = '';
+  /** Work zones window: a card per zone with its staff; rebuilt when zones or their staff change. */
+  private readonly zonesPanel: HTMLElement;
+  private readonly zonesList = el('div', 'zones-list');
+  private zonesKey = '-';
+  /** In the worker window: which zone the worker works in (tap — the next one). */
+  private readonly workerZoneBtn = el('button', 'help-btn purple');
   private readonly toolButtons = new Map<Tool, HTMLButtonElement>();
   private readonly menuButtons = new Map<MenuId, HTMLButtonElement>();
   private readonly cards = new Map<string, HTMLButtonElement>();
@@ -153,6 +177,15 @@ export class Ui {
   private readonly parkPanel: HTMLElement;
   private readonly settings: HTMLElement;
   private readonly guestPanel: HTMLElement;
+  /** Worker window (RCT staff window): opened by tapping a worker or their row in the staff list. */
+  private readonly workerPanel: HTMLElement;
+  private readonly workerTitle = el('span');
+  private readonly workerBody = el('div');
+  private readonly workerFollowBtn = el('button', 'help-btn');
+  private readonly workerFireBtn = el('button', 'help-btn danger');
+  private workerId: number | null = null;
+  private workerFollow = false;
+  private workerListener: (id: number | null, follow: boolean) => void = () => {};
   private readonly guestBody: HTMLElement;
   private readonly guestTitle: HTMLElement;
   private readonly followBtn: HTMLButtonElement;
@@ -161,7 +194,7 @@ export class Ui {
   private following = false;
   /** The view is from the selected guest's eyes. */
   private firstPerson = false;
-  private readonly eyesBtn = el('button', 'help-btn');
+  private readonly eyesBtn = el('button', 'help-btn purple');
   private guestListener: (id: number | null, follow: boolean, firstPerson: boolean) => void = () => {};
   private readonly parkCells = new Map<string, HTMLElement>();
   private readonly rating: HTMLElement;
@@ -183,6 +216,7 @@ export class Ui {
     private readonly sim: Simulation,
     private readonly rig: CameraRig,
     onReset: () => void,
+    fullscreen: Fullscreen | null = null,
   ) {
     root.innerHTML = '';
     // Top bar: one compact pill with the park's numbers, then square icon buttons (finance, staff, settings).
@@ -222,7 +256,7 @@ export class Ui {
     reset.append(el('span', 'icon', '🗑️'), el('span', '', t('reset')));
     reset.addEventListener('click', () => confirm(t('reset.confirm')) && onReset());
     // TEMP: development cheats; remove before release (see PROGRESS.md).
-    const researchAll = el('button', 'help-btn');
+    const researchAll = el('button', 'help-btn purple');
     researchAll.append(el('span', 'icon', '🔬'), el('span', '', t('cheat.researchAll')));
     researchAll.addEventListener('click', () => {
       const r = this.world.research;
@@ -233,7 +267,7 @@ export class Ui {
       this.world.researched.push(...left);
       settings.hidden = true;
     });
-    const addMoney = el('button', 'help-btn');
+    const addMoney = el('button', 'help-btn green');
     addMoney.append(el('span', 'icon', '💵'), el('span', '', t('cheat.money')));
     addMoney.addEventListener('click', () => {
       this.world.money += 50_000;
@@ -259,6 +293,17 @@ export class Ui {
     const rotate = el('button', 'map-btn', '🔄');
     rotate.title = t('rotate');
     rotate.addEventListener('click', () => rig.rotateStep(1));
+    // Full screen, under "rotate" (only where the browser allows it: not on iPhone).
+    const full = el('button', 'map-btn map-btn-2');
+    full.hidden = !fullscreen;
+    const syncFull = () => {
+      const on = !!fullscreen?.isOn();
+      full.innerHTML = on ? ICON_FULL_EXIT : ICON_FULL;
+      full.title = t(on ? 'fullscreen.exit' : 'fullscreen');
+    };
+    syncFull();
+    fullscreen?.onChange(syncFull);
+    full.addEventListener('click', () => void fullscreen?.toggle());
 
     this.hint = el('div', 'notices');
     this.panel = el('div', 'ctx');
@@ -335,9 +380,50 @@ export class Ui {
       const actions = el('div', 'help-actions');
       actions.append(this.followBtn, this.eyesBtn);
       this.guestPanel.append(head, this.guestBody, actions);
+      wrapBody(this.guestPanel);
     }
 
-    root.append(hud, rotate, this.hint, this.panel, this.finance, this.staffPanel, this.researchPanel, this.helpPanel, this.parkPanel, this.guestPanel, this.moveCtrl, this.holdRing, this.menu, this.selected, this.toastEl, this.buildBar());
+    this.workerPanel = el('div', 'finance guest-win');
+    this.workerPanel.hidden = true;
+    {
+      const head = el('div', 'panel-head');
+      const close = el('button', 'panel-close', '✕');
+      close.addEventListener('click', () => this.hideWorker());
+      head.append(this.workerTitle, close);
+      // Tap: to the next zone (the whole park → zone 1 → zone 2 → … → the whole park).
+      this.workerZoneBtn.addEventListener('click', () => {
+        const w = this.workerId !== null ? this.sim.workers.find((o) => o.id === this.workerId) : undefined;
+        if (!w) return;
+        const ids = [0, ...this.world.zones.map((z) => z.id)];
+        this.sim.moveWorker(w.id, ids[(ids.indexOf(w.zoneId) + 1) % ids.length]);
+        this.refreshWorker();
+        this.updateZonesView();
+      });
+      this.workerFollowBtn.addEventListener('click', () => {
+        this.workerFollow = !this.workerFollow;
+        this.syncWorkerView();
+      });
+      // Firing asks for a second tap.
+      this.workerFireBtn.addEventListener('click', () => {
+        const b = this.workerFireBtn;
+        if (!b.classList.contains('armed')) {
+          b.classList.add('armed');
+          b.lastElementChild!.textContent = t('staff.fireConfirm');
+          return;
+        }
+        if (this.workerId !== null) this.sim.fireWorker(this.workerId);
+        this.hideWorker();
+      });
+      const actions = el('div', 'help-actions');
+      actions.append(this.workerZoneBtn, this.workerFollowBtn, this.workerFireBtn);
+      this.workerPanel.append(head, this.workerBody, actions);
+      wrapBody(this.workerPanel);
+    }
+
+    this.zonesPanel = this.buildZones();
+    this.zonesPanel.hidden = true;
+
+    root.append(hud, rotate, full, this.hint, this.panel, this.finance, this.staffPanel, this.zonesPanel, this.researchPanel, this.helpPanel, this.parkPanel, this.guestPanel, this.workerPanel, this.moveCtrl, this.holdRing, this.menu, this.selected, this.toastEl, this.buildBar());
     this.setTool('pan');
     this.refresh();
     setInterval(() => this.refresh(), 250);
@@ -407,6 +493,7 @@ export class Ui {
 
   setTool(tool: Tool): void {
     if (tool !== this.tool) this.manualRot = false;
+    if (tool !== 'zone') this.zoneEditing = null;
     this.tool = tool;
     for (const [id, b] of this.toolButtons) b.classList.toggle('active', id === tool);
     for (const [id, c] of this.cards) c.classList.toggle('active', id === tool);
@@ -438,14 +525,40 @@ export class Ui {
   }
 
   /** The building's numbers as tiles in two columns: a small label over a big value. */
-  private facts(pairs: [string, string][]): HTMLElement {
+  private facts(pairs: [string, string, HTMLElement?][]): HTMLElement {
     const grid = el('div', 'ctx-facts');
-    for (const [label, value] of pairs) {
+    for (const [label, value, extra] of pairs) {
       const c = el('div', 'ctx-tile');
-      c.append(el('span', 'ctx-tile-label', label), el('b', 'ctx-tile-value', value));
+      // A button that goes with the value takes the right side of the tile, full height.
+      if (extra) {
+        c.classList.add('with-btn');
+        const text = el('div', 'ctx-tile-text');
+        text.append(el('span', 'ctx-tile-label', label), el('b', 'ctx-tile-value', value));
+        c.append(text, extra);
+      } else c.append(el('span', 'ctx-tile-label', label), el('b', 'ctx-tile-value', value));
       grid.append(c);
     }
     return grid;
+  }
+
+  /**
+   * In the ride's reliability tile: refurbish it (like new — full reliability, no age) for what demolishing and
+   * building it again would cost. Waits for the riders to get off; not offered for a ride that is still like new.
+   */
+  private refurbishButton(b: Building): HTMLElement | undefined {
+    if (b.refurbish) return el('span', 'refurbish-wait', `⏳ ${t('panel.refurbishWait')}`);
+    const worn = b.reliability < 95 || ageMonths(this.world, b) >= 1;
+    if (!b.tested || !worn) return undefined;
+    const cost = this.world.refurbishCost(b);
+    const btn = el('button', 'chip-btn act orange refurbish-btn');
+    btn.append(el('span', '', t('panel.refurbish')), el('b', '', this.price(cost)));
+    btn.title = t('panel.refurbishHint');
+    btn.addEventListener('click', () => {
+      if (this.world.orderRefurbish(b) === 'noMoney') return this.toast(t('err.noMoney'));
+      this.toast(`🔄 ${t('toast.refurbish').replace('{b}', t(`b.${b.def.id}`))}`);
+      this.renderPanel();
+    });
+    return btn;
   }
 
   /** Price with − / + buttons; guests compare it with the fair price (shown next to it for rides). */
@@ -468,8 +581,8 @@ export class Ui {
 
   private priceRow(b: Building, fair: number | null = null): HTMLElement {
     const r = el('div', 'panel-row price-row');
-    const minus = el('button', 'step', '−');
-    const plus = el('button', 'step', '+');
+    const minus = el('button', 'step minus', '−');
+    const plus = el('button', 'step plus', '+');
     const value = el('b', '', this.price(b.price));
     const set = (p: number) => {
       b.price = Math.max(0, Math.min(MAX_PRICE, p));
@@ -503,6 +616,331 @@ export class Ui {
 
   // ---------- guest window: what a guest is doing, needs, thoughts, visits ----------
 
+  // ---------- work zones (Planet Coaster style): painted areas with staff hired into them ----------
+
+  /** The view draws work zones (null — none). */
+  onZonesView(fn: (zones: ZoneView[] | null) => void): void {
+    this.zonesListener = fn;
+  }
+
+  /** "Zone 2": by its place in the list. */
+  zoneName(id: number): string {
+    return t('zones.name').replace('{n}', String(this.world.zones.findIndex((z) => z.id === id) + 1));
+  }
+
+  /** "Janitor 2": the kind and the number among workers of that kind. */
+  workerName(w: Worker): string {
+    const n = this.sim.workers.filter((o) => o.kind === w.kind).indexOf(w) + 1;
+    return `${t(`staff.one.${w.kind}`)} ${n}`;
+  }
+
+  /**
+   * Which zones the map shows: all of them while the zones window is open or one is being painted (that one bright),
+   * the worker's own zone while their window is open, none otherwise. Called often; the view is told only on change.
+   */
+  private updateZonesView(): void {
+    const zones = this.world.zones;
+    const worker = this.workerId !== null ? this.sim.workers.find((o) => o.id === this.workerId) : undefined;
+    let shown: ZoneView[] | null = null;
+    if (this.tool === 'zone' || !this.zonesPanel.hidden) {
+      shown = zones.map((z) => ({ cells: z.cells, color: ZONE_COLORS[z.color], strong: this.zoneEditing === null || z.id === this.zoneEditing }));
+    } else if (worker?.zoneId) {
+      const z = zones.find((o) => o.id === worker.zoneId);
+      if (z) shown = [{ cells: z.cells, color: ZONE_COLORS[z.color], strong: true }];
+    }
+    const key = shown ? shown.map((v) => `${v.color}:${v.cells.length}:${v.strong}`).join(',') + zones.map((z) => z.cells.length).join(',') : '';
+    if (key === this.zonesViewKey) return;
+    this.zonesViewKey = key;
+    this.zonesListener(shown);
+  }
+
+  private editingZone() {
+    return this.zoneEditing === null ? undefined : this.world.zones.find((z) => z.id === this.zoneEditing);
+  }
+
+  /** Paints an existing zone on the map (the brush tool). */
+  /** Whether the work zones window is open (a tap on a zone then opens it for painting). */
+  get zonesOpen(): boolean {
+    return !this.zonesPanel.hidden;
+  }
+
+  /** The zone that has this cell (the newest one if they overlap), or null. */
+  zoneAt(cell: number): number | null {
+    for (let i = this.world.zones.length - 1; i >= 0; i--) if (this.world.zones[i].cells.includes(cell)) return this.world.zones[i].id;
+    return null;
+  }
+
+  editZone(id: number): void {
+    this.closeWindows();
+    this.setTool('zone');
+    this.zoneEditing = id;
+    // A new (empty) zone is painted; an existing one opens painting too — the erase button is next to it.
+    this.zoneErase = false;
+    this.zoneUndo = [];
+    this.renderSelected();
+    this.updateZonesView();
+  }
+
+  /** Whether the zone brush paints (true) or erases. */
+  get zonePainting(): boolean {
+    return !this.zoneErase;
+  }
+
+  /** Remembers the zone as it is before a stroke (or a building tap), for "undo". */
+  startZoneStroke(): void {
+    const z = this.editingZone();
+    if (!z) return;
+    this.zoneUndo.push(z.cells);
+    if (this.zoneUndo.length > ZONE_UNDO_STEPS) this.zoneUndo.shift();
+    this.renderSelected();
+  }
+
+  /** Takes back the last stroke or building tap. */
+  private undoZone(): void {
+    const z = this.editingZone();
+    const prev = this.zoneUndo.pop();
+    if (!z || !prev) return;
+    z.cells = prev;
+    this.renderSelected();
+    this.updateZonesView();
+  }
+
+  /**
+   * A tap on a building while painting a zone: the building, its queue and its entrance / exit go into the zone (or
+   * out of it when erasing) — with the paths around them (World `zoneArea`). Easier with a finger than painting.
+   */
+  zoneBuilding(b: Building): void {
+    const z = this.editingZone();
+    if (!z) return;
+    this.startZoneStroke();
+    const cells = new Set<number>();
+    const f = footprint(b.def, b.rot);
+    for (let y = b.y; y < b.y + f.h; y++) for (let x = b.x; x < b.x + f.w; x++) cells.add(this.world.idx(x, y));
+    for (const c of this.world.queueChain(b)) cells.add(c);
+    const ex = this.world.exitAt(b.def, b.x, b.y, b.rot);
+    if (ex && this.world.inBounds(ex.x, ex.y)) cells.add(this.world.idx(ex.x, ex.y));
+    const set = new Set(z.cells);
+    for (const c of cells) {
+      if (this.zoneErase) set.delete(c);
+      else set.add(c);
+    }
+    z.cells = [...set];
+    this.toast(`${this.zoneErase ? '🧽' : '🖌️'} ${t(`b.${b.def.id}`)}`);
+    this.renderSelected();
+    this.updateZonesView();
+  }
+
+  /** Paints the brush (3 × 3 cells) around a cell into the zone, or erases it, as chosen on the panel. */
+  paintZone(cell: number): void {
+    const z = this.editingZone();
+    if (!z) return;
+    const add = !this.zoneErase;
+    const size = this.world.size;
+    const x = cell % size;
+    const y = Math.floor(cell / size);
+    const set = new Set(z.cells);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (!this.world.inBounds(x + dx, y + dy)) continue;
+        const c = (y + dy) * size + x + dx;
+        if (add) set.add(c);
+        else set.delete(c);
+      }
+    }
+    if (set.size === z.cells.length && add) return;
+    z.cells = [...set];
+    this.renderSelected();
+    this.updateZonesView();
+  }
+
+  /** Done painting: an empty zone is dropped; back to the zones window. */
+  private finishZone(): void {
+    const z = this.editingZone();
+    if (z && !z.cells.length) this.world.removeZone(z.id);
+    this.setTool('pan');
+    this.openZones();
+  }
+
+  private openZones(): void {
+    this.closeWindows();
+    this.zonesPanel.hidden = false;
+    this.renderZones();
+    this.updateZonesView();
+  }
+
+  /** Zones window: what zones are for, a card per zone (area, staff steppers, edit, delete), "new zone". */
+  private buildZones(): HTMLElement {
+    const f = el('div', 'finance zones-win');
+    const head = el('div', 'panel-head', `🗺️ ${t('zones')}`);
+    const close = el('button', 'panel-close', '✕');
+    close.addEventListener('click', () => {
+      f.hidden = true;
+      this.updateZonesView();
+    });
+    head.append(close);
+    const add = el('button', 'help-btn green zones-add');
+    // A plain white "+" (the ➕ emoji is a purple square on Windows, odd on a green button).
+    add.append(el('span', 'icon plus-sign', '+'), el('span', '', t('zones.new')));
+    add.addEventListener('click', () => this.editZone(this.world.addZone().id));
+    f.append(head, el('div', 'fin-hint', t('zones.hint')), this.zonesList, add);
+    wrapBody(f);
+    return f;
+  }
+
+  private renderZones(): void {
+    const zones = this.world.zones;
+    const key = zones.map((z) => `${z.id}:${z.cells.length}:${this.world.zonePaths(z)}:${STAFF_KINDS.map((k) => z.staff[k]).join('.')}`).join(',');
+    if (key === this.zonesKey) return;
+    this.zonesKey = key;
+    const list = this.zonesList;
+    list.innerHTML = '';
+    if (!zones.length) list.append(el('div', 'zones-empty', t('zones.empty')));
+    for (const z of zones) {
+      const card = el('div', 'zone-card');
+      const top = el('div', 'zone-top');
+      const dot = el('span', 'zone-dot');
+      dot.style.background = `#${ZONE_COLORS[z.color].toString(16).padStart(6, '0')}`;
+      const name = el('b', 'zone-name', this.zoneName(z.id));
+      const size = el('span', 'zone-size', t('zones.cells').replace('{n}', String(z.cells.length)));
+      const edit = el('button', 'help-btn small', `🖌️ ${t('zones.edit')}`);
+      edit.addEventListener('click', () => this.editZone(z.id));
+      // Deleting asks for a second tap; the zone's staff go on working the whole park.
+      const del = el('button', 'help-btn small danger', '🗑️');
+      del.title = t('zones.delete');
+      del.addEventListener('click', () => {
+        if (!del.classList.contains('armed')) {
+          del.classList.add('armed');
+          del.textContent = t('zones.deleteConfirm');
+          return;
+        }
+        this.world.removeZone(z.id);
+        this.renderZones();
+        this.updateZonesView();
+      });
+      top.append(dot, name, size, edit, del);
+      const staff = el('div', 'zone-staff');
+      for (const kind of STAFF_KINDS) {
+        const minus = el('button', 'step minus', '−');
+        const plus = el('button', 'step plus', '+');
+        const set = (n: number) => {
+          z.staff[kind] = Math.max(0, Math.min(50, n));
+          this.renderZones();
+        };
+        minus.addEventListener('click', () => set(z.staff[kind] - 1));
+        plus.addEventListener('click', () => set(z.staff[kind] + 1));
+        const stepper = el('span', 'stepper');
+        stepper.append(minus, el('b', '', String(z.staff[kind])), plus);
+        const row = el('div', 'zone-kind');
+        const icon = el('span', 'zone-kind-icon', STAFF_ICON[kind]);
+        icon.title = t(`staff.${kind}`);
+        row.append(icon, stepper);
+        staff.append(row);
+      }
+      // Painted around a ride but not over any path: its staff would have nowhere to work.
+      if (z.cells.length && !this.world.zonePaths(z)) card.append(el('div', 'zone-warn', `⚠️ ${t('zones.noPath')}`));
+      card.append(top, staff);
+      list.append(card);
+    }
+  }
+
+  /** What zone a worker works in, in a few words. */
+  private zoneText(w: Worker): string {
+    return w.zoneId ? this.zoneName(w.zoneId) : t('zones.all');
+  }
+
+  // ---------- worker window (RCT staff window): status, work done, patrol zone, follow, fire ----------
+
+  onWorkerSelection(fn: (id: number | null, follow: boolean) => void): void {
+    this.workerListener = fn;
+  }
+
+  showWorker(id: number): void {
+    this.closeWindows();
+    this.workerId = id;
+    this.workerFollow = false;
+    this.workerFireBtn.classList.remove('armed');
+    this.workerPanel.hidden = false;
+    this.syncWorkerView();
+    this.refreshWorker();
+  }
+
+  hideWorker(): void {
+    if (this.workerId === null) return;
+    this.workerId = null;
+    this.workerFollow = false;
+    this.workerPanel.hidden = true;
+    this.syncWorkerView();
+  }
+
+  /** Marker and camera on the worker; their zone is shown on the map while the window is open (RCT). */
+  private syncWorkerView(): void {
+    this.workerFollowBtn.innerHTML = '';
+    this.workerFollowBtn.append(el('span', 'icon', this.workerFollow ? '⏹' : '🎥'), el('span', '', t(this.workerFollow ? 'guest.unfollow' : 'guest.follow')));
+    this.workerFollowBtn.classList.toggle('active', this.workerFollow);
+    this.workerFireBtn.innerHTML = '';
+    this.workerFireBtn.append(el('span', 'icon', '👋'), el('span', '', t('staff.fire')));
+    this.workerFireBtn.classList.remove('armed');
+    this.workerListener(this.workerId, this.workerFollow);
+    this.updateZonesView();
+  }
+
+  /** What the worker is doing now, in a few words. */
+  private workerStatus(w: Worker): string {
+    const b = w.job >= 0 ? this.world.buildings.get(w.job) : undefined;
+    const name = b ? t(`b.${b.def.id}`) : '';
+    if (w.kind === 'janitor' && w.work > 0 && this.world.hasBroken(w.task)) return t('worker.fixing');
+    if (w.kind === 'guard') {
+      const g = w.job >= 0 ? this.sim.guest(w.job) : undefined;
+      if (g) return t(w.work > 0 ? 'worker.calming' : 'worker.toCalm');
+    }
+    if (w.kind === 'janitor') return t(w.work > 0 ? 'worker.sweeping' : w.task >= 0 ? 'worker.toClean' : this.sim.inPatrol(w, w.cell) ? 'worker.walking' : 'worker.toZone');
+    if (w.kind === 'mechanic' && b) {
+      const fixing = b.phase === 'broken';
+      return t(w.work > 0 ? (fixing ? 'worker.repairing' : 'worker.inspecting') : fixing ? 'worker.toRepair' : 'worker.toInspect').replace('{b}', name);
+    }
+    if (w.kind === 'entertainer' && w.work > 0) return t('worker.performing');
+    return t(this.sim.inPatrol(w, w.cell) ? 'worker.walking' : 'worker.toZone');
+  }
+
+  private refreshWorker(): void {
+    const w = this.workerId !== null ? this.sim.workers.find((o) => o.id === this.workerId) : undefined;
+    if (!w) return this.hideWorker();
+    this.workerTitle.textContent = `${STAFF_ICON[w.kind]} ${this.workerName(w)}`;
+    const body = this.workerBody;
+    body.innerHTML = '';
+    const line = el('div', 'guest-status');
+    line.append(el('span', 'guest-status-icon', w.work > 0 ? '🛠️' : '🚶'), el('span', '', this.workerStatus(w)));
+    body.append(line);
+    const facts = el('div', 'guest-facts');
+    const fact = (label: string, value: string) => {
+      const f = el('span');
+      f.append(`${label} `, el('b', '', value));
+      facts.append(f);
+    };
+    if (w.kind === 'mechanic') {
+      // Experience: stars for the level, how much faster than a newcomer, how far to the next level.
+      const level = staffLevel(w.xp);
+      const next = LEVEL_XP[level];
+      const stars = el('span');
+      stars.append(`${t('worker.level')} `, el('b', 'stars-on', '★'.repeat(level)), el('b', 'stars-off', '★'.repeat(LEVEL_XP.length - level)));
+      facts.append(stars);
+      fact(t('worker.speed'), `×${mechanicSpeed(w.xp).toFixed(2).replace(/\.?0+$/, '')}`);
+      if (next !== undefined) fact(t('worker.toNext'), `${w.xp} / ${next}`);
+      fact(t('worker.repairs'), String(w.repairs));
+      fact(t('worker.inspections'), String(w.jobs));
+    } else fact(t(`worker.jobs.${w.kind}`), String(w.jobs));
+    // Janitors also fix what vandals smash.
+    if (w.kind === 'janitor' && w.repairs) fact(t('worker.fixed'), String(w.repairs));
+    fact(t('worker.wage'), `${this.price(STAFF_WAGE)}${t('perMonth')}`);
+    body.append(facts);
+    // The zone button: where they work; a tap moves them to the next zone.
+    const label = `${t('zones.zone')}: ${this.zoneText(w)}`;
+    if (this.workerZoneBtn.textContent !== `📍${label}`) {
+      this.workerZoneBtn.innerHTML = '';
+      this.workerZoneBtn.append(el('span', 'icon', '📍'), el('span', '', label));
+    }
+  }
+
   /** The view marks the selected guest and can follow them with the camera. */
   onGuestSelection(fn: (id: number | null, follow: boolean, firstPerson: boolean) => void): void {
     this.guestListener = fn;
@@ -532,6 +970,10 @@ export class Ui {
    * (the guest window stays open).
    */
   stopFollowing(): void {
+    if (this.workerFollow) {
+      this.workerFollow = false;
+      this.syncWorkerView();
+    }
     if (!this.following && !this.firstPerson) return;
     this.following = false;
     this.firstPerson = false;
@@ -573,6 +1015,8 @@ export class Ui {
         return ['🚪', t('guest.status.leaving')];
       case 'queuing':
         return ['⏳', t('guest.status.queuing').replace('{b}', at)];
+      case 'unqueuing':
+        return ['↩️', t('guest.status.unqueuing').replace('{b}', at)];
       case 'entering':
       case 'inside':
       case 'exiting':
@@ -583,6 +1027,10 @@ export class Ui {
         return ['🪑', t('guest.status.sitting')];
       case 'dancing':
         return ['💃', t('guest.status.dancing')];
+      case 'vandalizing':
+        return ['😠', t('guest.status.vandalizing')];
+      case 'listening':
+        return ['👮', t('guest.status.listening')];
       default:
         if (g.lost > 0) return ['😵‍💫', t('guest.status.lost')];
         if (g.bench >= 0) return ['🚶', t('guest.status.toBench')];
@@ -593,7 +1041,7 @@ export class Ui {
   private refreshGuest(): void {
     const g = this.guestId !== null ? this.sim.guest(this.guestId) : undefined;
     if (!g || g.state === 'gone') return this.hideGuest();
-    this.guestTitle.textContent = `${g.kid ? '🧒' : g.teen ? '🧑‍🎤' : '🧑'} ${t('guest.name').replace('{n}', String(g.id))}`;
+    this.guestTitle.textContent = `${g.kid ? '🧒' : g.teen ? '🧑‍🎤' : g.elder ? '🧓' : '🧑'} ${t('guest.name').replace('{n}', String(g.id))}`;
     const body = this.guestBody;
     body.innerHTML = '';
     const [icon, status] = this.guestStatus(g);
@@ -643,7 +1091,10 @@ export class Ui {
     // Who they came with: a family (kids in it) or friends.
     if (g.group) {
       const n = this.sim.guests.filter((o) => o.group === g.group).length;
-      if (n > 1) fact(t(this.sim.guests.some((o) => o.group === g.group && o.kid) ? 'guest.family' : 'guest.friends'), String(n));
+      if (n > 1) {
+        const members = this.sim.guests.filter((o) => o.group === g.group);
+        fact(t(members.some((o) => o.kid) ? 'guest.family' : members.every((o) => o.elder) ? 'guest.couple' : 'guest.friends'), String(n));
+      }
     }
     body.append(facts);
     // The last few thoughts, newest first.
@@ -697,7 +1148,24 @@ export class Ui {
     const vv = el('b');
     this.parkCells.set('visit', vv);
     visit.append(el('span', '', t('rating.visitors')), vv);
-    f.append(head, big, graph, parts, visit);
+    // Park value: total, its history and what it is made of.
+    const worth = el('div', 'park-rating park-value');
+    const wv = el('b');
+    this.parkCells.set('worth', wv);
+    worth.append(el('span', '', t('value')), wv);
+    const wgraph = el('div', 'park-graph');
+    this.parkCells.set('worthGraph', wgraph);
+    const wparts = el('div', 'fin-block');
+    wparts.append(el('div', 'fin-hint', t('value.hint')));
+    for (const k of VALUE_PARTS) {
+      const row = el('div', 'fin-row');
+      const v = el('b');
+      this.parkCells.set(`worth.${k}`, v);
+      row.append(el('span', '', t(`value.${k}`)), v);
+      wparts.append(row);
+    }
+    f.append(head, big, graph, parts, visit, worth, wgraph, wparts);
+    wrapBody(f);
     return f;
   }
 
@@ -720,6 +1188,10 @@ export class Ui {
       bar.className = ok < 0.4 ? 'lvl-extreme' : ok < 0.75 ? 'lvl-high' : 'lvl-low';
     }
     this.parkCells.get('visit')!.textContent = `${Math.round(this.sim.visitChance() * 100)}%`;
+    const vp = this.sim.valueParts;
+    this.parkCells.get('worth')!.textContent = vp ? this.price(vp.total) : '—';
+    this.parkCells.get('worthGraph')!.innerHTML = valueGraph(this.world.valueHistory);
+    for (const k of VALUE_PARTS) this.parkCells.get(`worth.${k}`)!.textContent = vp ? this.price(vp[k]) : '—';
   }
 
   // ---------- staff ----------
@@ -740,11 +1212,12 @@ export class Ui {
     head.append(close);
     f.append(head);
     const hire = el('div', 'opts first');
+    hire.append(el('div', 'fin-hint', t('staff.wholePark').replace('{w}', `${this.price(STAFF_WAGE)}${t('perMonth')}`)));
     for (const kind of STAFF_KINDS) {
       const count = el('b');
       this.staffCells.set(kind, count);
-      const minus = el('button', 'step', '−');
-      const plus = el('button', 'step', '+');
+      const minus = el('button', 'step minus', '−');
+      const plus = el('button', 'step plus', '+');
       const set = (k: StaffKind, n: number) => {
         this.world.hired[k] = Math.max(0, Math.min(50, n));
         this.refreshStaff();
@@ -753,29 +1226,41 @@ export class Ui {
       plus.addEventListener('click', () => set(kind, this.world.hired[kind] + 1));
       const stepper = el('span', 'stepper');
       stepper.append(minus, count, plus);
-      hire.append(optRow(t(`staff.${kind}`), `${t(`staff.${kind}.hint`)} · ${this.price(STAFF_WAGE)}${t('perMonth')}`, stepper));
+      hire.append(optRow(`${STAFF_ICON[kind]} ${t(`staff.${kind}`)}`, t(`staff.${kind}.hint`), stepper));
     }
     f.append(hire);
-    const dirt = el('div', 'fin-block');
-    for (const key of ['litter', 'vomit', 'fullBins', 'broken', 'overdue']) {
-      const row = el('div', 'fin-row');
-      const v = el('b');
+    // Work zones are in their own window (Planet Coaster style).
+    const zones = el('button', 'help-btn purple zones-open');
+    const zonesLabel = el('span', '');
+    this.staffCells.set('zones', zonesLabel);
+    zones.append(el('span', 'icon', '🗺️'), zonesLabel, el('span', 'row-open', '›'));
+    zones.addEventListener('click', () => this.openZones());
+    f.append(zones);
+    // What there is for them to do: small tiles, two in a row (like the building window).
+    const dirt = el('div', 'ctx-facts staff-facts');
+    for (const key of ['litter', 'vomit', 'fullBins', 'smashed', 'broken', 'overdue']) {
+      const tile = el('div', 'ctx-tile');
+      const v = el('b', 'ctx-tile-value');
       this.staffCells.set(key, v);
-      row.append(el('span', '', t(`dirt.${key}`)), v);
-      dirt.append(row);
+      tile.append(el('span', 'ctx-tile-label', t(`dirt.${key}`)), v);
+      dirt.append(tile);
     }
     f.append(dirt);
+    wrapBody(f);
     return f;
   }
 
   private refreshStaff(): void {
     for (const kind of STAFF_KINDS) this.staffCells.get(kind)!.textContent = String(this.world.hired[kind]);
+    const inZones = this.world.zones.reduce((n, z) => n + STAFF_KINDS.reduce((s, k) => s + z.staff[k], 0), 0);
+    this.staffCells.get('zones')!.textContent = this.world.zones.length ? t('zones.summary').replace('{z}', String(this.world.zones.length)).replace('{n}', String(inZones)) : t('zones');
     const d = this.world.dirtStats();
     this.staffCells.get('litter')!.textContent = this.fmt.format(d.litter);
     this.staffCells.get('vomit')!.textContent = this.fmt.format(d.vomit);
     this.staffCells.get('fullBins')!.textContent = `${d.fullBins} / ${d.bins}`;
     const rides = [...this.world.buildings.values()].filter((b) => b.def.category === 'ride');
     this.staffCells.get('broken')!.textContent = `${rides.filter((b) => b.phase === 'broken').length} / ${rides.length}`;
+    this.staffCells.get('smashed')!.textContent = String(this.world.brokenCount());
     this.staffCells.get('overdue')!.textContent = String(rides.filter((b) => b.phase !== 'broken' && needsInspection(this.world, b)).length);
   }
 
@@ -820,8 +1305,8 @@ export class Ui {
     const opts = el('div', 'opts');
     const loanValue = el('b');
     this.finCells.set('loan', loanValue);
-    const repay = el('button', 'chip-btn', `${t('fin.repay')} ${this.fmt.format(LOAN_STEP)}`);
-    const borrow = el('button', 'chip-btn', `${t('fin.borrow')} ${this.fmt.format(LOAN_STEP)}`);
+    const repay = el('button', 'chip-btn act green', `${t('fin.repay')} ${this.fmt.format(LOAN_STEP)}`);
+    const borrow = el('button', 'chip-btn act orange', `${t('fin.borrow')} ${this.fmt.format(LOAN_STEP)}`);
     this.finCells.set('repay', repay);
     this.finCells.set('borrow', borrow);
     repay.addEventListener('click', () => this.world.repay() && this.refreshFinance());
@@ -834,8 +1319,8 @@ export class Ui {
 
     const feeValue = el('b');
     this.finCells.set('fee', feeValue);
-    const minus = el('button', 'step', '−');
-    const plus = el('button', 'step', '+');
+    const minus = el('button', 'step minus', '−');
+    const plus = el('button', 'step plus', '+');
     const setFee = (v: number) => {
       this.world.entranceFee = Math.max(0, Math.min(MAX_ENTRANCE_FEE, v));
       this.refreshFinance();
@@ -844,9 +1329,13 @@ export class Ui {
     plus.addEventListener('click', () => setFee(this.world.entranceFee + 1));
     const stepper = el('span', 'stepper');
     stepper.append(minus, feeValue, plus);
-    opts.append(optRow(t('fin.fee'), t('fin.feeHint'), stepper));
+    const feeRow = optRow(t('fin.fee'), t('fin.feeHint'), stepper);
+    // What visitors accept as an entrance fee for the rides the park has now (refreshFinance fills it in).
+    this.finCells.set('feeHint', feeRow.querySelector('.opt-hint') as HTMLElement);
+    opts.append(feeRow);
 
     f.append(opts);
+    wrapBody(f);
     return f;
   }
 
@@ -890,8 +1379,8 @@ export class Ui {
 
     const resValue = el('b');
     this.resCells.set('research', resValue);
-    const rMinus = el('button', 'step', '−');
-    const rPlus = el('button', 'step', '+');
+    const rMinus = el('button', 'step minus', '−');
+    const rPlus = el('button', 'step plus', '+');
     const setFunding = (v: number) => {
       this.world.research.funding = Math.max(0, Math.min(3, v)) as Funding;
       this.refreshResearch();
@@ -926,6 +1415,7 @@ export class Ui {
     catRow.append(catText, cats);
     res.append(catRow);
     f.append(res);
+    wrapBody(f);
     return f;
   }
 
@@ -952,6 +1442,7 @@ export class Ui {
     (this.finCells.get('repay') as HTMLButtonElement).disabled = this.world.loan < LOAN_STEP || this.world.money < LOAN_STEP;
     (this.finCells.get('borrow') as HTMLButtonElement).disabled = this.world.loan + LOAN_STEP > MAX_LOAN;
     this.finCells.get('fee')!.textContent = this.world.entranceFee ? this.price(this.world.entranceFee) : t('free');
+    this.finCells.get('feeHint')!.textContent = `${t('fin.feeComfort').replace('{c}', this.price(comfortableFee(this.sim.rideValue())))} · ${t('fin.feeHint')}`;
   }
 
   private refreshResearch(): void {
@@ -1016,6 +1507,7 @@ export class Ui {
   private buildBar(): HTMLElement {
     // [View] | build categories (each opens its menu) | [Demolish] — all buttons the same size.
     const bar = el('div', 'toolbar');
+    dragScroll(bar);
     bar.append(this.toolButton('pan', '✋', t('tool.pan')), el('div', 'bar-sep'));
     for (const id of Object.keys(MENU) as MenuId[]) {
       const b = el('button', 'tool menu-btn');
@@ -1066,7 +1558,7 @@ export class Ui {
     head.append(close);
     this.menu.append(head);
     // Groups one under another (a title over each when there is more than one), each group a single row of cards
-    // that scrolls sideways — finger, trackpad, or the mouse wheel.
+    // that scrolls sideways — finger, trackpad, the mouse wheel, or dragging with the mouse.
     const addRow = (cards: HTMLElement[]) => {
       const row = el('div', 'menu-grid');
       row.append(...cards);
@@ -1079,6 +1571,7 @@ export class Ui {
         },
         { passive: false },
       );
+      dragScroll(row);
       this.menu.append(row);
     };
     if (id === 'paths') {
@@ -1092,6 +1585,7 @@ export class Ui {
       if (groups.length > 1) this.menu.append(el('div', 'menu-sub', t(`sub.${sub}`)));
       addRow(BUILDINGS.filter((d) => d.menu === id && d.sub === sub && this.listed(d)).map((d) => this.card(d)));
     }
+    wrapBody(this.menu);
     this.refreshAffordability();
   }
 
@@ -1162,8 +1656,34 @@ export class Ui {
     this.selectedCost = null;
     const d = BUILDING_BY_ID.get(this.tool);
     const item = PATH_ITEMS.find((p) => p.id === this.tool);
-    this.selected.hidden = !d && !item;
+    const zone = this.tool === 'zone' ? this.editingZone() : undefined;
+    this.selected.hidden = !d && !item && !zone;
     this.selected.innerHTML = '';
+    if (zone) {
+      // Painting a work zone: which, how big, how to paint; "done" goes back to the zones window.
+      const text = el('div');
+      const info = el('div', 'selected-info');
+      info.append(el('b', '', `🖌️ ${this.zoneName(zone.id)}`), el('span', 'cost', ` · ${t('zones.cells').replace('{n}', String(zone.cells.length))}`));
+      text.append(info, el('div', 'selected-hint', t('zones.brushHint')));
+      // Paint / erase: two halves of one switch, the chosen one lit.
+      const mode = el('div', 'brush-mode');
+      for (const erase of [false, true]) {
+        const b = el('button', erase === this.zoneErase ? 'on' : '', erase ? `🧽 ${t('zones.erase')}` : `🖌️ ${t('zones.paint')}`);
+        b.addEventListener('click', () => {
+          this.zoneErase = erase;
+          this.renderSelected();
+        });
+        mode.append(b);
+      }
+      const undo = el('button', 'selected-turn', '↩');
+      undo.title = t('zones.undo');
+      undo.disabled = !this.zoneUndo.length;
+      undo.addEventListener('click', () => this.undoZone());
+      const done = el('button', 'selected-cancel selected-done', `✓ ${t('zones.done')}`);
+      done.addEventListener('click', () => this.finishZone());
+      this.selected.append(text, mode, undo, done);
+      return;
+    }
     if (item) {
       // Path tools: what is being laid, how, and a cancel button.
       const text = el('div');
@@ -1190,7 +1710,11 @@ export class Ui {
     const turn = el('button', 'selected-turn', '🔄');
     turn.title = t('turn.building');
     turn.addEventListener('click', () => this.rotatePlacement());
-    this.selected.append(text, turn, cancel);
+    // Builds the building where it is drawn (a finger can also tap the building itself).
+    const ok = el('button', 'selected-turn selected-ok', '✓');
+    ok.title = t('place.here');
+    ok.addEventListener('click', () => this.emit('placeHere'));
+    this.selected.append(text, turn, ok, cancel);
   }
 
   private price(n: number): string {
@@ -1207,9 +1731,16 @@ export class Ui {
   private shownResearch: string | null = null;
 
   private refresh(): void {
+    // A window or the build menu is open: on a phone the notices would lie over it (CSS hides them then).
+    const open = [this.finance, this.staffPanel, this.zonesPanel, this.researchPanel, this.helpPanel, this.parkPanel, this.guestPanel, this.workerPanel, this.panel, this.menu].some((p) => !p.hidden);
+    this.hint.classList.toggle('under-window', open);
     // Newly researched buildings: a toast each, and the open build menu shows them unlocked.
     const done = this.world.researched.splice(0);
     for (const id of done) this.toast(`🔬 ${t('toast.researched').replace('{b}', t(`b.${id}`))}`);
+    for (const e of this.sim.levelUpToasts.splice(0)) {
+      const w = this.sim.workers.find((o) => o.id === e.worker);
+      if (w) this.toast(`⭐ ${t('toast.levelUp').replace('{w}', this.workerName(w)).replace('{n}', String(e.level))}`);
+    }
     // The open build menu also changes when the item being researched gets its name (its card says "soon").
     const shown = researchRevealed(this.world.research) ? currentResearch(this.world.research)!.id : null;
     if ((done.length || shown !== this.shownResearch) && this.openMenu) this.renderMenu(this.openMenu);
@@ -1229,9 +1760,13 @@ export class Ui {
     this.date.append(season, `${this.world.dayOfMonth} ${t(`month.${m % 12}`)}`, el('span', 'hud-year', ` · ${t('year')} ${Math.floor(m / 12) + 1}`));
     if (!this.finance.hidden) this.refreshFinance();
     if (!this.staffPanel.hidden) this.refreshStaff();
+    if (this.tool === 'zone' && !this.editingZone()) this.setTool('pan');
+    if (!this.zonesPanel.hidden) this.renderZones();
+    this.updateZonesView();
     if (!this.researchPanel.hidden) this.refreshResearch();
     if (!this.parkPanel.hidden) this.refreshParkWindow();
     if (this.guestId !== null) this.refreshGuest();
+    if (this.workerId !== null) this.refreshWorker();
     this.rating.textContent = this.sim.ratingParts ? String(this.world.parkRating) : '—';
     this.rating.parentElement!.classList.toggle('negative', !!this.sim.ratingParts && this.world.parkRating < LOW_RATING);
     this.guests.textContent = this.fmt.format(this.sim.guests.length);
@@ -1258,8 +1793,10 @@ export class Ui {
     complaints.sort((a, b) => b[0] - a[0]);
     const notes: Notice[] = complaints.map((c) => c[1]);
     if (recent(this.sim.lastFeeTooHigh)) notes.push(['fee', '🎟️', t('warn.fee')]);
+    // Vandals smashed something lately, or smashed things still stand unrepaired.
+    if (recent(this.sim.lastVandalism, 20) || recent(this.sim.lastVandalized)) notes.push(['vandalism', '🏚️', t(this.world.staffCount('guard') ? 'warn.vandalismMore' : 'warn.vandalism')]);
     if ([...this.world.buildings.values()].some((b) => b.phase === 'broken')) {
-      notes.push(['broken', '🔧', t(this.world.hired.mechanic ? 'warn.brokenWait' : 'warn.broken')]);
+      notes.push(['broken', '🔧', t(this.world.staffCount('mechanic') ? 'warn.brokenWait' : 'warn.broken')]);
     }
 
     if (hasRide && this.sim.ratingParts && this.world.parkRating < LOW_RATING) notes.push(['lowRating', '⭐', t('warn.lowRating')]);
@@ -1336,6 +1873,7 @@ export class Ui {
       actions.append(b);
     }
     if (actions.childElementCount) f.append(actions);
+    wrapBody(f);
     f.hidden = false;
   }
 
@@ -1365,6 +1903,7 @@ export class Ui {
         // The building where a guest refused last (not the most refusals ever: that may be fixed already).
         return show(this.sim.lastExpensive && this.world.buildings.has(this.sim.lastExpensive.id) ? this.sim.lastExpensive : undefined);
       case 'sick':
+        return [menu('facilities'), staff, bin];
       case 'dirty':
         return [staff, bin];
       case 'queueFull':
@@ -1380,6 +1919,8 @@ export class Ui {
         return [...show(all.find((b) => this.world.hasEntrance(b) && !this.world.connected(b))), tool('path', ICON_PATHS, t('tool.path'))];
       case 'dark':
         return [menu('paths'), { icon: '💡', label: t('b.lamp'), run: () => this.setTool('light') }];
+      case 'vandalism':
+        return [staff];
       case 'lost':
         return [{ icon: 'ℹ️', label: t('b.info'), run: () => this.setTool('info') }];
       case 'wet':
@@ -1406,6 +1947,8 @@ export class Ui {
   closeWindows(): void {
     this.settings.hidden = true;
     this.hideGuest();
+    this.hideWorker();
+    this.zonesPanel.hidden = true;
     this.finance.hidden = true;
     this.parkPanel.hidden = true;
     this.staffPanel.hidden = true;
@@ -1428,7 +1971,7 @@ export class Ui {
       b.tested, r?.excitement, fairPrice(this.world, b), Math.floor(ageMonths(this.world, b)), b.queue.length,
       this.world.hasExit(b), this.sim.queuePlaces(b), Math.round(b.reliability), b.breakdowns,
       Math.floor((this.world.time - b.inspected) / DAY_SECONDS), b.inspectEvery, b.breakdown,
-      b.phase === 'broken' ? this.sim.repairStatus(b) : '',
+      b.phase === 'broken' ? this.sim.repairStatus(b) : '', b.refurbish,
     ].join('|');
     if (key === this.panelKey && this.panel.childElementCount) return;
     this.panelKey = key;
@@ -1480,10 +2023,10 @@ export class Ui {
       }
       // The rest as a small two-column table — the same rows for every building of a kind (zeros included), so the
       // table never shifts: rides 8 rows ('—' until the test run), paid shops 4, free facilities 2.
-      const facts: [string, string][] = [];
+      const facts: [string, string, HTMLElement?][] = [];
       const known = !!r && b.tested;
       if (r) {
-        facts.push([t('panel.reliability'), known ? `${Math.round(b.reliability)}%` : '—']);
+        facts.push([t('panel.reliability'), known ? `${Math.round(b.reliability)}%` : '—', this.refurbishButton(b)]);
         facts.push([t('panel.inspected'), known ? `${Math.floor((this.world.time - b.inspected) / DAY_SECONDS)} ${t('daysAgo')}` : '—']);
         facts.push([t('panel.age'), `${Math.floor(ageMonths(this.world, b))} ${t('months')}`]);
         facts.push([t('panel.breakdowns'), known ? this.fmt.format(b.breakdowns) : '—']);
@@ -1509,16 +2052,30 @@ export class Ui {
     if (d.exit && !this.world.hasExit(b)) this.panel.append(el('div', 'ctx-warn', `⚠️ ${t('warn.noExit')}`));
     // Moving and demolishing are done by holding the building (turn and trash buttons appear over it): a hint.
     this.panel.append(el('div', 'ctx-hint', `✋ ${t('ctx.holdHint')}`));
+    wrapBody(this.panel);
   }
 }
 
 const DAY_ICONS = { day: '☀️', dusk: '🌇', night: '🌙', dawn: '🌅' } as const;
+
+/** How many strokes the zone brush can take back. */
+const ZONE_UNDO_STEPS = 30;
+
+const STAFF_ICON: Record<Worker['kind'], string> = { janitor: '🧹', mechanic: '🔧', entertainer: '🎭', guard: '👮' };
+
+/** A work zone as the map shows it: its cells, color, and whether it is the bright one. */
+export interface ZoneView {
+  cells: number[];
+  color: number;
+  strong: boolean;
+}
 
 /** How many of a guest's thoughts the guest window lists (the newest). */
 const GUEST_THOUGHTS_SHOWN = 3;
 
 /** Thought icons in the guest window (same as the bubbles over heads). */
 const EMOTE_ICONS: Record<Emote, string> = {
+  angry: '😠', vandalism: '🏚️', calmed: '😌',
   thrilled: '🤩', happy: '😊', bored: '🥱', scared: '😱', queasy: '🥴', sick: '🤮', yum: '😋', relief: '😌',
   expensive: '💸', waitTooLong: '⌛', lineFull: '😤', broken: '🔧', dirty: '🗑️', hungry: '🍔', thirsty: '🥤', toilet: '🚻',
   nothingToDo: '😐', leaving: '😞', scenery: '😍', tired: '😩', dark: '😨', picky: '🤷',
@@ -1558,6 +2115,19 @@ function ratingGraph(values: number[]): string {
   </svg>`;
 }
 
+/** Park value per game day, scaled to its own highest value. */
+function valueGraph(values: number[]): string {
+  const W = 300;
+  const H = 70;
+  if (values.length < 2) return `<svg viewBox="0 0 ${W} ${H}"></svg>`;
+  const max = Math.max(1, ...values) * 1.1;
+  const pts = values.map((v, i) => `${((i / (values.length - 1)) * W).toFixed(1)},${(H - (v / max) * H).toFixed(1)}`);
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+    <polyline points="0,${H} ${pts.join(' ')} ${W},${H}" class="graph-fill"/>
+    <polyline points="${pts.join(' ')}" class="graph-line"/>
+  </svg>`;
+}
+
 /** Puts a floating element above a screen point, kept inside the window. */
 function place(e: HTMLElement, p: Point): void {
   const w = e.offsetWidth;
@@ -1582,6 +2152,63 @@ function hudButton(icon: string, label: string, cls = ''): HTMLButtonElement {
   const b = el('button', `hud-btn ${cls}`, icon);
   b.title = label;
   return b;
+}
+
+/** How far (px) the mouse must move with the button down before it scrolls instead of clicking. */
+const DRAG_SCROLL_THRESHOLD = 6;
+
+/**
+ * A sideways-scrolling row can be dragged with the mouse (fingers already scroll it natively). A drag doesn't click
+ * the card it started on.
+ */
+function dragScroll(row: HTMLElement): void {
+  let start: { x: number; left: number; id: number } | null = null;
+  let dragged = false;
+  row.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'mouse' || e.button !== 0 || row.scrollWidth <= row.clientWidth) return;
+    start = { x: e.clientX, left: row.scrollLeft, id: e.pointerId };
+    dragged = false;
+  });
+  row.addEventListener('pointermove', (e) => {
+    if (!start || e.pointerId !== start.id) return;
+    const dx = e.clientX - start.x;
+    if (!dragged && Math.abs(dx) < DRAG_SCROLL_THRESHOLD) return;
+    if (!dragged) {
+      dragged = true;
+      row.classList.add('drag-scrolling');
+      row.setPointerCapture(e.pointerId);
+    }
+    row.scrollLeft = start.left - dx;
+  });
+  const end = (e: PointerEvent) => {
+    if (!start || e.pointerId !== start.id) return;
+    start = null;
+    row.classList.remove('drag-scrolling');
+  };
+  row.addEventListener('pointerup', end);
+  row.addEventListener('pointercancel', end);
+  // The click that ends a drag is swallowed before it reaches the card.
+  row.addEventListener(
+    'click',
+    (e) => {
+      if (!dragged) return;
+      dragged = false;
+      e.stopPropagation();
+      e.preventDefault();
+    },
+    true,
+  );
+}
+
+/**
+ * Moves everything under a window's ribbon into one scrolling box: the ribbon stays outside the scroll, so it never
+ * scrolls away with the content (on iPhone a sticky ribbon inside the scrolling window went along with it).
+ */
+function wrapBody(win: HTMLElement): void {
+  const head = win.firstElementChild;
+  const body = el('div', 'win-body');
+  for (const c of [...win.children]) if (c !== head) body.append(c);
+  win.append(body);
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] {

@@ -25,6 +25,9 @@
   --blue: #4aa0e0;
   --blue-dark: #2f78b8;
   --green: #5db85a;
+  /* Button colors besides blue / green / red (see "Buttons — one look per job"). */
+  --orange: #f0923a;
+  --purple: #9a6fd8;
   --green-dark: #3e8f3c;
   --red: #e8604f;
   --red-dark: #b9402f;
@@ -61,6 +64,16 @@ body {
 #game {
   position: fixed;
   inset: 0;
+}
+
+/*
+ * No page zoom on phones (iPhone: a double tap zoomed the page in and there was no way back — pinch belongs to the
+ * game). `touch-action` on body doesn't reach inside scrolling boxes (windows, menus, the bottom bar), so every UI
+ * element allows only finger scrolling: no double-tap zoom, no pinch zoom.
+ */
+#ui,
+#ui * {
+  touch-action: pan-x pan-y;
 }
 
 #ui {
@@ -118,18 +131,21 @@ body {
   box-shadow: var(--shadow), inset 0 2px 0 #fff;
 }
 
-/* Window header: a gold ribbon across the top (stays put while the window scrolls), title in white. */
+/*
+ * Window header: a gold ribbon across the top, title in white. It sits outside the window's scrolling box
+ * (.win-body), so it stays put while the content scrolls — a sticky ribbon inside the scroll went along with the
+ * content on iPhone.
+ */
 .panel-head,
 .menu-head {
-  position: sticky;
-  /* Sticky offsets count from the padding edge inward: minus the padding keeps the ribbon flush with the top. */
-  top: calc(-1 * var(--pad));
+  position: relative;
+  flex: 0 0 auto;
   z-index: 2;
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  margin: calc(-1 * var(--pad)) calc(-1 * var(--pad)) 12px;
+  margin: calc(-1 * var(--pad)) calc(-1 * var(--pad)) var(--pad);
   padding: 9px 9px 9px var(--pad);
   border-radius: calc(var(--r-lg) - 3px) calc(var(--r-lg) - 3px) 0 0;
   background: linear-gradient(#ffd56f, #f4ae3e);
@@ -244,6 +260,24 @@ body {
   box-shadow: var(--btn-edge-pressed);
 }
 
+/*
+ * Buttons — one look per job, everywhere:
+ *   blue   — look / go somewhere (follow, edit a zone, help steps, turn, undo): .help-btn, .act, .selected-turn
+ *   green  — add / create / confirm (+, new zone, repay, done, build here): .green, .step.plus, .selected-done
+ *   orange — costs money / takes one off (−, refurbish, borrow): .orange, .step.minus
+ *   purple — zones and special views (a worker's zone, work zones, first person): .purple
+ *   red    — take away / cancel (delete, fire, cancel, close): .danger, .selected-cancel, .panel-close
+ *   white  — pick one of several, the picked one gold (inspection interval, research kinds, paint / erase): .chip-btn
+ */
+.help-btn,
+.chip-btn.act {
+  background: linear-gradient(#72bdf2, var(--blue)) !important;
+  border: none !important;
+  color: #fff !important;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.25);
+  box-shadow: var(--btn-edge);
+}
+
 /* Text button with an icon (help actions, follow, settings). */
 .help-btn {
   display: inline-flex;
@@ -251,31 +285,173 @@ body {
   gap: 6px;
   padding: 9px 14px;
   border-radius: var(--r-md);
-  background: var(--raised) !important;
-  border: 2px solid var(--line-strong) !important;
   font-weight: 800;
-  box-shadow: 0 3px 0 var(--line-strong);
 }
 
+/* Work zones window: a card per zone — color, name, size, edit / delete, then staff steppers. */
+.zones-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.zones-empty {
+  padding: 14px 10px;
+  text-align: center;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.zone-card {
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: var(--raised);
+  border: 2px solid var(--line);
+}
+
+.zone-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.zone-dot {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1px var(--line-strong);
+}
+
+.zone-name {
+  font-size: 15px;
+}
+
+.zone-size {
+  flex: 1 1 auto;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+/* Zone brush: paint / erase switch on the bottom panel. */
+.brush-mode {
+  flex: 0 0 auto;
+  display: flex;
+  padding: 3px;
+  gap: 3px;
+  border-radius: var(--r-sm);
+  background: var(--raised);
+  border: 2px solid var(--line);
+}
+
+.brush-mode button {
+  padding: 6px 9px;
+  border-radius: calc(var(--r-sm) - 3px);
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.brush-mode button.on {
+  background: var(--gold-bg) !important;
+  color: var(--text) !important;
+  box-shadow: inset 0 0 0 1.5px var(--gold);
+}
+
+.zone-warn {
+  margin-top: 6px;
+  font-size: 12px;
+  font-weight: 750;
+  color: var(--red-dark);
+}
+
+/* Staff of a zone: icon and − n + for each kind, two in a row. */
+.zone-staff {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 12px;
+  margin-top: 8px;
+}
+
+.zone-kind {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.zone-kind-icon {
+  font-size: 17px;
+}
+
+.zones-add,
+.zones-open {
+  width: 100%;
+  justify-content: center;
+}
+
+.zones-open {
+  margin: 8px 0 10px;
+}
+
+/* Staff window: what there is to do, as tiles. */
+.staff-facts {
+  margin-top: 2px;
+}
+
+.zones-open .row-open {
+  margin-left: auto;
+  color: #fff;
+}
+
+.help-btn.small {
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  font-size: 12.5px;
+}
+
+.row-open {
+  flex: 0 0 auto;
+  font-size: 22px;
+  font-weight: 900;
+  color: var(--muted);
+}
+
+.help-btn.armed {
+  background: linear-gradient(#ff8a78, var(--red)) !important;
+  color: #fff !important;
+}
+
+/* A switched-on toggle (following a guest): gold, like a picked choice. */
 .help-btn.active {
   background: var(--gold-bg) !important;
-  border-color: var(--gold) !important;
-  box-shadow: 0 3px 0 var(--gold-dark);
+  color: var(--text) !important;
+  text-shadow: none;
+  box-shadow: inset 0 0 0 2px var(--gold), 0 3px 0 var(--gold-dark);
 }
 
 .help-btn.danger {
   background: linear-gradient(#ff8a78, var(--red)) !important;
-  border-color: var(--red-dark) !important;
   color: #fff !important;
   text-shadow: 0 1px 0 rgba(0, 0, 0, 0.25);
-  box-shadow: 0 3px 0 var(--red-dark);
+  box-shadow: var(--btn-edge);
 }
 
+/* Buttons at the bottom of a window: they share each row evenly (no ragged gap on the right). */
 .help-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 12px;
+}
+
+.help-actions > .help-btn {
+  flex: 1 1 auto;
+  justify-content: center;
 }
 
 /* Group title in a menu: small heavy label with a line running to the right. */
@@ -410,6 +586,12 @@ body {
   border-radius: 50%;
 }
 
+/* Full screen: right under "rotate". */
+.map-btn.map-btn-2 {
+  top: calc(var(--gap) + 52px + 50px + env(safe-area-inset-top));
+  color: var(--text);
+}
+
 .settings {
   pointer-events: auto;
   position: absolute;
@@ -425,6 +607,13 @@ body {
 }
 
 /* ---------- notices (bottom right) and toast ---------- */
+
+/* On a phone, windows take the lower part of the screen: the notices step aside while one is open. */
+@media (max-width: 560px) {
+  .notices.under-window {
+    display: none;
+  }
+}
 
 .notices {
   position: absolute;
@@ -624,9 +813,21 @@ body {
   width: var(--win-w);
   box-sizing: border-box;
   max-height: calc(100% - var(--bar-h) - 80px);
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   padding: var(--pad);
   border-radius: var(--r-lg);
+}
+
+/* Dragged with the mouse: no snapping fights the drag, no text gets selected. */
+.drag-scrolling {
+  scroll-snap-type: none !important;
+  cursor: grabbing;
+}
+
+.drag-scrolling * {
+  cursor: grabbing !important;
 }
 
 .menu-grid {
@@ -786,6 +987,16 @@ body {
   background: linear-gradient(#ff8a78, var(--red)) !important;
 }
 
+/* "Done" (patrol zone): finishing, not cancelling. */
+.selected button:disabled {
+  opacity: 0.4;
+}
+
+.selected-turn.selected-ok,
+.selected-cancel.selected-done {
+  background: linear-gradient(#86d383, var(--green)) !important;
+}
+
 .selected-turn {
   background: linear-gradient(#72bdf2, var(--blue)) !important;
   font-size: 16px;
@@ -809,7 +1020,9 @@ body {
   left: var(--gap);
   width: var(--win-w);
   max-height: calc(100% - var(--bar-h) - 80px);
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   padding: var(--pad);
   border-radius: var(--r-lg);
   animation: window-in 0.22s cubic-bezier(0.3, 1.5, 0.6, 1);
@@ -923,7 +1136,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 11px 10px;
+  padding: 8px 10px;
 }
 
 .opt + .opt {
@@ -1159,6 +1372,25 @@ body {
   border-top: 1px solid var(--line);
 }
 
+/* Everything under the ribbon: the only part of a window that scrolls (to the window's edges, padding inside). */
+.win-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  /* Out to the side edges (the scrollbar sits at the border), but not to the bottom one: the window's own padding
+     keeps the same gap under the content as the ribbon leaves above it, scrolled or not. */
+  margin: 0 calc(-1 * var(--pad)) -6px;
+  /* 6 px of the bottom gap inside the scroll box: room for the buttons' bottom edge and shadow (they were cut). */
+  padding: 0 var(--pad) 6px;
+}
+
+.menu-head + .win-body > .menu-sub:first-child {
+  margin-top: 0;
+}
+
+.panel-head + .win-body > .fin-block:first-child,
 .panel-head + .fin-block {
   margin-top: 0;
   padding-top: 0;
@@ -1290,6 +1522,38 @@ body {
   height: 8px;
 }
 
+/* Ride window, reliability tile: "refurbish" button (or "waiting" note) under the number. */
+.ctx-tile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.refurbish-btn {
+  flex: 0 0 auto;
+  padding: 4px 8px !important;
+  font-size: 11.5px !important;
+  white-space: nowrap;
+}
+
+.refurbish-wait {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  font-weight: 750;
+  color: var(--muted);
+}
+
+/* A mechanic's experience: gold stars earned, grey ones still to come. */
+.stars-on {
+  color: #f0b429;
+}
+
+.stars-off {
+  color: var(--line-strong);
+}
+
 /* Money, spent, items: one line of small facts. */
 .guest-facts {
   display: flex;
@@ -1335,7 +1599,9 @@ body {
   left: var(--gap);
   width: var(--win-w);
   max-height: calc(100% - var(--bar-h) - 80px);
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   padding: var(--pad);
   border-radius: var(--r-lg);
   animation: window-in 0.22s cubic-bezier(0.3, 1.5, 0.6, 1);
@@ -1635,6 +1901,18 @@ body {
   overflow: hidden;
 }
 
+/* "💥" when a vandal smashes something, "✨" when a janitor fixes it: bigger, no money color. */
+.pop-bang,
+.pop-fix {
+  font-size: 22px;
+}
+
+/* A mechanic's new level: a big gold star with the number. */
+.pop-level {
+  font-size: 24px;
+  color: #ffd84a;
+}
+
 .popup {
   position: absolute;
   left: 0;
@@ -1775,6 +2053,27 @@ body {
 /* ---------- phones ---------- */
 
 @media (max-width: 560px) {
+  /* Zone brush on a phone: the paint / erase switch gets a row of its own under the title. */
+  .selected:has(.brush-mode) {
+    flex-wrap: wrap;
+    left: var(--gap);
+    right: var(--gap);
+  }
+
+  .selected:has(.brush-mode) > div:first-child {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .brush-mode {
+    order: 3;
+    flex: 1 1 100%;
+  }
+
+  .brush-mode button {
+    flex: 1 1 0;
+  }
+
   :root {
     --bar-h: 68px;
     --gap: 6px;
@@ -1956,4 +2255,202 @@ body {
   .hud-date {
     display: none !important;
   }
+}
+
+/* ---------- buttons (v0.53.5) ----------
+ * Soft buttons: not the old chunky "3D" (a 3 px dark lower edge, a strong gradient, a stepped shadow) and not flat
+ * squares either — a light sheen at the top, a thin darker lower edge (2 px, in the button's own color), a soft
+ * shadow, rounder corners; pressed, it sinks 1 px onto its edge. One rule for all colored buttons; each color
+ * class only sets --c (the color) and --c-dark (its edge). Colors keep their jobs (see "Buttons — one look per job").
+ */
+:root {
+  --btn-edge: none;
+  --btn-edge-pressed: none;
+  --orange-dark: #c76d1d;
+  --purple-dark: #7552ad;
+}
+
+#ui button {
+  text-shadow: none !important;
+}
+
+.step,
+.help-btn,
+.chip-btn.act,
+.selected-turn,
+.selected-cancel,
+.panel-close,
+.menu-close,
+.round {
+  --c: var(--blue);
+  --c-dark: var(--blue-dark);
+  background: linear-gradient(rgba(255, 255, 255, 0.24), rgba(255, 255, 255, 0) 55%), var(--c) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 2px 0 var(--c-dark), 0 3px 6px rgba(40, 25, 10, 0.16) !important;
+  color: #fff !important;
+  border-radius: 12px;
+}
+
+#ui .step:active,
+#ui .help-btn:active,
+#ui .chip-btn.act:active,
+#ui .selected-turn:active,
+#ui .selected-cancel:active,
+#ui .panel-close:active,
+#ui .menu-close:active,
+#ui .round:active {
+  transform: translateY(1px) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 1px 0 var(--c-dark), 0 1px 3px rgba(40, 25, 10, 0.14) !important;
+}
+
+/* − / + and the window close buttons are round. */
+.step,
+.panel-close,
+.menu-close {
+  border-radius: 50% !important;
+}
+
+/* Take away / cancel: red. */
+.help-btn.danger,
+.help-btn.armed,
+.selected-cancel,
+.panel-close,
+.menu-close,
+.round.del {
+  --c: var(--red);
+  --c-dark: var(--red-dark);
+}
+
+.round.del.armed {
+  --c: var(--red-dark);
+  --c-dark: #8f2e21;
+}
+
+/* Done / confirm / add: green. */
+.selected-cancel.selected-done,
+.selected-turn.selected-ok,
+.help-btn.green,
+.chip-btn.act.green,
+.step.plus {
+  --c: var(--green);
+  --c-dark: var(--green-dark);
+}
+
+/* Costs money / takes one off: orange. */
+.chip-btn.act.orange,
+.help-btn.orange,
+.step.minus {
+  --c: var(--orange);
+  --c-dark: var(--orange-dark);
+}
+
+/* Zones and special views: purple. */
+.help-btn.purple,
+.chip-btn.act.purple {
+  --c: var(--purple);
+  --c-dark: var(--purple-dark);
+}
+
+/* Other buttons (choices, cards, bar tiles): a press shrinks them a little. */
+#ui button:active {
+  transform: scale(0.97);
+}
+
+/* Choices: white with a thin border and a soft lower edge; the picked one gold. */
+.chip-btn:not(.act),
+.card {
+  box-shadow: 0 2px 0 var(--line-strong) !important;
+}
+
+.help-btn.active,
+.inspect-btn.on,
+.res-cat.on,
+.brush-mode button.on,
+.card.active {
+  background: var(--gold-bg) !important;
+  box-shadow: inset 0 0 0 2px var(--gold), 0 2px 0 var(--gold-dark) !important;
+  color: var(--text) !important;
+}
+
+/* Round buttons over a lifted building hover over the map: a bigger soft shadow. */
+.round {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 2px 0 var(--c-dark), 0 4px 10px rgba(40, 25, 10, 0.25) !important;
+  border-radius: 50% !important;
+}
+
+/* Top bar / map buttons and the bottom bar tiles: flat cream tiles, a soft drop shadow only. */
+.hud-btn,
+.map-btn {
+  box-shadow: 0 2px 6px rgba(60, 40, 20, 0.16) !important;
+}
+
+.tool {
+  background: linear-gradient(#fffdf7, #fdf2dc) !important;
+  border-width: 2px !important;
+  box-shadow: 0 2px 0 var(--edge-dark) !important;
+}
+
+.tool .icon {
+  filter: none;
+}
+
+.tool.active {
+  background: linear-gradient(#ffe69a, #f8c55a) !important;
+  border-color: var(--gold-dark) !important;
+  box-shadow: 0 2px 0 var(--gold-dark) !important;
+  transform: none;
+}
+
+/* Round badges in the top bar, the notices and the build cards: flat too. */
+.hud-icon,
+.hud-money .hud-icon,
+.notice-icon,
+.card .icon {
+  box-shadow: none !important;
+}
+
+.hud-money .hud-icon {
+  box-shadow: inset 0 0 0 2px #f0b93a !important;
+}
+
+/* A tile with a button (reliability + "refurbish"): the text on the left, the button the right side, full height. */
+.ctx-tile.with-btn {
+  flex-direction: row;
+  align-items: stretch;
+  gap: 6px;
+  padding-right: 5px;
+}
+
+.ctx-tile-text {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.refurbish-btn {
+  flex: 0 0 auto;
+  display: flex !important;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 3px 9px !important;
+  border-radius: var(--r-sm) !important;
+  border: none !important;
+  color: #fff !important;
+  font-size: 11px !important;
+  font-weight: 750;
+  line-height: 1.15;
+}
+
+.refurbish-btn b {
+  font-size: 12.5px;
+}
+
+/* A plain "+" in place of an emoji icon ("New zone"): bold, white like the label. */
+.plus-sign {
+  font-size: 19px;
+  font-weight: 900;
+  line-height: 1;
 }

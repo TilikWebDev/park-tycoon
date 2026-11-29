@@ -16,4 +16,16 @@ export interface Platform {
   getLanguage(): string;
   /** Called once the first frame is shown and the game is playable. */
   gameReady(): void;
+  /**
+   * Full screen, if the game may switch it itself (a browser page; not on iPhone, where Safari doesn't allow it, and
+   * not where the host platform owns the screen). Null — no full-screen button.
+   */
+  fullscreen: Fullscreen | null;
+}
+
+export interface Fullscreen {
+  isOn(): boolean;
+  toggle(): Promise<void>;
+  /** Called when full screen turns on or off (also by the browser itself, e.g. with Esc). */
+  onChange(cb: () => void): void;
 }

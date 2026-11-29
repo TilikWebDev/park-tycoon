@@ -1,4 +1,4 @@
-import type { Platform } from './Platform';
+import type { Fullscreen, Platform } from './Platform';
 
 /**
  * `?save=name` in the address keeps a separate park under its own key (for testing without touching the main park).
@@ -40,4 +40,33 @@ export class LocalPlatform implements Platform {
   }
 
   gameReady(): void {}
+
+  readonly fullscreen = browserFullscreen();
+}
+
+/** Older Safari (iPad) has only the webkit-prefixed full-screen API. */
+type WebkitDocument = Document & { webkitFullscreenEnabled?: boolean; webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => Promise<void> };
+type WebkitElement = HTMLElement & { webkitRequestFullscreen?: () => Promise<void> };
+
+/** The page's own full screen, where the browser allows it (not on iPhone). */
+function browserFullscreen(): Fullscreen | null {
+  const doc = document as WebkitDocument;
+  const root = document.documentElement as WebkitElement;
+  if (!(doc.fullscreenEnabled || doc.webkitFullscreenEnabled)) return null;
+  const isOn = () => !!(doc.fullscreenElement ?? doc.webkitFullscreenElement);
+  return {
+    isOn,
+    async toggle() {
+      try {
+        if (isOn()) await (doc.exitFullscreen ?? doc.webkitExitFullscreen)?.call(doc);
+        else await (root.requestFullscreen ?? root.webkitRequestFullscreen)?.call(root);
+      } catch {
+        // Refused (not from a tap, or the browser said no): the button just stays as it was.
+      }
+    },
+    onChange(cb) {
+      document.addEventListener('fullscreenchange', cb);
+      document.addEventListener('webkitfullscreenchange', cb);
+    },
+  };
 }

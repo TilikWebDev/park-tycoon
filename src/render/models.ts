@@ -539,7 +539,8 @@ const builders: Record<string, Builder> = {
       ring(c, 0.2, 0.02, WHITE, 0, -0.38, 0);
       g.add(c);
       cabins.push(c);
-      seats.push(anchor(c, 0, -0.38, 0));
+      // Two seats side by side, facing out of the wheel.
+      for (let s = 0; s < def.cabinSeats; s++) seats.push(anchor(c, def.cabinSeats > 1 ? (s ? 0.075 : -0.075) : 0, -0.38, 0));
     }
     const place = (rot: number) => {
       wheel.rotation.z = rot;
@@ -623,10 +624,11 @@ const builders: Record<string, Builder> = {
       for (const z of [0.28, 1.28]) ball(g, 0.026, glow(i % 2 ? 0xffd23f : WHITE, (i % 2) as 0 | 1), 0.6 + i * 0.19, 0.97, z);
     }
 
-    // Train: 6 rounded cars, one rider each, parked at the station between sessions.
+    // Train: one rounded car per place (def.capacity), one rider each, parked at the station between sessions.
     let station = 0;
     let best = Infinity;
-    const stop = v(1.75, 0.5, 0.55);
+    // Where the first car stops: far enough along the station that the whole train (8 cars) stands under its roof.
+    const stop = v(2.12, 0.5, 0.55);
     for (let i = 0; i < 400; i++) {
       const d = curve.getPointAt(i / 400).distanceToSquared(stop);
       if (d < best) {
@@ -636,7 +638,7 @@ const builders: Record<string, Builder> = {
     }
     const cars: THREE.Group[] = [];
     const seats: THREE.Object3D[] = [];
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < def.capacity; i++) {
       const car = new THREE.Group();
       const c = i === 0 ? GOLD : PALETTE[(i + 1) % PALETTE.length];
       rbox(car, 0.21, 0.08, 0.25, c, 0, -0.01, 0, 0.035);
@@ -1009,6 +1011,28 @@ const builders: Record<string, Builder> = {
     plate.position.set(0.5, 0.875, 0.8395);
     g.add(plate);
     return { hidden: true, staff: [] }; // no attendant at the toilets
+  },
+
+  firstaid(g) {
+    // A small white clinic: a flat roof with a red cross sign on top, a pale-blue door with a red cross over it,
+    // a window on each side. Guests go in to lie down (not drawn inside).
+    const RED = 0xd9534f;
+    rbox(g, 0.88, 0.05, 0.8, 0xc9c2b4, 0.5, 0, 0.48, 0.02);
+    rbox(g, 0.82, 0.82, 0.68, WHITE, 0.5, 0.04, 0.47, 0.04);
+    rbox(g, 0.9, 0.08, 0.76, RED, 0.5, 0.86, 0.47, 0.03);
+    // Door and windows on the front (+z).
+    rbox(g, 0.28, 0.56, 0.04, 0x9cc8e6, 0.5, 0.05, 0.82, 0.03);
+    ball(g, 0.02, GOLD, 0.6, 0.32, 0.845);
+    for (const x of [0.2, 0.8]) rbox(g, 0.16, 0.18, 0.03, 0xbfe3f5, x, 0.42, 0.82, 0.02);
+    // Red cross plate over the door.
+    rbox(g, 0.26, 0.2, 0.025, WHITE, 0.5, 0.64, 0.83, 0.02);
+    rbox(g, 0.16, 0.05, 0.02, RED, 0.5, 0.715, 0.845, 0.008);
+    rbox(g, 0.05, 0.16, 0.02, RED, 0.5, 0.655, 0.845, 0.008);
+    // A big cross sign standing on the roof, seen from afar.
+    rbox(g, 0.36, 0.3, 0.05, WHITE, 0.5, 0.94, 0.5, 0.03);
+    rbox(g, 0.26, 0.08, 0.06, RED, 0.5, 1.05, 0.5, 0.01);
+    rbox(g, 0.08, 0.24, 0.06, RED, 0.5, 0.97, 0.5, 0.01);
+    return { hidden: true, staff: [] };
   },
 
   // ---------- decor ----------

@@ -27,8 +27,14 @@ export const INTEREST_RATE = 0.01;
 
 export const MAX_ENTRANCE_FEE = 50;
 export const MAX_PRICE = 50;
-/** When the park charges for entry, guests expect rides and shops to be this much cheaper. */
-export const FEE_PRICE_EXPECTATION = 0.85;
+/**
+ * When the park charges for entry, guests expect rides and shops to be cheaper — the more so the higher the fee
+ * (3 % per coin, at most 40 %): an entrance fee is a choice between ticket money at the gate and inside, not a free
+ * extra (it was a flat 15 %, and the balance audit showed a fee of 10 doubling the profit).
+ */
+export function feePriceExpectation(fee: number): number {
+  return fee > 0 ? Math.max(0.6, 1 - 0.03 * fee) : 1;
+}
 
 export interface MonthReport {
   /** Months since the park opened (0 = first month). */
@@ -54,12 +60,31 @@ export function totalExpense(r: MonthReport): number {
   return EXPENSE_KINDS.reduce((s, k) => s + (r.expense[k] ?? 0), 0);
 }
 
+/** Above the fair price guests pay less and less often; at this many times the fair price — nobody. */
+export const MAX_PRICE_RATIO = 1.5;
+
 /**
- * Will a guest pay `price` for something whose fair price is `fair`? Up to the fair price — always;
- * up to twice the fair price — less and less likely; above that — never. Free is always fine.
+ * Will a guest pay `price` for something whose fair price is `fair`? Up to the fair price — always; up to
+ * MAX_PRICE_RATIO times it — less and less likely; above that — never. Free is always fine.
+ * (Was "up to twice": a ride full of the few who still paid made overcharging by half more profitable than fair
+ * prices — the balance audit showed +84 %. Now a little over fair can still pay off, overcharging doesn't.)
  */
 export function willPay(price: number, fair: number, roll: number): boolean {
   if (price <= 0) return true;
   const ratio = price / Math.max(1, fair);
-  return ratio <= 1 || roll < 2 - ratio;
+  return ratio <= 1 || roll < (MAX_PRICE_RATIO - ratio) / (MAX_PRICE_RATIO - 1);
+}
+
+/**
+ * Visitors who come with this entrance fee, 0..1, for a park whose rides are worth `rideValue` (sum of their default
+ * ticket prices): up to `comfortableFee` everyone, then fewer and fewer.
+ */
+export function feeTolerance(fee: number, rideValue: number): number {
+  if (fee <= 0) return 1;
+  return Math.max(0, Math.min(1, 1.4 - fee / (5 + rideValue * 0.6)));
+}
+
+/** The highest entrance fee that keeps every visitor (the finance window tells the player). */
+export function comfortableFee(rideValue: number): number {
+  return Math.floor(0.4 * (5 + rideValue * 0.6));
 }

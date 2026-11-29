@@ -13,7 +13,8 @@ export type Funding = 0 | 1 | 2 | 3;
 export const FUNDING_LEVELS: Funding[] = [0, 1, 2, 3];
 /** Coins a month and research points a month for each funding level (none, low, normal, high). */
 export const FUNDING_COST = [0, 100, 250, 500];
-export const FUNDING_POINTS = [0, 1, 2.2, 4];
+// +25 % (v0.45.3, balance audit): with the newer rides the last items came after three years, the coaster at ~34 mo.
+export const FUNDING_POINTS = [0, 1.25, 2.75, 5];
 /** A new park funds research at this level. */
 export const DEFAULT_FUNDING: Funding = 1;
 
@@ -48,6 +49,8 @@ export const RESEARCH: { id: string; points: number }[] = [
   { id: 'souvenirs', points: 3 },
   // v0.42: added at the end, so older saves keep their order.
   { id: 'drop', points: 6 },
+  // v0.48: at the end as well (first aid, a service).
+  { id: 'firstaid', points: 3 },
 ];
 
 /** Research priorities: the build-menu categories the player can check. */

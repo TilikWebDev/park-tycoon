@@ -19,8 +19,8 @@ import {
   pathLength,
   type Point3,
 } from '../game/gate';
-import { BENCH_OFFSET, BENCH_SEAT_Y, ENTERTAIN_RADIUS, LOOSE_BALLOON_LIFE, walkInTime, type Guest, type Simulation, type Worker } from '../game/Simulation';
-import { turnOffset, type Building, type World } from '../game/World';
+import { BENCH_OFFSET, BENCH_SEAT_Y, ENTERTAIN_RADIUS, LOOSE_BALLOON_LIFE, walkInTime, type Guest, type GuestState, type Simulation, type Worker } from '../game/Simulation';
+import { turnOffset, type Building, type PathItem, type World } from '../game/World';
 import { toonMaterial, walkU, type Model } from './models';
 
 const MAX = 3000;
@@ -39,6 +39,21 @@ const KID_HEAD = 1.22;
  * next to people (was 1, ~0.7 of a cell — people looked a bit too big). The measures above are scaled by it.
  */
 const PERSON_SCALE = 0.85;
+/** Width and depth of the body against its height (1 — as built; people looked stout). */
+const SLIM = 0.82;
+/** Where on its cell each path item stands (unturned), as ParkView draws them: a vandal faces it. */
+const ITEM_SPOT: Record<PathItem, [number, number]> = { bin: [0.34, -0.34], lamp: [0.38, 0.38], bench: [BENCH_OFFSET, 0] };
+/** Walking back out of a line: the side of it they pass the others on, and how far (cells) they ease in and out. */
+const OUT_SIDE = 0.26;
+const OUT_BLEND = 0.6;
+/**
+ * On the paths a change of state (walking → in line, in line → walking back out, …) can move the drawn guest by a
+ * fraction of a cell at once; instead the old spot fades into the new one over EASE_TIME seconds. Bigger moves
+ * (EASE_MAX cells and more) are real jumps and are not eased.
+ */
+const EASED_STATES = new Set<GuestState>(['idle', 'walking', 'queuing', 'unqueuing', 'leaving', 'dancing']);
+const EASE_TIME = 0.25;
+const EASE_MAX = 1.2;
 /** Head size of people (hair and caps with it) relative to the body: a little smaller than the old chibi heads. */
 const HEAD_SCALE = 0.85;
 
@@ -216,6 +231,10 @@ export class Crowd {
   private readonly base = new THREE.Matrix4();
   private readonly local = new THREE.Matrix4();
   private readonly out = new THREE.Matrix4();
+  /** Narrower across and front to back, same height (see draw). */
+  private readonly slim = new THREE.Matrix4().makeScale(SLIM, 1, SLIM);
+  private readonly unit = new THREE.Matrix4();
+  private readonly slimBase = new THREE.Matrix4();
   private readonly zero = new THREE.Matrix4().makeScale(0, 0, 0);
   private readonly color = new THREE.Color();
   private readonly v = new THREE.Vector3();
@@ -301,7 +320,7 @@ export class Crowd {
     }
     this.draw(this.cashierPose(BOOTH_SIDE, time), this.cashierLook(BOOTH_SIDE));
     for (const w of this.sim.workers) {
-      const look = w.kind === 'mechanic' ? this.mechanic : w.kind === 'entertainer' ? MASCOTS[w.id % MASCOTS.length] : this.janitor;
+      const look = w.kind === 'mechanic' ? this.mechanic : w.kind === 'guard' ? this.guard : w.kind === 'entertainer' ? MASCOTS[w.id % MASCOTS.length] : this.janitor;
       this.draw(this.workerPose(w, time), look);
     }
     this.drawLooseBalloons(time);
@@ -320,6 +339,9 @@ export class Crowd {
     const head = (look.kid ? KID_HEAD : look.teen ? TEEN_HEAD : 1) * (look.headScale ?? HEAD_SCALE);
     this.q.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, p.yaw);
     this.base.compose(this.v.set(p.x, p.y, p.z), this.q, this.s.set(scale, scale, scale));
+    // People are a bit slimmer than they are tall (body, arms, legs and what they hold — not the head); mascot
+    // costumes stay round.
+    this.slimBase.multiplyMatrices(this.base, look.costume ? this.unit : this.slim);
     for (const { mesh, def } of this.parts) {
       if (def.show && !def.show(look)) {
         mesh.setMatrixAt(n, this.zero);
@@ -331,7 +353,7 @@ export class Crowd {
       else if (def.group === 'umbrella') this.local.makeRotationZ(p.sway * 0.3).setPosition(ax, ay + p.bob, az);
       else if (def.group === 'tool') this.local.makeRotationY(p.sway).setPosition(ax, ay + p.bob, az);
       else this.local.makeRotationX(def.limb ? p.limbs[def.limb] : 0).setPosition(ax, ay + p.bob, az);
-      this.out.multiplyMatrices(this.base, this.local);
+      this.out.multiplyMatrices(def.group === 'head' ? this.base : this.slimBase, this.local);
       mesh.setMatrixAt(n, this.out);
       mesh.setColorAt(n, this.color.set(def.color(look)));
     }
@@ -346,7 +368,8 @@ export class Crowd {
 
   private walking(p: Pose, g: Guest, time: number): void {
     const phase = time * (g.kid ? 14 : 11) * g.speed + g.id;
-    const s = Math.sin(phase) * 0.6;
+    // The elderly take shorter steps.
+    const s = Math.sin(phase) * (g.elder ? 0.38 : 0.6);
     // A balloon holder keeps the right arm up.
     this.setLimbs(p, s, -s, -s * 0.8, g.balloon ? -0.5 : s * 0.8);
     p.bob = Math.abs(Math.sin(phase)) * 0.02;
@@ -359,6 +382,12 @@ export class Crowd {
     const p = this.guestPose(g, time);
     out.set(p.x, p.y + (NECK + 0.3 * HEAD_SCALE) * bodyScale(g.kid, g.teen), p.z);
     return p.visible;
+  }
+
+  /** Point just above a worker's head (for the selection marker and picking). */
+  workerHead(w: Worker, time: number, out: THREE.Vector3): void {
+    const p = this.workerPose(w, time);
+    out.set(p.x, p.y + (NECK + 0.3 * HEAD_SCALE) * bodyScale(false), p.z);
   }
 
   /** Guest not drawn (the one whose eyes the first-person camera uses), or null. */
@@ -377,7 +406,49 @@ export class Crowd {
     return p.yaw;
   }
 
+  /** Per guest on the paths: last state and drawn spot, and the offset still fading out after a change of state. */
+  private readonly ease = new Map<number, { state: GuestState; x: number; z: number; time: number; ox: number; oz: number; t0: number }>();
+
+  /** The guest's pose, with the jump of a state change on the paths eased out (see EASED_STATES). */
   private guestPose(g: Guest, time: number): Pose {
+    const p = this.rawPose(g, time);
+    let e = this.ease.get(g.id);
+    if (!p.visible || !EASED_STATES.has(g.state)) {
+      if (e) this.ease.delete(g.id);
+      return p;
+    }
+    if (!e) {
+      // Forget guests long gone now and then (they are dropped from the simulation without a last pose).
+      if (this.ease.size > this.sim.guests.length + 100) this.ease.clear();
+      this.ease.set(g.id, (e = { state: g.state, x: p.x, z: p.z, time, ox: 0, oz: 0, t0: time }));
+      return p;
+    }
+    // The pose may be asked several times a frame (drawing, the follow camera): the state is tracked once per time.
+    if (time !== e.time) {
+      if (e.state !== g.state) {
+        const k = Math.exp(-(e.time - e.t0) / EASE_TIME);
+        const dx = e.x + e.ox * k - p.x;
+        const dz = e.z + e.oz * k - p.z;
+        const far = Math.hypot(dx, dz) >= EASE_MAX;
+        e.ox = far ? 0 : dx;
+        e.oz = far ? 0 : dz;
+        e.t0 = time;
+      }
+      e.state = g.state;
+      e.x = p.x;
+      e.z = p.z;
+      e.time = time;
+    }
+    if (e.ox || e.oz) {
+      const k = Math.exp(-(time - e.t0) / EASE_TIME);
+      p.x += e.ox * k;
+      p.z += e.oz * k;
+      if (k < 0.01) e.ox = e.oz = 0;
+    }
+    return p;
+  }
+
+  private rawPose(g: Guest, time: number): Pose {
     const p = this.pose;
     p.visible = true;
     p.bob = 0;
@@ -413,6 +484,12 @@ export class Crowd {
       this.clapAtShow(g, p, time);
       return p;
     }
+    // Gave up at the line: walks back out along it, past the people still waiting.
+    if (b && g.state === 'unqueuing') {
+      this.inQueue(g, b, p, time, true);
+      return p;
+    }
+    if (this.outFrom.size) this.outFrom.delete(g.id);
 
     this.sim.position(g, this.pos);
     p.x = this.pos.x;
@@ -426,7 +503,51 @@ export class Crowd {
     }
     p.yaw = this.yaws.get(g.id) ?? 0;
     if (g.state === 'dancing') this.dancing(g, p, time);
+    if (g.state === 'vandalizing') this.vandalizing(g, p, time);
+    if (g.state === 'listening') this.listening(g, p, time);
     return p;
+  }
+
+  /**
+   * Smashing a bench / lamp / bin: steps up to it and kicks it again and again, arms flailing, the whole body shaking
+   * with rage.
+   */
+  private vandalizing(g: Guest, p: Pose, time: number): void {
+    const c = g.vandalCell;
+    const turn = this.world.itemTurn(g.vandalKind, c);
+    const [ox, oz] = turnOffset(ITEM_SPOT[g.vandalKind][0], ITEM_SPOT[g.vandalKind][1], turn);
+    const ix = (c % GRID_SIZE) + 0.5 + ox;
+    const iz = Math.floor(c / GRID_SIZE) + 0.5 + oz;
+    const yaw = Math.atan2(ix - p.x, iz - p.z);
+    // Close up to it (a bench is long: from the side of the path).
+    const d = Math.hypot(ix - p.x, iz - p.z);
+    if (d > 0.38) {
+      const k = (d - 0.38) / d;
+      p.x += (ix - p.x) * k;
+      p.z += (iz - p.z) * k;
+    }
+    this.yaws.set(g.id, yaw);
+    p.yaw = yaw;
+    const t = time * 9 + g.id;
+    const kick = Math.max(0, Math.sin(t));
+    const flail = Math.sin(time * 13 + g.id);
+    this.setLimbs(p, 0.15, -1.5 * kick, -1.1 + flail * 0.7, -1.6 - flail * 0.7);
+    p.bob = kick * 0.05;
+    p.sway = Math.sin(time * 17 + g.id) * 0.18;
+  }
+
+  /** Talked to by a security guard: stands facing them, arms down, nodding now and then. */
+  private listening(g: Guest, p: Pose, time: number): void {
+    const w = this.sim.workers.find((o) => o.id === g.calmBy);
+    if (w) {
+      this.sim.workerPosition(w, this.wPos);
+      const yaw = Math.atan2(this.wPos.x - p.x, this.wPos.y - p.z);
+      this.yaws.set(g.id, yaw);
+      p.yaw = yaw;
+    }
+    this.setLimbs(p, 0, 0, 0.12, 0.12);
+    p.bob = Math.max(0, Math.sin(time * 2.2 + g.id)) * -0.02;
+    p.sway = 0;
   }
 
   /** Dancing with a mascot: facing it, hips swaying, stepping from foot to foot, arms up in time with the music. */
@@ -463,6 +584,8 @@ export class Crowd {
 
   private readonly queuePts: THREE.Vector3[] = [];
   private readonly lastQ = new Map<number, number>();
+  /** Guests walking back out of a line: where along it they started, their side offset there, the easing length. */
+  private readonly outFrom = new Map<number, { q: number; side: number; blend: number }>();
 
   private cellCenter(i: number, out: THREE.Vector3): THREE.Vector3 {
     return out.set((i % GRID_SIZE) + 0.5, PATH_TOP, Math.floor(i / GRID_SIZE) + 0.5);
@@ -472,7 +595,7 @@ export class Crowd {
    * Standing in line: the line runs from the entrance cell along the queue tiles to the cell the guest joined from;
    * `qDist` is how far along it the guest is. Guests face the entrance and step forward as the line moves.
    */
-  private inQueue(g: Guest, b: Building, p: Pose, time: number): void {
+  private inQueue(g: Guest, b: Building, p: Pose, time: number, out = false): void {
     const chain = this.world.queueChain(b);
     const pts = this.queuePts;
     while (pts.length < chain.length + 2) pts.push(new THREE.Vector3());
@@ -501,10 +624,33 @@ export class Crowd {
     const t = d / seg;
     const ux = (c.x - a.x) / seg;
     const uz = (c.z - a.z) / seg;
-    p.x = a.x + (c.x - a.x) * t - uz * g.offX * 0.35;
+    // Waiting: a little to the side of the line by the guest's own offset. Walking back out: on one side of it,
+    // past the others, facing away from the entrance — sliding over from where they stood, not jumping.
+    let side = g.offX * 0.35;
+    let len = 0;
+    let from: { q: number; side: number; blend: number } | undefined;
+    if (out) {
+      for (let j = 0; j < n - 1; j++) len += pts[j].distanceTo(pts[j + 1]);
+      from = this.outFrom.get(g.id);
+      // Who stepped out near the end of the line has less room to ease over: the whole way left.
+      if (!from) this.outFrom.set(g.id, (from = { q: g.qDist, side, blend: Math.max(0.05, Math.min(OUT_BLEND, (len - g.qDist) / 2)) }));
+      const k = Math.min(1, Math.max(0, (g.qDist - from.q) / from.blend));
+      side = from.side + (OUT_SIDE - from.side) * k;
+    }
+    p.x = a.x + (c.x - a.x) * t - uz * side;
     p.y = PATH_TOP;
-    p.z = a.z + (c.z - a.z) * t + ux * g.offX * 0.35;
-    p.yaw = Math.atan2(-ux, -uz); // towards the entrance
+    p.z = a.z + (c.z - a.z) * t + ux * side;
+    if (from) {
+      // Near the end of the line: ease into the spot the guest takes on the path once free (cell + own offset).
+      const left = len - g.qDist;
+      if (left < from.blend) {
+        const f = 1 - Math.max(0, left) / from.blend;
+        const end = pts[n - 1];
+        p.x += (end.x + g.offX - p.x) * f;
+        p.z += (end.z + g.offY - p.z) * f;
+      }
+    }
+    p.yaw = out ? Math.atan2(ux, uz) : Math.atan2(-ux, -uz); // towards the entrance (or away from it)
     this.yaws.set(g.id, p.yaw);
     const moving = Math.abs((this.lastQ.get(g.id) ?? g.qDist) - g.qDist) > 1e-4;
     this.lastQ.set(g.id, g.qDist);
@@ -746,6 +892,10 @@ export class Crowd {
   private readonly mechanic: Look = {
     ...PARK_UNIFORM, shirt: 0x2c4a7a, pants: 0x2c4a7a, skin: SKINS[2], cap: 0xf2c94c, vest: 0xf28c28, stripe: 0xe8eef2, tool: 'wrench',
   };
+  /** Security guard: dark navy uniform and peaked cap, a gold badge stripe. */
+  private readonly guard: Look = {
+    ...PARK_UNIFORM, shirt: 0x2f3f66, pants: 0x1f2a44, skin: SKINS[3], cap: 0x22304d, vest: 0x2f3f66, stripe: 0xf2c94c,
+  };
   private readonly wPos = { x: 0, y: 0 };
 
   /** Worker walking the paths; a janitor sweeping, a mechanic hammering away at a ride, a mascot dancing. */
@@ -766,6 +916,27 @@ export class Crowd {
       const s = Math.sin(time * 11 * w.speed + w.id) * 0.6;
       this.setLimbs(p, s, -s, -s * 0.8, -0.35);
       p.bob = Math.abs(Math.sin(time * 11 * w.speed + w.id)) * 0.02;
+      // A guard on patrol strolls with hands behind the back; hurrying to someone, swings the arms.
+      if (w.kind === 'guard' && w.job < 0) this.setLimbs(p, s, -s, 0.55, 0.55);
+    } else if (w.work > 0 && w.kind === 'guard') {
+      // Talking an angry guest down: facing them, wagging a raised finger, the other hand on the hip.
+      const g = this.sim.guest(w.job);
+      if (g) {
+        this.sim.position(g, this.pos);
+        this.yaws.set(-w.id, Math.atan2(this.pos.x - p.x, this.pos.y - p.z));
+      }
+      const s = Math.sin(time * 8 + w.id);
+      this.setLimbs(p, 0, 0, 0.35, -1.75 + s * 0.25);
+      p.sway = s * 0.05;
+    } else if (w.kind === 'guard') {
+      // Standing: hands behind the back, looking around now and then.
+      this.setLimbs(p, 0, 0, 0.55, 0.55);
+      this.yaws.set(-w.id, (this.yaws.get(-w.id) ?? 0) + Math.sin(time * 0.7 + w.id) * 0.004);
+    } else if (w.work > 0 && w.kind === 'janitor' && this.world.hasBroken(w.task)) {
+      // Fixing what vandals smashed: bent over it, hammering.
+      const s = Math.max(0, Math.sin(time * 10 + w.id));
+      this.setLimbs(p, 0.35, 0.35, -0.7, -0.6 - s * 1.1);
+      p.bob = -0.05 - s * 0.01;
     } else if (w.work > 0 && w.kind === 'entertainer') {
       // Dance: arms up waving in turn, little hops; facing the partner, or turning round to call guests over.
       const s = Math.sin(time * 7 + w.id);

@@ -9,7 +9,7 @@ import { PATH_TOOLS, type Ui } from '../ui/Ui';
 /** Over a building, a tap opens a guest only if one is this close to the finger (px); elsewhere the usual slack. */
 const GUEST_OVER_BUILDING = 9;
 
-type Mode = 'none' | 'pan' | 'paint' | 'line' | 'tap' | 'pinch' | 'drag' | 'cellDrag' | 'look';
+type Mode = 'none' | 'pan' | 'paint' | 'line' | 'tap' | 'pinch' | 'drag' | 'cellDrag' | 'look' | 'placeDrag';
 
 /** A lifted path tile, or a bin / lamp / bench lifted off one: where it came from and where it is drawn now. */
 interface CellMoving {
@@ -54,6 +54,14 @@ interface Moving {
 export class InputController {
   private readonly pointers = new Map<number, { x: number; y: number }>();
   private mode: Mode = 'none';
+  /**
+   * The building being bought, drawn where it would stand (top-left cell, rotation) — shown as soon as it is picked
+   * in the menu. A mouse moves it by hovering and builds with a click; a finger drags it or taps a spot to move it
+   * there, and builds by tapping it (or the ✓ button).
+   */
+  private placing: { x: number; y: number; rot: Rotation; grabX: number; grabY: number; moved: boolean } | null = null;
+  /** Whether the last press came from a mouse. */
+  private downMouse = true;
   private downAt = { x: 0, y: 0 };
   private readonly grab = new THREE.Vector3();
   private hasGrab = false;
@@ -101,8 +109,17 @@ export class InputController {
         this.endMove();
         this.endCellMove();
       }
+      this.placing = null;
+      this.view.setPlaceModel(null);
       this.view.setGhost(null);
       this.view.setBuildMode(tool !== 'pan' || !!this.moving);
+      // A building picked in the menu appears at once in the middle of the screen.
+      const def = BUILDING_BY_ID.get(tool);
+      if (def) {
+        const r = this.view.canvas.getBoundingClientRect();
+        const cell = this.view.pickCell(r.left + r.width / 2, r.top + r.height / 2);
+        if (cell) this.placeAround(def, cell);
+      }
     });
     ui.onCommand((cmd) => {
       if (cmd === 'rotateMove') this.rotateMove();
@@ -112,6 +129,7 @@ export class InputController {
       }
       else if (cmd === 'deleteMove') this.deleteMoving();
       else if (cmd === 'rotatePlacement') this.refreshGhost();
+      else if (cmd === 'placeHere') this.buildPlacing();
     });
   }
 
@@ -170,6 +188,7 @@ export class InputController {
     if (this.pointers.size > 2) return;
     this.downAt = { x: e.clientX, y: e.clientY };
     this.rightDown = e.button === 2;
+    this.downMouse = e.pointerType === 'mouse';
     if (e.button === 1 || e.button === 2) return this.startPan(e.clientX, e.clientY);
 
     const cell = this.view.pickCell(e.clientX, e.clientY);
@@ -204,12 +223,33 @@ export class InputController {
       this.previewLine();
       return;
     }
-    if (['bin', 'seat', 'light', 'bulldoze'].includes(this.ui.tool)) {
+    // Zone brush: a press on a building is a tap (adds the building with its queue); elsewhere a stroke begins.
+    if (this.ui.tool === 'zone') {
+      if (this.view.pickBuilding(e.clientX, e.clientY) ?? (cell && this.world.buildingAt(cell.x, cell.y))) {
+        this.mode = 'tap';
+        return;
+      }
+      this.ui.startZoneStroke();
+    }
+    if (['bin', 'seat', 'light', 'bulldoze', 'zone'].includes(this.ui.tool)) {
       this.mode = 'paint';
       this.lastPaint = null;
       this.noMoneyShown = false;
       this.paintAt(e.clientX, e.clientY);
       return;
+    }
+    // A finger on the building being bought drags it (a tap on it builds it).
+    const p = this.placing;
+    const pdef = BUILDING_BY_ID.get(this.ui.tool);
+    if (p && pdef && !this.downMouse && cell) {
+      const f = footprint(pdef, p.rot);
+      if (cell.x >= p.x && cell.y >= p.y && cell.x < p.x + f.w && cell.y < p.y + f.h) {
+        this.mode = 'placeDrag';
+        p.grabX = cell.x - p.x;
+        p.grabY = cell.y - p.y;
+        p.moved = false;
+        return;
+      }
     }
     this.mode = 'tap';
     // A bin / lamp / bench under the finger, hit by its shape (a lamp's head is far from its cell on screen).
@@ -313,6 +353,16 @@ export class InputController {
         if (m && cell) this.moveTo(cell.x - m.grabX, cell.y - m.grabY);
         break;
       }
+      case 'placeDrag': {
+        const pl = this.placing;
+        const def = BUILDING_BY_ID.get(this.ui.tool);
+        const cell = this.view.pickCell(e.clientX, e.clientY);
+        if (pl && def && cell && (cell.x - pl.grabX !== pl.x || cell.y - pl.grabY !== pl.y)) {
+          pl.moved = true;
+          this.showPlacing(def, cell.x - pl.grabX, cell.y - pl.grabY, pl.rot);
+        }
+        break;
+      }
       case 'cellDrag': {
         const c = this.cellMoving;
         // Keep the spot where it was grabbed under the finger (a lamp grabbed by its head moves its foot along).
@@ -348,6 +398,7 @@ export class InputController {
     if (this.mode === 'tap') this.tap(e.clientX, e.clientY);
     else if (this.mode === 'drag') this.drop();
     else if (this.mode === 'cellDrag') this.dropCell();
+    else if (this.mode === 'placeDrag' && !this.placing?.moved) this.buildPlacing();
     else if (this.mode === 'line') this.buildLine(e.clientX, e.clientY, e.pointerType === 'mouse');
     // After a pinch the remaining finger does nothing until all fingers are lifted.
     this.mode = 'none';
@@ -509,7 +560,9 @@ export class InputController {
       const k = steps ? i / steps : 0;
       const cx = Math.round(from.x + (cell.x - from.x) * k);
       const cy = Math.round(from.y + (cell.y - from.y) * k);
-      if (['bin', 'seat', 'light'].includes(this.ui.tool)) {
+      if (this.ui.tool === 'zone') {
+        if (this.world.inBounds(cx, cy)) this.ui.paintZone(this.world.idx(cx, cy));
+      } else if (['bin', 'seat', 'light'].includes(this.ui.tool)) {
         const tool = this.ui.tool;
         const err = tool === 'bin' ? this.world.placeBin(cx, cy) : tool === 'seat' ? this.world.placeBench(cx, cy) : this.world.placeLamp(cx, cy);
         if (err === 'noMoney' && !this.noMoneyShown) {
@@ -534,6 +587,17 @@ export class InputController {
       this.endCellMove();
       return;
     }
+    // Painting a zone: a tap on a building puts it (with its queue) into the zone.
+    if (this.ui.tool === 'zone') {
+      const b = this.view.pickBuilding(x, y) ?? this.world.buildingAt(cell.x, cell.y);
+      if (b) this.ui.zoneBuilding(b);
+      return;
+    }
+    // With the zones window open, a tap on a zone on the map opens it for painting.
+    if (this.ui.tool === 'pan' && this.ui.zonesOpen && this.world.inBounds(cell.x, cell.y)) {
+      const zone = this.ui.zoneAt(this.world.idx(cell.x, cell.y));
+      if (zone !== null) return this.ui.editZone(zone);
+    }
     const def = BUILDING_BY_ID.get(this.ui.tool);
     // A quick tap on a bin / lamp / bench does nothing: like buildings, they are selected by holding (the ring).
     const item = this.downItem;
@@ -546,6 +610,13 @@ export class InputController {
       // Looking around: the building whose model is under the finger (its roof or sign too, not only its cells);
       // a guest opens instead when one is right there — close to the finger if it's over a building.
       const hitBuilding = this.ui.tool === 'pan' ? this.view.pickBuilding(x, y) : null;
+      // A worker (janitor, mechanic, mascot) opens their window, like in RCT.
+      const wk = this.ui.tool === 'pan' ? this.view.pickWorker(x, y, hitBuilding ? GUEST_OVER_BUILDING : undefined) : null;
+      if (wk) {
+        this.ui.hidePanel();
+        this.ui.showWorker(wk.id);
+        return;
+      }
       const g = this.ui.tool === 'pan' ? this.view.pickGuest(x, y, hitBuilding ? GUEST_OVER_BUILDING : undefined) : null;
       if (g) {
         this.ui.hidePanel();
@@ -564,6 +635,8 @@ export class InputController {
       else this.ui.closeWindows();
       return;
     }
+    // A finger moves the building being bought to the tapped spot; it is built by tapping it there.
+    if (!this.downMouse) return this.placeAround(def, cell);
     const rot = this.placementRot(def, cell);
     const a = anchor(def, rot, cell);
     const err = this.world.placeBuilding(def, a.x, a.y, rot);
@@ -584,6 +657,8 @@ export class InputController {
     const cell = this.view.pickCell(x, y);
     if (cell) this.view.setGridFocus(cell.x + 0.5, cell.y + 0.5);
     const tool = this.ui.tool;
+    // Off the map the building being bought stays where it was last drawn.
+    if (BUILDING_BY_ID.has(tool) && (!cell || !this.world.inBounds(cell.x, cell.y))) return;
     if (!cell || tool === 'pan' || !this.world.inBounds(cell.x, cell.y)) return this.view.setGhost(null);
     if (tool === 'bin' || tool === 'seat' || tool === 'light') {
       const i = this.world.idx(cell.x, cell.y);
@@ -596,6 +671,17 @@ export class InputController {
       const free = tool === 'queue' ? this.world.cells[i] === EMPTY : this.world.canLayPath(i, PATH_TOOLS[tool]);
       return this.view.setGhost({ ...cell, w: 1, h: 1, state: free ? 'ok' : 'bad' });
     }
+    if (tool === 'zone') {
+      // The zone brush (3 × 3 cells), or the whole building under the pointer (a tap adds it): green paints, red
+      // erases (the switch on the panel).
+      const state = this.ui.zonePainting ? 'ok' : 'demolish';
+      const b = this.world.buildingAt(cell.x, cell.y);
+      if (b) {
+        const f = footprint(b.def, b.rot);
+        return this.view.setGhost({ x: b.x, y: b.y, w: f.w, h: f.h, state });
+      }
+      return this.view.setGhost({ x: cell.x - 1, y: cell.y - 1, w: 3, h: 3, state });
+    }
     if (tool === 'bulldoze') {
       const b = this.world.buildingAt(cell.x, cell.y);
       if (!b) return this.view.setGhost({ ...cell, w: 1, h: 1, state: 'demolish' });
@@ -604,9 +690,40 @@ export class InputController {
     }
     const def = BUILDING_BY_ID.get(tool);
     if (!def) return this.view.setGhost(null);
+    this.placeAround(def, cell);
+  }
+
+  /** Draws the building being bought centered on `cell`, turned toward the nearest path. */
+  private placeAround(def: BuildingDef, cell: { x: number; y: number }) {
     const rot = this.placementRot(def, cell);
     const a = anchor(def, rot, cell);
-    this.view.setGhost(this.ghostFor(def, a.x, a.y, rot, this.world.checkBuilding(def, a.x, a.y, rot) === null));
+    this.showPlacing(def, a.x, a.y, rot);
+  }
+
+  private showPlacing(def: BuildingDef, x: number, y: number, rot: Rotation) {
+    const p = this.placing;
+    this.placing = { x, y, rot, grabX: p?.grabX ?? 0, grabY: p?.grabY ?? 0, moved: p?.moved ?? false };
+    const ok = this.world.checkBuilding(def, x, y, rot) === null;
+    const f = footprint(def, rot);
+    this.view.setGridFocus(x + f.w / 2, y + f.h / 2, Math.max(f.w, f.h) / 2 + 5);
+    this.view.setPlaceModel({ def, x, y, rot, ok });
+    this.view.setGhost(this.ghostFor(def, x, y, rot, ok));
+  }
+
+  /** Builds the building being bought where it is drawn (finger: tap on it, or the ✓ button). */
+  private buildPlacing() {
+    const p = this.placing;
+    const def = BUILDING_BY_ID.get(this.ui.tool);
+    if (!p || !def) return;
+    const err = this.world.placeBuilding(def, p.x, p.y, p.rot);
+    if (err) {
+      this.ui.toast(t(err === 'noMoney' ? 'err.noMoney' : err === 'locked' ? 'err.locked' : 'move.bad'));
+      return this.showPlacing(def, p.x, p.y, p.rot);
+    }
+    // Built: the copy goes away (it would cover the new building); the next tap brings another one there.
+    this.placing = null;
+    this.view.setPlaceModel(null);
+    this.view.setGhost(null);
   }
 
   /**
@@ -652,6 +769,13 @@ export class InputController {
   }
 
   private refreshGhost() {
+    const p = this.placing;
+    const def = BUILDING_BY_ID.get(this.ui.tool);
+    // Turning the building being bought: around its middle (a finger isn't hovering anywhere).
+    if (p && def && !this.downMouse) {
+      const f = footprint(def, p.rot);
+      return this.placeAround(def, { x: p.x + Math.floor(f.w / 2), y: p.y + Math.floor(f.h / 2) });
+    }
     if (this.hoverAt) this.updateHover(this.hoverAt.x, this.hoverAt.y);
   }
 
@@ -814,7 +938,8 @@ export class InputController {
     const cost =
       c.kind === 'bin' ? BIN_COST : c.kind === 'lamp' ? LAMP_COST : c.kind === 'bench' ? BENCH_COST : this.world.cells[c.from] === QUEUE ? QUEUE_COST : (PATH_COSTS[this.world.surface[c.from] as 0 | 1 | 2] ?? PATH_COSTS[0]);
     // Bins, lamps and benches turn (to another side / corner of the tile); a bare tile has nothing to turn.
-    this.ui.setMoveState(true, ok, Math.floor(cost * REFUND_RATE), c.kind !== 'tile');
+    // A path / queue tile is refunded in full; items give back part of their price.
+    this.ui.setMoveState(true, ok, c.kind === 'tile' ? cost : Math.floor(cost * REFUND_RATE), c.kind !== 'tile');
   }
 
   /** Finger lifted: a fitting cell takes the tile / item at once (it stays selected), a blocked one sends it back. */

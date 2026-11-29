@@ -1,15 +1,16 @@
 import { footprint, NEEDS, type BuildingDef, type Item, type Need } from './buildings';
-import { DAY_SECONDS, FEE_PRICE_EXPECTATION, willPay } from './economy';
+import { DAY_SECONDS, feePriceExpectation, feeTolerance, willPay } from './economy';
 import { fairPrice, rideRatings } from './ratings';
 import { GRID_SIZE } from './config';
 import { ARRIVE_TOTAL, ARRIVE_WALK, BOOTH_X, BOOTH_Z, boothSide, DEPART_TIME, LANE_X } from './gate';
-import { INSPECT_TIME, needsInspection, planStop, REPAIR_TIME, service, wearAndBreak } from './maintenance';
+import { INSPECT_TIME, needsInspection, NEW_RELIABILITY, planStop, REPAIR_TIME, service, wearAndBreak } from './maintenance';
+import { computeParkValue, type ParkValueParts } from './parkValue';
 import { computeParkRating, visitChance, type ParkRatingParts } from './parkRating';
 import { DARK, darkness } from './daynight';
 import { findPath } from './pathfinding';
 import { RAIN_VISITORS } from './weather';
 import { SEASON_THIRST, SEASON_VISITORS } from './seasons';
-import { PATH, QUEUE, RATING_HISTORY, STAFF_KINDS, type Building, type StaffKind, type World } from './World';
+import { PATH, PATH_ITEMS, QUEUE, RATING_HISTORY, STAFF_KINDS, type Building, type PathItem, type StaffKind, type World } from './World';
 
 /**
  * arriving (road → ticket booth → gate) → idle → walking → queuing → entering → inside → exiting → idle;
@@ -22,11 +23,17 @@ export type GuestState =
   | 'idle'
   | 'walking'
   | 'queuing'
+  /** Gave up at a line (too expensive, waited too long, the ride broke): walks back along it to where they joined. */
+  | 'unqueuing'
   | 'entering'
   | 'inside'
   | 'exiting'
   | 'sitting'
   | 'dancing'
+  /** An angry guest smashing a bench / lamp / bin on their cell (Guest `vandalCell`, `vandalKind`). */
+  | 'vandalizing'
+  /** Stopped by a security guard, who talks them down (Guest `calmBy`). */
+  | 'listening'
   | 'leaving'
   | 'departing'
   | 'gone';
@@ -57,6 +64,11 @@ export interface Guest {
   kid: boolean;
   /** Teenagers: a little smaller than adults, love thrill rides, come mostly at night, often with friends. */
   teen: boolean;
+  /**
+   * Elderly guests (RCT3 seniors): come by day, often as a couple; walk slowly, like gentle rides, tire sooner (benches
+   * matter), bring more money and go home in the evening.
+   */
+  elder: boolean;
   /** Group the guest came with (a family, friends): the leader's id; 0 = alone. The leader's own id = leader. */
   group: number;
   /** Look: colors of shirt, pants, skin, hair, shoes. */
@@ -126,6 +138,12 @@ export interface Guest {
   trail: number[];
   /** Finding the way by eye to a known but far building (no map): steps left before giving up lost; -1 = not. */
   steer: number;
+  /** Vandalism: the cell and the item being smashed. */
+  vandalCell: number;
+  vandalKind: PathItem;
+  /** Security guard (worker id) talking to the guest, -1 if none; when a guard last calmed them down. */
+  calmBy: number;
+  calmedAt: number;
 }
 
 export interface Thought {
@@ -135,11 +153,58 @@ export interface Thought {
   t: number;
 }
 
+/**
+ * Vandalism (RCT): a guest in a bad mood (happiness under VANDAL_MOOD) stepping onto a path cell with a bench, a lamp
+ * or a bin may smash it (VANDAL_CHANCE per such cell) — unless a security guard is within GUARD_RADIUS cells. Kids
+ * and parents with kids don't. Smashing takes VANDAL_TIME seconds and lets off some steam (VANDAL_RELIEF).
+ */
+// v0.52 balance audit: 30 / 0.3 / 0.25 made a park without guards a wreck (sad guests 33 → 40 %).
+export const VANDAL_MOOD = 22;
+const VANDAL_CHANCE = 0.12;
+export const VANDAL_TIME = 1.8;
+const VANDAL_RELIEF = 6;
+export const GUARD_RADIUS = 6;
+/** Smashed things around a guest (within a cell) spoil the mood, a little a second. */
+const VANDALISM_ANNOYANCE = 0.12;
+/**
+ * Security guard: walks the paths (their zone); seeing an angry guest (happiness under ANGRY_MOOD) within GUARD_SEE
+ * cells, goes up to them and talks them down for TALK_TIME seconds: +CALM_JOY happiness, and no vandalism from them
+ * for CALM_IMMUNITY seconds.
+ */
+const ANGRY_MOOD = 38;
+const GUARD_SEE = 7;
+export const TALK_TIME = 3;
+const CALM_JOY = 18;
+const CALM_IMMUNITY = 60;
+/**
+ * Mechanics' experience (RCT3: experienced staff work faster): an inspection gives XP_INSPECT, a repair XP_REPAIR;
+ * reaching LEVEL_XP[k] makes the level k + 1 (1..5). Each level above the first is LEVEL_SPEEDUP faster.
+ */
+export const LEVEL_XP = [0, 6, 18, 40, 80];
+const XP_INSPECT = 1;
+const XP_REPAIR = 2;
+const LEVEL_SPEEDUP = 0.15;
+
+/** Level 1..5 for this much experience. */
+export function staffLevel(xp: number): number {
+  let level = 1;
+  for (let k = 1; k < LEVEL_XP.length; k++) if (xp >= LEVEL_XP[k]) level = k + 1;
+  return level;
+}
+
+/** How many times faster than a newcomer a mechanic with this experience works. */
+export function mechanicSpeed(xp: number): number {
+  return 1 + LEVEL_SPEEDUP * (staffLevel(xp) - 1);
+}
+
+/** A janitor repairs a smashed item in this many seconds (sweeping takes SWEEP_TIME). */
+export const FIX_TIME = 3.5;
+
 /** Every emote, for bit masks in thoughtCounts. */
 const EMOTE_BITS: Emote[] = [
   'thrilled', 'happy', 'bored', 'scared', 'queasy', 'sick', 'yum', 'relief', 'expensive', 'waitTooLong', 'lineFull',
   'broken', 'dirty', 'hungry', 'thirsty', 'toilet', 'nothingToDo', 'leaving', 'scenery', 'tired', 'dark', 'picky',
-  'lost', 'noCash', 'balloonGone', 'wet',
+  'lost', 'noCash', 'balloonGone', 'wet', 'angry', 'vandalism', 'calmed',
 ];
 
 /** How many thoughts and visits a guest remembers for the guest window. */
@@ -153,7 +218,9 @@ const VISITS_KEPT = 8;
 export type Emote =
   | 'thrilled' | 'happy' | 'bored' | 'scared' | 'queasy' | 'sick' | 'yum' | 'relief'
   | 'expensive' | 'waitTooLong' | 'lineFull' | 'broken' | 'dirty' | 'hungry' | 'thirsty' | 'toilet' | 'nothingToDo'
-  | 'leaving' | 'scenery' | 'tired' | 'dark' | 'picky' | 'lost' | 'noCash' | 'balloonGone' | 'wet';
+  | 'leaving' | 'scenery' | 'tired' | 'dark' | 'picky' | 'lost' | 'noCash' | 'balloonGone' | 'wet'
+  /** Vandalism: smashing something; seeing smashed things; talked down by a security guard. */
+  | 'angry' | 'vandalism' | 'calmed';
 
 /** A balloon a guest let go of: floats up and away (the view draws it); x, y in cells, `age` in seconds. */
 export interface LooseBalloon {
@@ -178,10 +245,12 @@ export interface IncomeEvent {
 export const ENTER_TIME = 1.5;
 export const EXIT_TIME = 1.5;
 export const RIDE_WALK_TIME = 2.5;
+/** Into the cabin at the bottom of a Ferris wheel: a step from the platform (riders board cabin by cabin). */
+export const STEP_WALK_TIME = 1.2;
 
 /** Seconds a guest takes to walk in to their place in this building (and the same back out). */
 export function walkInTime(def: BuildingDef): number {
-  return def.category === 'ride' ? RIDE_WALK_TIME : ENTER_TIME;
+  return def.stepLoad ? STEP_WALK_TIME : def.category === 'ride' ? RIDE_WALK_TIME : ENTER_TIME;
 }
 
 /** Need growth per second (0..100 scale). */
@@ -192,7 +261,7 @@ export function walkInTime(def: BuildingDef): number {
 // Slowed down with the walking pace (×0.75 when guests started to stroll instead of run, 2026-11-29).
 const NEED_RATE: Record<Need, number> = { fun: 0.42, hunger: 0.34, thirst: 0.38, bladder: 0.38, rest: 0.34 };
 /** Happiness lost per second for each need at 90 or more. */
-const NEED_URGENT_ANNOYANCE = 1;
+const NEED_URGENT_ANNOYANCE = 0.7;
 /** From this value a guest goes looking for a building that satisfies the need. */
 const NEED_THRESHOLD: Record<Need, number> = { fun: 35, hunger: 55, thirst: 55, bladder: 65, rest: 60 };
 /** Where a bench stands in its path cell (x offset from the cell center) and its seat top height; for drawing. */
@@ -218,7 +287,9 @@ const TIRED_SPEED = 0.7;
 const MAX_STAY = 500;
 /** Guest cap (see Simulation.guestCap) and how often a new one arrives: SPAWN_PER_RIDE / rides seconds, at least SPAWN_MIN. */
 const GUESTS_BASE = 35;
-const GUESTS_PER_SEAT = 3;
+// 2.5 (was 3): with 3 more guests came than the rides could take, lines were full and boredom turned guests sad
+// (balance audit: "line full" was the most common complaint of the sad leavers).
+const GUESTS_PER_SEAT = 2.5;
 const GUESTS_PER_SHOP = 4;
 const SPAWN_PER_RIDE = 4;
 const SPAWN_MIN = 0.4;
@@ -238,6 +309,17 @@ const DOWNTIME_SMOOTHING = 0.08;
 const EMOTE_GAP = 12;
 /** Happiness lost per second by a rider stuck on a ride stopped by an emergency. */
 const STUCK_ANNOYANCE = 1.5;
+/** Nausea (0..100; sick at 85) at which a guest goes to a first aid room they know of. */
+const QUEASY_SEEK = 50;
+/**
+ * Nausea a ride adds per point of its nausea rating (× 1.2 − stomach), and how much wears off a second. v0.48: 16 and
+ * 0.4 (was 12 and 1.2): before, nausea was gone in half a minute and nobody was ever sick — first aid had nothing to do.
+ */
+const NAUSEA_PER_RATING = 16;
+const NAUSEA_FADE = 0.4;
+/** From this nausea on a guest out on the paths may be sick: SICK_RATE a second at full nausea, less below. */
+const SICK_FROM = 60;
+const SICK_RATE = 0.1;
 const NEED_EMOTE: Record<Need, Emote> = { fun: 'nothingToDo', hunger: 'hungry', thirst: 'thirsty', bladder: 'toilet', rest: 'tired' };
 /** Seconds a guest with trash keeps looking for a bin before dropping it. */
 const BIN_SEARCH = 10;
@@ -360,7 +442,29 @@ export interface Worker {
   speed: number;
   offX: number;
   offY: number;
+  /** Work zone the worker was hired into (World `zones` id); 0 — the whole park. */
+  zoneId: number;
+  /** Work done, for the worker window: cells cleaned / rides inspected / shows given; a mechanic's repairs. */
+  jobs: number;
+  repairs: number;
+  /** Mechanic's experience (an inspection +1, a repair +2): the level (staffLevel) makes them work faster. */
+  xp: number;
 }
+
+/**
+ * Janitors of the same zone (or all without one) share it out: its paths are split into one area per janitor
+ * (clusters of path cells, recomputed every SHARE_REFRESH s or when the paths / the team change). Each cleans their
+ * own area first (dirt nearer to their area's middle than to the others', give or take SHARE_SLACK cells) unless
+ * other dirt is much closer. With nothing to do they stroll about as before: walking them back to the middle of
+ * their area left fresh dirt unseen longer (balance audit: "dirty" complaints 43 % → 52 % of sad guests).
+ */
+const SHARE_SLACK = 2;
+const SHARE_REFRESH = 30;
+/** A worker whose zone has no path they can reach waits this long (s) before looking for a way in again. */
+const ZONE_RETRY = 2;
+/** A janitor takes dirt in their own area if it is at most this many cells further than the nearest dirt at all. */
+const SHARE_DETOUR = 6;
+
 
 /** Seconds a janitor sweeps one cell. */
 export const SWEEP_TIME = 2;
@@ -406,11 +510,17 @@ const HAIR = [0x2b1d14, 0x5a3825, 0xc89b52, 0x1b1b1b, 0xa0522d, 0xd8d0c0];
 const SHOES = [0x1b1b1b, 0x5d4037, 0xffffff, 0xc0392b, 0x2c3e50];
 /** Share of guests that are children. */
 /** Who arrives: share of families by day (one or two parents with one or two kids), teenagers by day / at night. */
-type GuestKind = 'adult' | 'kid' | 'teen';
+type GuestKind = 'adult' | 'kid' | 'teen' | 'elder';
 const FAMILY_SHARE = 0.4;
 const SECOND_PARENT = 0.45;
 const TEEN_SHARE_DAY = 0.12;
 const TEEN_SHARE_NIGHT = 0.6;
+/** By day, this share of the other arrivals are elderly; they come as a couple this often. */
+const ELDER_SHARE_DAY = 0.15;
+const ELDER_COUPLE = 0.6;
+/** Elderly guests get tired this many times faster than others. */
+const ELDER_TIRING = 1.6;
+const ELDER_HAIR = [0xd8d4cc, 0xbdbab4, 0xeeeae2, 0x9e9a94];
 /** A park with no ride at least this intense draws only this share of the teenagers. */
 const THRILL_RIDE = 3;
 const TEEN_NO_THRILL = 0.2;
@@ -426,6 +536,7 @@ const GROUP_GAP = 1.6;
  */
 const ADULT_SPEED: [number, number] = [0.8, 1.15];
 const KID_SPEED: [number, number] = [0.7, 0.95];
+const ELDER_SPEED: [number, number] = [0.55, 0.75];
 const STAFF_SPEED: [number, number] = [0.9, 1.1];
 
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
@@ -457,6 +568,7 @@ export class Simulation {
   lastLowRating = -1e9;
   /** Breakdown of the park rating at the last update (the park window shows it). */
   ratingParts: ParkRatingParts | null = null;
+  valueParts: ParkValueParts | null = null;
   private ratingTimer = 0;
   private ratingDay = -1;
   /** Last ride that broke down, and how many breakdowns so far (the UI shows a toast for each new one). */
@@ -473,6 +585,18 @@ export class Simulation {
   readonly looseBalloons: LooseBalloon[] = [];
   /** Income since the last read; the view drains it to show popups. */
   readonly income: IncomeEvent[] = [];
+  /** Smashed items and repairs since the view last looked (debris and sparkles), then cleared by the view. */
+  readonly vandalEvents: { cell: number; kind: PathItem }[] = [];
+  readonly repairEvents: { cell: number }[] = [];
+  /** Mechanics who just reached a new level: the view shows a star over them, the UI a toast (each clears its own). */
+  readonly levelUps: { worker: number; level: number }[] = [];
+  readonly levelUpToasts: { worker: number; level: number }[] = [];
+  /** Rides just refurbished (the view shows a puff and sparkles). */
+  readonly refurbished: number[] = [];
+  /** Last time something was smashed, and last time a guest was upset by smashed things (warnings). */
+  lastVandalism = -1e9;
+  lastVandalized = -1e9;
+  vandalCount = 0;
   /** Guest reactions since the last read; the view drains them to show bubbles. */
   readonly emotes: { guest: number; emote: Emote }[] = [];
 
@@ -528,7 +652,8 @@ export class Simulation {
     }
     for (const sw of Array.isArray(d.w) ? d.w : []) {
       if (!sw || typeof sw.id !== 'number' || !STAFF_KINDS.includes(sw.kind)) continue;
-      const w: Worker = { ...sw, route: Array.isArray(sw.route) ? sw.route : [] };
+      // Saves before patrol zones (v0.50): the whole park.
+      const w: Worker = { ...sw, route: Array.isArray(sw.route) ? sw.route : [], zoneId: world.zones.some((z) => z.id === sw.zoneId) ? sw.zoneId : 0, jobs: +sw.jobs || 0, repairs: +sw.repairs || 0, xp: typeof sw.xp === 'number' ? sw.xp : (+sw.jobs || 0) + 2 * (+sw.repairs || 0) };
       if (!(w.cell >= 0 && w.cell < cells)) w.cell = w.next = w.prevCell = world.entrance;
       this.workers.push(w);
     }
@@ -624,11 +749,15 @@ export class Simulation {
     const { total, parts } = computeParkRating(w, { count, happy });
     w.parkRating = total;
     this.ratingParts = parts;
+    this.valueParts = computeParkValue(w, count);
+    w.parkValue = this.valueParts.total;
     const day = Math.floor(w.time / DAY_SECONDS);
     if (day !== this.ratingDay) {
       this.ratingDay = day;
       w.ratingHistory.push(total);
       if (w.ratingHistory.length > RATING_HISTORY) w.ratingHistory.shift();
+      w.valueHistory.push(w.parkValue);
+      if (w.valueHistory.length > RATING_HISTORY) w.valueHistory.shift();
     }
   }
 
@@ -702,6 +831,13 @@ export class Simulation {
     return GUESTS_BASE + seats * GUESTS_PER_SEAT + others * GUESTS_PER_SHOP;
   }
 
+  /** What the park's rides are worth to visitors (sum of their default tickets): sets the entrance fee they accept. */
+  rideValue(): number {
+    let v = 0;
+    for (const b of this.world.buildings.values()) if (b.def.category === 'ride') v += b.def.price;
+    return v;
+  }
+
   private spawn(dt: number): void {
     let rides = 0;
     let seats = 0;
@@ -728,7 +864,7 @@ export class Simulation {
     if (this.world.raining && Math.random() > RAIN_VISITORS) return;
     // An entrance fee above what the park is worth (its rides) scares visitors away.
     const fee = this.world.entranceFee;
-    if (fee > 0 && Math.random() > Math.min(1, 1.4 - fee / (5 + rideValue * 0.6))) {
+    if (fee > 0 && Math.random() > feeTolerance(fee, rideValue)) {
       this.lastFeeTooHigh = this.time;
       return;
     }
@@ -743,6 +879,8 @@ export class Simulation {
       kinds = ['adult'];
       if (Math.random() < SECOND_PARENT) kinds.push('adult');
       for (let k = Math.random() < 0.5 ? 1 : 2; k > 0; k--) kinds.push('kid');
+    } else if (!night && Math.random() < ELDER_SHARE_DAY) {
+      kinds = Math.random() < ELDER_COUPLE ? ['elder', 'elder'] : ['elder'];
     } else if (Math.random() < (night ? TEEN_SHARE_NIGHT : TEEN_SHARE_DAY) * (thrill ? 1 : TEEN_NO_THRILL)) {
       kinds = Math.random() < TEEN_GROUP ? Array<GuestKind>(Math.random() < 0.5 ? 2 : 3).fill('teen') : ['teen'];
     } else kinds = ['adult'];
@@ -762,6 +900,7 @@ export class Simulation {
     const e = this.world.entrance;
     const kid = kind === 'kid';
     const teen = kind === 'teen';
+    const elder = kind === 'elder';
     const g: Guest = {
       id: this.nextId++,
       cell: e,
@@ -775,24 +914,26 @@ export class Simulation {
       timer: 0,
       needs: { fun: rand(15, 40), hunger: rand(0, 40), thirst: rand(0, 40), bladder: rand(0, 30), rest: rand(0, 20) },
       happiness: 75,
-      money: Math.round(kid ? rand(20, 60) : teen ? rand(25, 70) : rand(40, 120)),
-      speed: kid ? rand(...KID_SPEED) : rand(...ADULT_SPEED),
+      money: Math.round(kid ? rand(20, 60) : teen ? rand(25, 70) : elder ? rand(60, 140) : rand(40, 120)),
+      speed: kid ? rand(...KID_SPEED) : elder ? rand(...ELDER_SPEED) : rand(...ADULT_SPEED),
       kid,
       teen,
+      elder,
       group: 0,
       shirt: pick(SHIRTS),
       pants: pick(PANTS),
       skin: pick(SKIN),
-      hair: pick(HAIR),
+      hair: elder ? pick(ELDER_HAIR) : pick(HAIR),
       shoes: pick(SHOES),
-      hairStyle: kid || teen ? pick([0, 1, 3]) : pick([0, 0, 1, 1, 2, 3]),
+      hairStyle: kid || teen ? pick([0, 1, 3]) : elder ? pick([0, 0, 1, 2, 2]) : pick([0, 0, 1, 1, 2, 3]),
       cap: pick(SHIRTS),
       // Balloons are bought at a balloon stall; nobody brings one.
       balloon: 0,
       paid: false,
       // Kids like gentle rides; adults range from calm to thrill seekers.
-      thrill: kid ? rand(0.8, 3.2) : teen ? rand(4.5, 9.5) : rand(1.5, 8.5),
-      stomach: rand(0, 1),
+      // The elderly like calm rides and have weaker stomachs.
+      thrill: kid ? rand(0.8, 3.2) : teen ? rand(4.5, 9.5) : elder ? rand(0.3, 2.8) : rand(1.5, 8.5),
+      stomach: elder ? rand(0, 0.6) : rand(0, 1),
       nausea: 0,
       qDist: 0,
       trash: NaN,
@@ -817,6 +958,10 @@ export class Simulation {
       known: [],
       trail: [],
       steer: -1,
+      vandalCell: -1,
+      vandalKind: 'bench',
+      calmBy: -1,
+      calmedAt: -1e9,
     };
     return g;
   }
@@ -825,16 +970,31 @@ export class Simulation {
 
   // ---------- step loading (Ferris wheel): one place at the bottom at a time ----------
 
-  /** Place at the bottom right now, or -1 while the wheel is turning. */
+  /** Cabins of a step-loading ride. */
+  private places(b: Building): number {
+    return Math.round(b.def.capacity / b.def.cabinSeats);
+  }
+
+  /** The cabin a seat is in. */
+  private placeOf(b: Building, slot: number): number {
+    return Math.floor(slot / b.def.cabinSeats);
+  }
+
+  /** Seats of a cabin. */
+  private seatsOf(b: Building, place: number): number[] {
+    return Array.from({ length: b.def.cabinSeats }, (_, i) => place * b.def.cabinSeats + i);
+  }
+
+  /** Cabin at the bottom right now, or -1 while the wheel is turning. */
   bottomSlot(b: Building): number {
     if (Math.abs(b.turn - b.turnGoal) > 1e-3) return -1;
-    const n = b.def.capacity;
+    const n = this.places(b);
     return ((Math.round(b.turn) % n) + n) % n;
   }
 
-  /** Turns the wheel forward to the nearest place (after the bottom one) that matches `want`; false if none. */
-  private turnTo(b: Building, want: (slot: number) => boolean): boolean {
-    const n = b.def.capacity;
+  /** Turns the wheel forward to the nearest cabin (after the bottom one) that matches `want`; false if none. */
+  private turnTo(b: Building, want: (place: number) => boolean): boolean {
+    const n = this.places(b);
     const now = Math.round(b.turn);
     for (let k = 1; k < n; k++) {
       if (want((((now + k) % n) + n) % n)) {
@@ -855,16 +1015,61 @@ export class Simulation {
       return;
     }
     const bottom = this.bottomSlot(b);
-    const occupant = riders.find((g) => g.slot === bottom);
-    if (b.phase === 'loading' && occupant?.state === 'inside') this.turnTo(b, (s) => b.slots[s] === 0);
-    else if (b.phase === 'unloading' && !occupant) this.turnTo(b, (s) => b.slots[s] !== 0);
+    const here = riders.filter((g) => this.placeOf(b, g.slot) === bottom);
+    const free = (p: number) => this.seatsOf(b, p).some((s) => b.slots[s] === 0);
+    const taken = (p: number) => this.seatsOf(b, p).some((s) => b.slots[s] !== 0);
+    // Riders still waiting up there to get off (the wheel broke at the end of a ride and was repaired meanwhile)
+    // come down first, whatever the phase — otherwise they would block the wheel for good.
+    // (Riders already sitting in the bottom cabin just ride round with it.)
+    const waiting = riders.filter((g) => g.state === 'exiting' && this.placeOf(b, g.slot) !== bottom);
+    const busyHere = here.some((g) => g.state === 'entering' || g.state === 'exiting');
+    if (waiting.length) {
+      if (!busyHere) this.turnTo(b, (p) => waiting.some((g) => this.placeOf(b, g.slot) === p));
+      return;
+    }
+    if (b.phase === 'loading') {
+      // Everyone in the bottom cabin has sat down: on to the next cabin with a free seat once this one is full, or
+      // nobody else is about to get in (the first in line isn't at the front yet).
+      const front = b.queue.length ? this.byId.get(b.queue[0]) : undefined;
+      const coming = !!front && front.qDist <= QUEUE_SPACING;
+      if (b.phaseTime >= MAX_LOAD) return; // boarding is over: no more turning, the ride starts
+      if (here.length && here.every((g) => g.state === 'inside') && (!free(bottom) || !coming)) this.turnTo(b, free);
+    } else if ((b.phase === 'unloading' || b.phase === 'broken') && !here.length) this.turnTo(b, taken);
   }
 
   private updateRide(b: Building, dt: number): void {
     // Stopped with riders on it: the session clock stands still until the repair.
     if (!(b.phase === 'broken' && b.breakdown === 'stop')) b.phaseTime += dt;
+    // A place held by nobody (a guest who is gone, or who is somewhere else now) is free again: otherwise it stays
+    // "taken" for good — a wheel cabin nobody can get into, a ride that never fills up.
+    for (let k = 0; k < b.slots.length; k++) {
+      const id = b.slots[k];
+      if (!id) continue;
+      const g = this.byId.get(id);
+      if (!g || g.target !== b.id || g.slot !== k || !(g.state === 'entering' || g.state === 'inside' || g.state === 'exiting')) b.slots[k] = 0;
+    }
     const riders = b.slots.map((id) => this.byId.get(id)).filter((g): g is Guest => !!g && g.target === b.id);
-    if (b.def.stepLoad && (b.phase === 'loading' || b.phase === 'unloading')) this.stepLoad(b, riders, dt);
+    // Refurbishing paid for: as soon as the last rider is off, the ride is like new — full reliability, no age (so
+    // its fair price is back too), and a test run as after building.
+    if (b.refurbish && !riders.length && b.phase !== 'running') {
+      b.refurbish = false;
+      b.reliability = NEW_RELIABILITY;
+      b.built = this.world.time;
+      b.inspected = this.world.time;
+      b.downtime = 0;
+      b.breakdown = '';
+      b.stopAt = -1;
+      b.phase = 'testing';
+      b.phaseTime = 0;
+      b.tested = false;
+      this.unreachable.delete(b.id);
+      this.refurbished.push(b.id);
+      return;
+    }
+    // A wheel that broke down at the end of a ride still brings its riders down to get off (it would hold them at
+    // the top until the repair otherwise).
+    const lettingOff = b.phase === 'broken' && b.breakdown === 'worn' && riders.length > 0;
+    if (b.def.stepLoad && (b.phase === 'loading' || b.phase === 'unloading' || lettingOff)) this.stepLoad(b, riders, dt);
     switch (b.phase) {
       case 'testing':
         // Empty test run of a new ride: afterwards its ratings are known and guests may board.
@@ -951,14 +1156,16 @@ export class Simulation {
           continue;
         }
         if (n === 'fun' && g.state === 'queuing' && this.queuingForRide(g)) continue;
-        const rate = n === 'thirst' ? NEED_RATE[n] * SEASON_THIRST[this.world.season] : NEED_RATE[n];
+        const rate = (n === 'thirst' ? NEED_RATE[n] * SEASON_THIRST[this.world.season] : NEED_RATE[n]) * (n === 'rest' && g.elder ? ELDER_TIRING : 1);
         g.needs[n] = Math.min(100, g.needs[n] + rate * dt);
         if (g.needs[n] >= 90) g.happiness -= NEED_URGENT_ANNOYANCE * dt;
       }
     }
-    // Sickness wears off; past the limit the guest is sick (later: vomit on the path for cleaners).
-    g.nausea = Math.max(0, g.nausea - 1.2 * dt);
-    if (g.nausea >= 85) {
+    // Sickness wears off. A queasy guest may be sick any moment out on the paths (the queasier, the likelier), and
+    // past the limit is sick for sure: vomit for the cleaners. A first aid room cures them before that.
+    g.nausea = Math.max(0, g.nausea - NAUSEA_FADE * dt);
+    const unwell = !busy && g.nausea >= SICK_FROM && Math.random() < SICK_RATE * ((g.nausea - SICK_FROM) / (100 - SICK_FROM)) * dt;
+    if (g.nausea >= 85 || unwell) {
       g.nausea = 40;
       g.happiness -= 12;
       this.world.addVomit(g.cell);
@@ -989,9 +1196,17 @@ export class Simulation {
     const broke = g.money < 1 && !this.headingFor(g, 'cash');
     // Time to go home (a little later for a guest on the way to buy a souvenir).
     const homeTime = g.age > MAX_STAY + (this.headingFor(g, 'souvenir') ? SOUVENIR_GRACE : 0);
-    // Families go home in the evening: the kids' bedtime.
-    const bedtime = g.group === g.id && this.hasKids(g) && darkness(this.world.time) >= DARK && Math.random() < dt / FAMILY_BEDTIME;
-    if (g.state !== 'leaving' && (g.happiness <= 15 || broke || homeTime || bedtime)) {
+    // Families (the kids' bedtime) and the elderly go home in the evening; a group goes when its leader does.
+    const homeAtNight = g.group === g.id ? this.hasKids(g) || g.elder : !g.group && g.elder;
+    const bedtime = homeAtNight && darkness(this.world.time) >= DARK && Math.random() < dt / FAMILY_BEDTIME;
+    const goHome = g.happiness <= 15 || broke || homeTime || bedtime;
+    // Standing in a line: walk out of it first (leaving straight from the line made the guest pop up at its end, as
+    // if they vanished); one walking out of a line finishes that, then goes.
+    if (goHome && g.state === 'queuing') {
+      const line = g.target !== null ? this.world.buildings.get(g.target) : undefined;
+      if (line) return this.stepOutOfLine(g, line);
+    }
+    if (g.state !== 'leaving' && g.state !== 'unqueuing' && goHome) {
       // One of a group wants to go: the whole group goes (the others follow the leader out).
       if (g.group && g.group !== g.id) {
         const leader = this.byId.get(g.group);
@@ -1022,6 +1237,7 @@ export class Simulation {
         const r = this.move(g, dt);
         if (g.cell !== from) this.stepped(g);
         // Stepped onto a new cell: maybe a shop door is right here (buying on the way).
+        if (g.state === 'walking' && g.cell !== from && this.tryVandalism(g)) break;
         if (g.state === 'walking' && g.cell !== from && g.bench < 0 && this.passBy(g)) break;
         if (r === 'blocked') {
           if (g.state === 'leaving') this.leave(g);
@@ -1032,11 +1248,25 @@ export class Simulation {
       case 'queuing':
         this.queue(g, dt);
         break;
+      case 'unqueuing':
+        this.unqueue(g, dt);
+        break;
       case 'sitting':
         this.sitting(g, dt);
         break;
       case 'dancing':
         this.dancing(g, dt);
+        break;
+      case 'vandalizing':
+        this.vandalize(g, dt);
+        break;
+      case 'listening':
+        // The guard ends it; if the guard is gone (fired), the guest walks on.
+        g.timer -= dt;
+        if (g.timer < -1 || !this.workers.some((w) => w.id === g.calmBy)) {
+          g.calmBy = -1;
+          this.toIdle(g);
+        }
         break;
     }
     if (g.state !== 'dancing') this.relaxOffset(g, dt);
@@ -1080,6 +1310,176 @@ export class Simulation {
   }
 
   /** Offsets pushed past OFFSET_MAX (a guest stopped mid-step to dance) slowly come back. */
+  // ---------- vandalism and security guards ----------
+
+  /** A security guard (any, they deter wherever they are) within `radius` cells of the cell. */
+  private guardNear(cell: number, radius: number): boolean {
+    const x = cell % GRID_SIZE;
+    const y = Math.floor(cell / GRID_SIZE);
+    for (const w of this.workers) {
+      if (w.kind !== 'guard') continue;
+      this.workerPosition(w, this.wpos);
+      if (Math.hypot(this.wpos.x - 0.5 - x, this.wpos.y - 0.5 - y) <= radius) return true;
+    }
+    return false;
+  }
+
+  /** Stepping onto a cell with a bench / lamp / bin: an angry guest may smash one (RCT vandalism). */
+  private tryVandalism(g: Guest): boolean {
+    if (g.kid || g.happiness >= VANDAL_MOOD || this.time - g.calmedAt < CALM_IMMUNITY) return false;
+    // Parents with their kids don't.
+    if (g.group && this.guests.some((o) => o.group === g.group && o.kid)) return false;
+    const w = this.world;
+    const c = g.cell;
+    const items = PATH_ITEMS.filter((k) => (k === 'bin' ? w.bins : k === 'lamp' ? w.lamps : w.benches)[c] && !w.isBroken(k, c));
+    if (!items.length || Math.random() >= VANDAL_CHANCE || this.guardNear(c, GUARD_RADIUS)) return false;
+    this.toIdle(g);
+    g.route = [];
+    g.state = 'vandalizing';
+    g.timer = VANDAL_TIME;
+    g.vandalCell = c;
+    g.vandalKind = pick(items);
+    this.emote(g, 'angry', true);
+    return true;
+  }
+
+  private vandalize(g: Guest, dt: number): void {
+    const w = this.world;
+    const arr = g.vandalKind === 'bin' ? w.bins : g.vandalKind === 'lamp' ? w.lamps : w.benches;
+    // Taken away meanwhile, or a guard came up: nothing to smash after all.
+    if (!arr[g.vandalCell] || w.isBroken(g.vandalKind, g.vandalCell) || this.guardNear(g.vandalCell, 2)) return this.toIdle(g);
+    g.timer -= dt;
+    if (g.timer > 0) return;
+    w.breakItem(g.vandalKind, g.vandalCell);
+    this.vandalEvents.push({ cell: g.vandalCell, kind: g.vandalKind });
+    this.lastVandalism = this.time;
+    this.vandalCount++;
+    g.happiness = Math.min(100, g.happiness + VANDAL_RELIEF);
+    this.toIdle(g);
+    g.cooldown = 2;
+  }
+
+  /** A guest a guard would talk to: angry, out on the paths, not just calmed down. */
+  private angry(g: Guest): boolean {
+    return !g.kid && g.happiness < ANGRY_MOOD && (g.state === 'walking' || g.state === 'idle' || g.state === 'vandalizing') && this.time - g.calmedAt >= CALM_IMMUNITY;
+  }
+
+  /**
+   * Security guard: patrols (their zone); sees an angry guest close by, walks up and talks them down (the guest
+   * stops and listens); vandals don't smash anything near a guard.
+   */
+  private updateGuard(w: Worker, dt: number): void {
+    const world = this.world;
+    if (world.cells[w.cell] !== PATH) {
+      w.cell = w.next = w.prevCell = world.entrance;
+      w.route = [];
+      w.work = 0;
+      w.job = -1;
+    }
+    const target = w.job >= 0 ? this.byId.get(w.job) : undefined;
+    // Talking someone down.
+    if (w.work > 0) {
+      w.work -= dt;
+      if (!target || target.state !== 'listening' || target.calmBy !== w.id) {
+        w.work = 0;
+        w.job = -1;
+        return;
+      }
+      if (w.work <= 0) {
+        target.happiness = Math.min(100, target.happiness + CALM_JOY);
+        target.calmedAt = this.time;
+        target.calmBy = -1;
+        this.toIdle(target);
+        target.cooldown = 1;
+        this.emote(target, 'calmed', true);
+        w.jobs++;
+        w.job = -1;
+        w.think = 2;
+      }
+      return;
+    }
+    // Walking: a cell at a time along the route.
+    const moving = w.next !== w.cell || w.route.length > 0;
+    if (moving) {
+      w.progress += w.speed * dt;
+      if (w.next === w.cell) {
+        const n = w.route.pop()!;
+        if (world.cells[n] !== PATH) w.route = [];
+        else {
+          w.next = n;
+          w.progress = 0;
+        }
+      } else if (w.progress >= 1) {
+        w.prevCell = w.cell;
+        w.cell = w.next;
+        w.progress = 0;
+      }
+    }
+    if (target) {
+      if (!this.angry(target) && target.state !== 'listening') {
+        w.job = -1;
+        return;
+      }
+      this.workerPosition(w, this.wpos);
+      this.position(target, this.gpos);
+      const d = Math.hypot(this.wpos.x - this.gpos.x, this.wpos.y - this.gpos.y);
+      if (d <= 1.3) {
+        // Close enough: stop and talk (the guest stops too, facing the guard).
+        w.route = [];
+        if (w.next !== w.cell) return;
+        this.toIdle(target);
+        target.route = [];
+        target.state = 'listening';
+        target.calmBy = w.id;
+        target.timer = TALK_TIME;
+        w.work = TALK_TIME;
+        return;
+      }
+      w.think -= dt;
+      if (!moving || w.think <= 0) {
+        // Chasing: the way to where the guest is going, re-planned now and then.
+        w.think = 0.8;
+        const goal = target.next;
+        const route = findPath(world, w.next, (c) => c === goal);
+        if (route) w.route = route;
+        else w.job = -1;
+      }
+      return;
+    }
+    if (moving) return;
+    // On patrol: look around for someone angry now and then.
+    w.think -= dt;
+    if (w.think <= 0) {
+      w.think = 1;
+      const taken = new Set(this.workers.filter((o) => o !== w && o.kind === 'guard').map((o) => o.job));
+      let best: Guest | null = null;
+      let bestD = GUARD_SEE;
+      this.workerPosition(w, this.wpos);
+      for (const g of this.guests) {
+        if (!this.angry(g) || taken.has(g.id) || !this.inPatrol(w, g.cell)) continue;
+        this.position(g, this.gpos);
+        const d = Math.hypot(this.wpos.x - this.gpos.x, this.wpos.y - this.gpos.y);
+        if (d < bestD) [bestD, best] = [d, g];
+      }
+      if (best) {
+        w.job = best.id;
+        return;
+      }
+    }
+    if (this.time < (this.waitUntil.get(w.id) ?? 0)) return;
+    const back = this.toPatrol(w);
+    if (back?.length) {
+      w.route = back;
+      return;
+    }
+    if (this.zoneOf(w) && !this.inPatrol(w, w.cell)) {
+      this.waitUntil.set(w.id, this.time + ZONE_RETRY);
+      return;
+    }
+    const step = this.strollStep(w);
+    if (step !== null) w.route = [step];
+  }
+
   private relaxOffset(g: Guest, dt: number): void {
     const step = 0.25 * dt;
     if (Math.abs(g.offX) > OFFSET_MAX) g.offX -= Math.sign(g.offX) * Math.min(step, Math.abs(g.offX) - OFFSET_MAX);
@@ -1146,7 +1546,7 @@ export class Simulation {
    * — otherwise a rested leader would get up at once and sit down again and again.
    */
   private sitting(g: Guest, dt: number): void {
-    if (!this.world.benches[g.bench]) return this.toIdle(g);
+    if (!this.world.benches[g.bench] || this.world.isBroken('bench', g.bench)) return this.toIdle(g);
     g.needs.rest = Math.max(0, g.needs.rest - REST_PER_SECOND * dt);
     g.happiness = Math.min(100, g.happiness + SIT_JOY * dt);
     g.timer -= dt;
@@ -1335,6 +1735,12 @@ export class Simulation {
       this.lastDark = this.time;
       if (Math.random() < 0.05 * dt) this.emote(g, 'dark');
     }
+    // Smashed benches, lamps and bins around: the park looks run-down.
+    if (w.hasBroken(g.cell) || w.neighbors(g.cell).some((n) => w.hasBroken(n))) {
+      g.happiness -= VANDALISM_ANNOYANCE * dt;
+      this.lastVandalized = this.time;
+      if (Math.random() < 0.05 * dt) this.emote(g, 'vandalism');
+    }
     let dirt = w.dirtAt(g.cell);
     for (const n of w.neighbors(g.cell)) dirt += w.dirtAt(n) / 2;
     if (dirt >= 2) {
@@ -1355,20 +1761,25 @@ export class Simulation {
 
   private nextWorkerId = 1;
 
-  /** Hired staff appear at the park gate and walk off; fired ones leave. */
+  /**
+   * Hired staff appear at the park gate and walk off (to their zone); fired ones leave. The counts per zone (and for
+   * the whole park) are what the player set; a zone that is gone hands its workers to the whole park.
+   */
   private syncWorkers(): void {
-    for (const kind of STAFF_KINDS) {
-      const mine = this.workers.filter((w) => w.kind === kind);
-      for (let n = mine.length; n < this.world.hired[kind]; n++) {
-        const e = this.world.entrance;
-        this.workers.push({
-          id: this.nextWorkerId++, kind, cell: e, next: e, progress: 0, prevCell: e, route: [], task: -1, job: -1, work: 0, think: 0, partner: -1,
-          speed: rand(...STAFF_SPEED), offX: rand(-0.15, 0.15), offY: rand(-0.15, 0.15),
-        });
-      }
-      for (let n = mine.length; n > this.world.hired[kind]; n--) {
-        const w = mine[n - 1];
-        this.workers.splice(this.workers.indexOf(w), 1);
+    const world = this.world;
+    for (const w of this.workers) if (w.zoneId && !world.zones.some((z) => z.id === w.zoneId)) w.zoneId = 0;
+    const targets: [number, Record<StaffKind, number>][] = [[0, world.hired], ...world.zones.map((z): [number, Record<StaffKind, number>] => [z.id, z.staff])];
+    for (const [zoneId, counts] of targets) {
+      for (const kind of STAFF_KINDS) {
+        const mine = this.workers.filter((w) => w.kind === kind && w.zoneId === zoneId);
+        for (let n = mine.length; n < counts[kind]; n++) {
+          const e = world.entrance;
+          this.workers.push({
+            id: this.nextWorkerId++, kind, cell: e, next: e, progress: 0, prevCell: e, route: [], task: -1, job: -1, work: 0, think: 0, partner: -1,
+            speed: rand(...STAFF_SPEED), offX: rand(-0.15, 0.15), offY: rand(-0.15, 0.15), zoneId, jobs: 0, repairs: 0, xp: 0,
+          });
+        }
+        for (let n = mine.length; n > counts[kind]; n--) this.workers.splice(this.workers.indexOf(mine[n - 1]), 1);
       }
     }
   }
@@ -1381,6 +1792,7 @@ export class Simulation {
   private updateWorker(w: Worker, dt: number): void {
     const world = this.world;
     if (w.kind === 'entertainer') return this.updateEntertainer(w, dt);
+    if (w.kind === 'guard') return this.updateGuard(w, dt);
     if (world.cells[w.cell] !== PATH) {
       // The path was removed under them: back to the gate.
       w.cell = w.next = w.prevCell = world.entrance;
@@ -1429,10 +1841,20 @@ export class Simulation {
     }
     w.task = -1;
     w.job = -1;
-    const opts = world.neighbors(w.cell).filter((n) => world.cells[n] === PATH);
-    const forward = opts.filter((o) => o !== w.prevCell);
-    const pool = forward.length ? forward : opts;
-    if (pool.length) w.route = [pick(pool)];
+    // Nothing to do: back into the zone if outside it, otherwise stroll about. A zone with no path to it: wait at
+    // the nearest path instead of wandering the whole park (looking for a way in again every few seconds).
+    if (this.time < (this.waitUntil.get(w.id) ?? 0)) return;
+    const back = this.toPatrol(w);
+    if (back?.length) {
+      w.route = back;
+      return;
+    }
+    if (this.zoneOf(w) && !this.inPatrol(w, w.cell)) {
+      this.waitUntil.set(w.id, this.time + ZONE_RETRY);
+      return;
+    }
+    const step = this.strollStep(w);
+    if (step !== null) w.route = [step];
   }
 
   /**
@@ -1481,15 +1903,19 @@ export class Simulation {
     w.think -= dt;
     if (w.think <= 0 && this.guestsNear(w) > 0) {
       w.work = rand(...SHOW_TIME);
+      w.jobs++;
       w.partner = -1;
       this.inviteDancers(w);
       return;
     }
-    const opts = world.neighbors(w.cell).filter((n) => world.cells[n] === PATH);
-    const forward = opts.filter((o) => o !== w.prevCell);
-    const pool = forward.length ? forward : opts;
-    if (pool.length) {
-      w.next = pick(pool);
+    // Outside the zone: one step along the way back into it; inside: strolling about in it.
+    if (this.time < (this.waitUntil.get(w.id) ?? 0)) return;
+    const back = this.toPatrol(w);
+    const stuck = !back?.length && !!this.zoneOf(w) && !this.inPatrol(w, w.cell);
+    if (stuck) this.waitUntil.set(w.id, this.time + ZONE_RETRY);
+    const step = back?.length ? back[back.length - 1] : stuck ? null : this.strollStep(w);
+    if (step !== null) {
+      w.next = step;
       w.progress = 0;
     }
   }
@@ -1509,12 +1935,177 @@ export class Simulation {
     return n;
   }
 
-  /** Route to the nearest cell to clean that no other janitor is heading to. */
+  /** Workers waiting by a zone they can't get into: when to look for a way in again (simulation time). */
+  private readonly waitUntil = new Map<number, number>();
+
+  /** The worker's zone working area (World `zoneArea`); null — no zone (the whole park), or an empty one. */
+  private zoneOf(w: Worker): Set<number> | null {
+    if (!w.zoneId) return null;
+    const z = this.world.zones.find((o) => o.id === w.zoneId);
+    return z && z.cells.length ? this.world.zoneArea(z) : null;
+  }
+
+  /** Whether the cell is in the worker's zone (everything is, without one). */
+  inPatrol(w: Worker, cell: number): boolean {
+    const set = this.zoneOf(w);
+    return !set || set.has(cell);
+  }
+
+  /** Whether any of the ride's service cells (where a mechanic works on it) is in the worker's zone. */
+  private rideInPatrol(w: Worker, b: Building): boolean {
+    return !this.zoneOf(w) || this.world.serviceCells(b).some((c) => this.inPatrol(w, c));
+  }
+
+  private staffOf(zoneId: number): Record<StaffKind, number> | undefined {
+    return zoneId ? this.world.zones.find((z) => z.id === zoneId)?.staff : this.world.hired;
+  }
+
+  /** Fires this one worker (from their window): they leave, and one fewer of their kind works in their zone. */
+  fireWorker(id: number): void {
+    const i = this.workers.findIndex((o) => o.id === id);
+    if (i < 0) return;
+    const w = this.workers[i];
+    this.workers.splice(i, 1);
+    const staff = this.staffOf(w.zoneId);
+    if (staff) staff[w.kind] = Math.max(0, staff[w.kind] - 1);
+  }
+
+  /** Moves a worker to another zone (0 — the whole park); the counts per zone follow. */
+  moveWorker(id: number, zoneId: number): void {
+    const w = this.workers.find((o) => o.id === id);
+    const to = this.staffOf(zoneId);
+    if (!w || !to || w.zoneId === zoneId) return;
+    const from = this.staffOf(w.zoneId);
+    if (from) from[w.kind] = Math.max(0, from[w.kind] - 1);
+    to[w.kind]++;
+    w.zoneId = zoneId;
+    // Off to work in the new zone: whatever they were heading to may be outside it now — except a repair: a
+    // mechanic called to a broken ride goes on with it.
+    const repair = w.kind === 'mechanic' && w.job >= 0 && this.world.buildings.get(w.job)?.phase === 'broken';
+    if (w.work <= 0 && !repair) {
+      w.route = [];
+      w.task = -1;
+      w.job = -1;
+      w.think = 0;
+    }
+  }
+
+  /**
+   * A worker standing outside their zone (just hired at the gate, or the zone was moved): the way to the nearest
+   * path cell of the zone; null if they are in it or it has no path they can reach (then they work anywhere).
+   */
+  private toPatrol(w: Worker): number[] | null {
+    const area = this.zoneOf(w);
+    if (!area || area.has(w.cell)) return null;
+    const world = this.world;
+    const into = findPath(world, w.cell, (c) => area.has(c));
+    if (into) return into;
+    // No path into the zone: the path cell closest to it, to wait there.
+    let best = -1;
+    let bestD = Infinity;
+    for (const c of area) {
+      const x = c % GRID_SIZE;
+      const y = Math.floor(c / GRID_SIZE);
+      for (let i = 0; i < world.cells.length; i++) {
+        if (world.cells[i] !== PATH) continue;
+        const d = Math.abs((i % GRID_SIZE) - x) + Math.abs(Math.floor(i / GRID_SIZE) - y);
+        if (d < bestD) [bestD, best] = [d, i];
+      }
+      break; // one cell of the zone is enough to aim at
+    }
+    return best < 0 || best === w.cell ? null : findPath(world, w.cell, (c) => c === best);
+  }
+
+  /** Next cell to stroll to: a path cell next to the worker, inside their zone when it can be, not straight back. */
+  private strollStep(w: Worker): number | null {
+    const world = this.world;
+    const opts = world.neighbors(w.cell).filter((n) => world.cells[n] === PATH);
+    const inZone = opts.filter((n) => this.inPatrol(w, n));
+    // In their zone, a worker never strolls out of it (a one-cell zone: they stay put).
+    if (this.zoneOf(w) && this.inPatrol(w, w.cell) && !inZone.length) return null;
+    const ok = inZone.length ? inZone : opts;
+    const forward = ok.filter((o) => o !== w.prevCell);
+    const pool = forward.length ? forward : ok;
+    return pool.length ? pick(pool) : null;
+  }
+
+  /**
+   * Route to the nearest cell to clean (in the janitor's zone) that no other janitor is heading to. Janitors of the
+   * same zone (or all without one) split the work: first the dirt nearer to this one than to the others, then any.
+   */
   private findDirt(w: Worker): number[] | null {
     const world = this.world;
     const taken = new Set(this.workers.filter((o) => o !== w && o.kind === 'janitor' && o.task >= 0).map((o) => o.task));
-    return findPath(world, w.cell, (c) => world.needsCleaning(c) && !taken.has(c));
+    const ok = (c: number) => world.needsCleaning(c) && !taken.has(c) && this.inPatrol(w, c);
+    // Sharing the zone with other janitors: own area first.
+    const area = this.shareArea(w);
+    if (area) {
+      const [cx, cy] = area.centers[area.mine];
+      const mine = (c: number) => {
+        const x = c % GRID_SIZE;
+        const y = Math.floor(c / GRID_SIZE);
+        const d = Math.hypot(x - cx, y - cy) - SHARE_SLACK;
+        return area.centers.every(([ox, oy], i) => i === area.mine || Math.hypot(x - ox, y - oy) >= d);
+      };
+      const own = findPath(world, w.cell, (c) => ok(c) && mine(c));
+      const any = findPath(world, w.cell, ok);
+      // Own area — unless dirt elsewhere is much closer (a long walk there leaves the mess to the guests longer).
+      return own && (!any || own.length <= any.length + SHARE_DETOUR) ? own : any;
+    }
+    return findPath(world, w.cell, ok);
   }
+
+  /** Per team (zone id): the middles of the janitors' areas, in the order of their ids, and when / for what computed. */
+  private readonly shares = new Map<number, { key: string; at: number; centers: [number, number][] }>();
+
+  /**
+   * The janitor's share of their zone (or of the park): the middles of every team member's area and which one is
+   * theirs; null if they work alone. Areas: k-means over the zone's path cells, one cluster per janitor.
+   */
+  private shareArea(w: Worker): { centers: [number, number][]; mine: number } | null {
+    const team = this.workers.filter((o) => o.kind === 'janitor' && o.zoneId === w.zoneId).sort((a, b) => a.id - b.id);
+    if (team.length < 2) return null;
+    const key = `${team.map((o) => o.id).join('.')}:${this.world.version}`;
+    let s = this.shares.get(w.zoneId);
+    if (!s || s.key !== key || this.time - s.at > SHARE_REFRESH) {
+      s = { key, at: this.time, centers: this.splitPaths(w, team.length) };
+      this.shares.set(w.zoneId, s);
+    }
+    return s.centers.length === team.length ? { centers: s.centers, mine: team.indexOf(w) } : null;
+  }
+
+  /** k-means of the path cells a worker may work on into k areas; their middles, spread from one end to the other. */
+  private splitPaths(w: Worker, k: number): [number, number][] {
+    const world = this.world;
+    const pts: [number, number][] = [];
+    for (let c = 0; c < world.cells.length; c++) if (world.cells[c] === PATH && this.inPatrol(w, c)) pts.push([c % GRID_SIZE, Math.floor(c / GRID_SIZE)]);
+    if (pts.length < k) return [];
+    // Start from cells spread along the longer side of the area, so the areas come out in a stable order.
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    const alongX = Math.max(...xs) - Math.min(...xs) >= Math.max(...ys) - Math.min(...ys);
+    const sorted = [...pts].sort((a, b) => (alongX ? a[0] - b[0] || a[1] - b[1] : a[1] - b[1] || a[0] - b[0]));
+    const centers = Array.from({ length: k }, (_, i): [number, number] => [...sorted[Math.floor(((i + 0.5) / k) * sorted.length)]]);
+    for (let it = 0; it < 8; it++) {
+      const sum = centers.map(() => [0, 0, 0]);
+      for (const [x, y] of pts) {
+        let best = 0;
+        let bd = Infinity;
+        centers.forEach(([cx, cy], i) => {
+          const d = (x - cx) ** 2 + (y - cy) ** 2;
+          if (d < bd) [bd, best] = [d, i];
+        });
+        sum[best][0] += x;
+        sum[best][1] += y;
+        sum[best][2]++;
+      }
+      sum.forEach(([sx, sy, n], i) => {
+        if (n) centers[i] = [sx / n, sy / n];
+      });
+    }
+    return centers;
+  }
+
 
   /** The ride breaks down: closed, counted, and the nearest free mechanic is called to it by radio. */
   private breakDown(b: Building, kind: 'stop' | 'worn'): void {
@@ -1538,13 +2129,18 @@ export class Simulation {
     const goals = new Set(world.serviceCells(b));
     let best: Worker | null = null;
     let bestRoute: number[] | null = null;
-    for (const w of this.workers) {
-      if (w.kind !== 'mechanic' || w.work > 0) continue;
-      const job = w.job >= 0 ? world.buildings.get(w.job) : undefined;
-      if (job && job !== b && job.phase === 'broken') continue;
-      // From the cell they are stepping onto (no jump back mid-step).
-      const route = findPath(world, w.next, (c) => goals.has(c));
-      if (route && (!bestRoute || route.length < bestRoute.length)) [best, bestRoute] = [w, route];
+    // Mechanics whose zone has the ride (or who have none) first; if none of them can come, the nearest of the rest
+    // (a ride outside every zone shouldn't stand broken for good).
+    for (const own of [true, false]) {
+      for (const w of this.workers) {
+        if (w.kind !== 'mechanic' || w.work > 0 || this.rideInPatrol(w, b) !== own) continue;
+        const job = w.job >= 0 ? world.buildings.get(w.job) : undefined;
+        if (job && job !== b && job.phase === 'broken') continue;
+        // From the cell they are stepping onto (no jump back mid-step).
+        const route = findPath(world, w.next, (c) => goals.has(c));
+        if (route && (!bestRoute || route.length < bestRoute.length)) [best, bestRoute] = [w, route];
+      }
+      if (best) break;
     }
     if (!best || !bestRoute) {
       if (this.workers.some((w) => w.kind === 'mechanic')) this.unreachable.add(b.id);
@@ -1572,7 +2168,11 @@ export class Simulation {
     const world = this.world;
     const taken = new Set(this.workers.filter((o) => o !== w && o.job >= 0).map((o) => o.job));
     const rides = [...world.buildings.values()].filter((b) => b.def.category === 'ride' && !taken.has(b.id));
-    for (const candidates of [rides.filter((b) => b.phase === 'broken'), rides.filter((b) => b.phase !== 'broken' && needsInspection(world, b))]) {
+    const mechanics = this.workers.filter((o) => o.kind === 'mechanic');
+    // Repairs in the zone, and broken rides that are in no mechanic's zone at all; inspections only in the zone.
+    const broken = rides.filter((b) => b.phase === 'broken' && (this.rideInPatrol(w, b) || !mechanics.some((o) => this.rideInPatrol(o, b))));
+    const due = rides.filter((b) => b.phase !== 'broken' && needsInspection(world, b) && this.rideInPatrol(w, b));
+    for (const candidates of [broken, due]) {
       const goals = new Map<number, number>();
       for (const b of candidates) for (const c of world.serviceCells(b)) if (!goals.has(c)) goals.set(c, b.id);
       if (!goals.size) continue;
@@ -1590,7 +2190,8 @@ export class Simulation {
     const world = this.world;
     if (w.kind === 'janitor') {
       if (!world.needsCleaning(w.cell)) return false;
-      w.work = SWEEP_TIME;
+      // Smashed things take longer: hammering them back together.
+      w.work = world.hasBroken(w.cell) ? FIX_TIME : SWEEP_TIME;
       return true;
     }
     const b = world.buildings.get(w.job);
@@ -1598,15 +2199,31 @@ export class Simulation {
       w.job = -1;
       return false;
     }
-    w.work = b.phase === 'broken' ? REPAIR_TIME : INSPECT_TIME;
+    // Experienced mechanics are quicker (RCT3): LEVEL_SPEEDUP per level above the first.
+    w.work = (b.phase === 'broken' ? REPAIR_TIME : INSPECT_TIME) / mechanicSpeed(w.xp);
     return true;
   }
 
   private finishWork(w: Worker): void {
-    if (w.kind === 'janitor') this.world.clean(w.task);
-    else {
+    if (w.kind === 'janitor') {
+      if (this.world.hasBroken(w.task)) {
+        this.repairEvents.push({ cell: w.task });
+        w.repairs++;
+      } else w.jobs++;
+      this.world.clean(w.task);
+    } else {
       const b = this.world.buildings.get(w.job);
-      if (b) service(this.world, b);
+      if (b) {
+        const level = staffLevel(w.xp);
+        if (b.phase === 'broken') w.repairs++;
+        else w.jobs++;
+        w.xp += b.phase === 'broken' ? XP_REPAIR : XP_INSPECT;
+        if (staffLevel(w.xp) > level) {
+          this.levelUps.push({ worker: w.id, level: staffLevel(w.xp) });
+          this.levelUpToasts.push({ worker: w.id, level: staffLevel(w.xp) });
+        }
+        service(this.world, b);
+      }
     }
     w.task = -1;
     w.job = -1;
@@ -1705,6 +2322,26 @@ export class Simulation {
     this.toIdle(g);
   }
 
+  /**
+   * Gives up the place in the line at once (others move up), but walks back along it to the path cell the guest
+   * joined from instead of popping up there (from the front of a long line that looked like vanishing).
+   */
+  private stepOutOfLine(g: Guest, b: Building): void {
+    const q = b.queue.indexOf(g.id);
+    if (q >= 0) b.queue.splice(q, 1);
+    if (g.slot >= 0 && b.slots[g.slot] === g.id) b.slots[g.slot] = 0;
+    g.slot = -1;
+    g.state = 'unqueuing';
+  }
+
+  /** Walking back out of a line; at its end (the join cell) the guest is free again. */
+  private unqueue(g: Guest, dt: number): void {
+    const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
+    if (!b) return this.toIdle(g);
+    g.qDist += g.speed * dt;
+    if (g.qDist >= this.queueLength(b, g.cell)) this.toIdle(g);
+  }
+
   /** How many guests fit in the line: 4 per queue tile, a few at a bare entrance. */
   queuePlaces(b: Building): number {
     const chain = this.world.queueChain(b);
@@ -1726,7 +2363,7 @@ export class Simulation {
       g.lastVisited = b.id;
       this.lastBrokenQueue = this.time;
       this.emote(g, 'broken', true, b);
-      return this.toIdle(g);
+      return this.stepOutOfLine(g, b);
     }
     // Demolished, moved away, or its queue/entrance/exit broken.
     if (!b || !this.world.accessCells(b).includes(g.cell)) return this.toIdle(g);
@@ -1738,11 +2375,14 @@ export class Simulation {
     if (g.qDist > want) g.qDist = Math.max(want, g.qDist - g.speed * 0.8 * dt);
     // A Ferris wheel takes guests only into the empty place at the bottom; other rides into any free place.
     const bottom = b.def.stepLoad ? this.bottomSlot(b) : -1;
-    const slot = b.def.stepLoad ? (bottom >= 0 && b.slots[bottom] === 0 ? bottom : -1) : b.slots.indexOf(0);
-    if (place === 0 && g.qDist <= 0.01 && slot >= 0 && (!isRide || b.phase === 'loading')) {
+    // A wheel loading for MAX_LOAD already takes nobody more: it goes with whoever is on (the line waits for the next).
+    const closed = b.def.stepLoad && b.phaseTime >= MAX_LOAD;
+    const slot = b.def.stepLoad ? (bottom >= 0 && !closed ? (this.seatsOf(b, bottom).find((s) => b.slots[s] === 0) ?? -1) : -1) : b.slots.indexOf(0);
+    // A ride waiting to be refurbished takes nobody more on (the line waits).
+    if (place === 0 && g.qDist <= 0.01 && slot >= 0 && (!isRide || (b.phase === 'loading' && !b.refurbish))) {
       const price = b.price;
       // Guests who paid to enter the park expect cheaper rides and food.
-      const fair = fairPrice(this.world, b) * (this.world.entranceFee > 0 ? FEE_PRICE_EXPECTATION : 1);
+      const fair = fairPrice(this.world, b) * feePriceExpectation(this.world.entranceFee);
       if (g.money < price || !willPay(price, fair, Math.random())) {
         if (g.money >= price) {
           b.refusals++;
@@ -1753,7 +2393,7 @@ export class Simulation {
         g.happiness -= 6;
         g.cooldown = 5;
         g.lastVisited = b.id; // look for something else
-        return this.toIdle(g);
+        return this.stepOutOfLine(g, b);
       }
       g.money -= price;
       g.spent += price;
@@ -1780,7 +2420,7 @@ export class Simulation {
       this.emote(g, 'waitTooLong', true, b);
       g.happiness -= 8;
       g.cooldown = 4;
-      this.toIdle(g);
+      this.stepOutOfLine(g, b);
     }
   }
 
@@ -1812,7 +2452,7 @@ export class Simulation {
       let joy = RIDE_JOY_BASE + r.excitement * RIDE_JOY_PER_EXCITEMENT;
       if (r.intensity > g.thrill + 1) joy -= 6;
       g.happiness = Math.min(100, g.happiness + joy);
-      g.nausea = Math.min(100, g.nausea + r.nausea * 12 * (1.2 - g.stomach));
+      g.nausea = Math.min(100, g.nausea + r.nausea * NAUSEA_PER_RATING * (1.2 - g.stomach));
       this.emote(
         g,
         r.intensity > g.thrill + 1 ? 'scared' : g.nausea > 60 ? 'queasy' : r.intensity < g.thrill - 3 ? 'bored' : r.excitement >= 4 ? 'thrilled' : 'happy',
@@ -1825,6 +2465,7 @@ export class Simulation {
       }
       // Salty food makes guests thirsty.
       if (b.def.salty) g.needs.thirst = Math.min(100, g.needs.thirst + b.def.salty);
+      if (b.def.heals) g.nausea = 0;
       g.happiness = Math.min(100, g.happiness + b.def.joy);
       const item = b.def.item;
       if (item === 'balloon') g.balloon = pick(BALLOON_COLORS);
@@ -1844,7 +2485,7 @@ export class Simulation {
       }
       // Food and drinks leave a wrapper or a cup once finished.
       if (b.def.goods && !item) g.trash = rand(6, 18);
-      this.emote(g, b.def.satisfies.bladder || item === 'cash' ? 'relief' : item ? 'happy' : 'yum', true, b);
+      this.emote(g, b.def.satisfies.bladder || b.def.heals || item === 'cash' ? 'relief' : item ? 'happy' : 'yum', true, b);
     }
     g.visited.push(b.id);
     if (g.visited.length > VISITS_KEPT) g.visited.shift();
@@ -1857,7 +2498,7 @@ export class Simulation {
   /** Walking out; rides let guests out at their exit, onto the path there. */
   private exiting(g: Guest, b: Building, dt: number): void {
     // On a Ferris wheel a rider gets off only when their place is at the bottom.
-    if (b.def.stepLoad && g.timer >= walkInTime(b.def) && this.bottomSlot(b) !== g.slot) return;
+    if (b.def.stepLoad && g.timer >= walkInTime(b.def) && this.bottomSlot(b) !== this.placeOf(b, g.slot)) return;
     g.timer -= dt;
     if (g.timer > 0) return;
     const ex = this.world.exitAt(b.def, b.x, b.y, b.rot);
@@ -1994,6 +2635,8 @@ export class Simulation {
       if (g.money < LOW_CASH && this.goToAtm(g)) return;
       // A map first (RCT: guests pick one up at a kiosk by the gate), before heading off anywhere.
       if (!g.map && this.wantMap(g)) return;
+      // Feeling sick: to first aid before anything else (if the guest knows one).
+      if (g.nausea >= QUEASY_SEEK && this.goToFirstAid(g)) return;
       const need = this.urgentNeed(g);
       if (need) {
         // Tired: a bench first, otherwise a coffee (shops that ease `rest`).
@@ -2027,7 +2670,7 @@ export class Simulation {
       this.leave(g);
       return true;
     }
-    if (g.needs.bladder >= 85) return false;
+    if (g.needs.bladder >= 85 || (g.nausea >= QUEASY_SEEK && this.hasFirstAid())) return false;
     if (g.cooldown > 0) return true;
     // The leader sat down to rest: sit too if a seat is free close by (otherwise wait by them, resting standing).
     if (leader.state === 'sitting' && this.sitNearLeader(g)) return true;
@@ -2078,6 +2721,17 @@ export class Simulation {
     g.route = route;
     g.state = 'walking';
     return true;
+  }
+
+  private hasFirstAid(): boolean {
+    for (const b of this.world.buildings.values()) if (b.def.heals) return true;
+    return false;
+  }
+
+  /** A queasy guest heads for the nearest first aid room they know of; false if there is none they can reach. */
+  private goToFirstAid(g: Guest): boolean {
+    const aids = [...this.world.buildings.values()].filter((b) => b.def.heals && this.knows(g, b));
+    return aids.length > 0 && this.goToAny(g, aids, true);
   }
 
   private hasKids(leader: Guest): boolean {
@@ -2168,8 +2822,12 @@ export class Simulation {
     const r = rideRatings(this.world, b);
     if (!r) return true;
     if (!b.tested) return false;
-    if (r.intensity > g.thrill + 1.5) return false; // too scary
-    if (r.intensity < g.thrill - 4.5) return false; // too boring
+    // Too scary above taste + 2.2 (was + 1.5: most adults never rode the coaster, the park's top ride stood half
+    // empty and took 2+ years to pay back — balance audit).
+    if (r.intensity > g.thrill + 2.2) return false; // too scary
+    // Too boring only for real thrill seekers (was −4.5: half the adults never went on a Ferris wheel or a carousel,
+    // and the wheel stood almost empty — balance audit).
+    if (r.intensity < g.thrill - 6) return false; // too boring
     if (g.nausea > 50 && r.nausea > 1.5) return false;
     return true;
   }
