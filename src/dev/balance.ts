@@ -33,7 +33,7 @@ export interface MonthRow {
 
 /** What the "player" builds, in order, as soon as the money allows (keeping a small reserve). */
 export const DEFAULT_PLAN = [
-  'carousel', 'burger', 'drinks', 'toilet', 'icecream', 'teacups', 'bumper', 'hotdog', 'spiral', 'ferris', 'popcorn', 'ghost', 'coffee',
+  'carousel', 'burger', 'drinks', 'toilet', 'icecream', 'teacups', 'bumper', 'hotdog', 'spiral', 'ferris', 'popcorn', 'ghost', 'coffee', 'drop',
   'foodcourt', 'toilet', 'coaster', 'cottoncandy', 'balloons', 'umbrellas', 'info', 'atm', 'souvenirs',
 ];
 

@@ -3,7 +3,7 @@ import { DAY_SECONDS, FEE_PRICE_EXPECTATION, willPay } from './economy';
 import { fairPrice, rideRatings } from './ratings';
 import { GRID_SIZE } from './config';
 import { ARRIVE_TOTAL, ARRIVE_WALK, BOOTH_X, BOOTH_Z, boothSide, DEPART_TIME, LANE_X } from './gate';
-import { INSPECT_TIME, needsInspection, REPAIR_TIME, service, wearAndBreak } from './maintenance';
+import { INSPECT_TIME, needsInspection, planStop, REPAIR_TIME, service, wearAndBreak } from './maintenance';
 import { computeParkRating, visitChance, type ParkRatingParts } from './parkRating';
 import { DARK, darkness } from './daynight';
 import { findPath } from './pathfinding';
@@ -117,6 +117,15 @@ export interface Guest {
   /** Buildings visited (rides ridden, shops used), newest last; coins spent in the park (entry, tickets, food). */
   visited: number[];
   spent: number;
+  /**
+   * Buildings the guest knows of (ids): seen on the way (within SIGHT) or visited. Without a map a guest only goes
+   * for what they know, like in RCT; with a map they know the whole park.
+   */
+  known: number[];
+  /** The last cells walked (newest last): when exploring, the guest prefers ways not taken yet. */
+  trail: number[];
+  /** Finding the way by eye to a known but far building (no map): steps left before giving up lost; -1 = not. */
+  steer: number;
 }
 
 export interface Thought {
@@ -196,6 +205,10 @@ export const BENCH_SEAT_Y = 0.19;
 const NEED_PRIORITY: Record<Need, number> = { fun: 1, hunger: 1, thirst: 1, bladder: 1, rest: 3 };
 /** Bench: seconds a guest sits, tiredness and happiness change per second while sitting. */
 const SIT_TIME = 10;
+/** A group member standing by a sitting leader rests at this share of the sitting rate. */
+const STANDING_REST = 0.5;
+/** A group member walks at most this many cells to a free seat near the sitting leader. */
+const GROUP_BENCH_REACH = 3;
 const REST_PER_SECOND = 9;
 const SIT_JOY = 0.25;
 /** Tired guests (above this) walk slower. */
@@ -223,6 +236,8 @@ const RATING_PERIOD = 3;
 const DOWNTIME_SMOOTHING = 0.08;
 /** Minimum seconds between two minor emotes of one guest. */
 const EMOTE_GAP = 12;
+/** Happiness lost per second by a rider stuck on a ride stopped by an emergency. */
+const STUCK_ANNOYANCE = 1.5;
 const NEED_EMOTE: Record<Need, Emote> = { fun: 'nothingToDo', hunger: 'hungry', thirst: 'thirsty', bladder: 'toilet', rest: 'tired' };
 /** Seconds a guest with trash keeps looking for a bin before dropping it. */
 const BIN_SEARCH = 10;
@@ -246,12 +261,41 @@ const KID_BALLOON = 3;
  * (chance grows with the distance, up to LOST_MAX), wanders for LOST_TIME seconds and loses happiness meanwhile.
  * A lost guest who sees an info kiosk within LOST_KIOSK_SIGHT cells goes and buys a map.
  */
-const LOST_FROM = 15;
-const LOST_PER_CELL = 0.02;
-const LOST_MAX = 0.5;
+/**
+ * What a guest without a map knows (RCT): buildings within SIGHT cells are seen and remembered; the exact way is
+ * taken only to a goal within SEE_WAY path cells, further away the guest finds the way by eye — giving up lost after
+ * STEER_SLACK × the real distance + STEER_EXTRA steps, taking a random way at a junction with STEER_RANDOM.
+ * Exploring, they prefer the last TRAIL_LEN cells not walked; with nothing known for a need they look again every
+ * SEARCH_RECHECK seconds.
+ */
+const SIGHT = 9;
+/** A signpost within SIGN_READ cells tells a passing guest about every ride and shop within SIGN_REACH of it. */
+const SIGN_READ = 2.5;
+const SIGN_REACH = 25;
+const SEE_WAY = 14;
+const STEER_SLACK = 2.5;
+const STEER_EXTRA = 12;
+const STEER_RANDOM = 0.15;
+const TRAIL_LEN = 24;
+const SEARCH_RECHECK = 2;
 const LOST_TIME: [number, number] = [10, 18];
 const LOST_ANNOYANCE = 0.4;
-const LOST_KIOSK_SIGHT = 10;
+const LOST_KIOSK_SIGHT = 15;
+/**
+ * Maps, as in RCT (a kiosk by the gate is the classic advice): a guest who just came in (younger than MAP_NEW_AGE s)
+ * and sees an info kiosk within MAP_NEW_SIGHT cells goes for a map with MAP_NEW_CHANCE per look-around; later on,
+ * MAP_LATER_CHANCE when one is within ITEM_SIGHT. Walking right past a kiosk's door: MAP_PASS_CHANCE.
+ */
+const MAP_NEW_AGE = 90;
+const MAP_NEW_SIGHT = 10;
+const MAP_NEW_CHANCE = 0.5;
+const MAP_LATER_CHANCE = 0.05;
+const MAP_PASS_CHANCE = 0.35;
+/**
+ * Buying on the way (RCT): walking right past a shop's door, a guest buys if the need it serves is within PASS_EARLY
+ * of the level that would send them looking for it (a hungry guest doesn't walk past a burger stall).
+ */
+const PASS_EARLY = 20;
 /**
  * Rain: guests out on the paths without an umbrella lose RAIN_ANNOYANCE happiness a second. They buy an umbrella at
  * a stall they can see within UMBRELLA_SIGHT cells (UMBRELLA_WANT chance per look-around in the rain, a little on
@@ -282,6 +326,19 @@ const DARK_ANNOYANCE = 0.2;
 const DIRT_ANNOYANCE = 0.12;
 
 /** A worker the player hired; walks the paths on their own. */
+/** The people in the park as saved (inside SaveData `sim`). */
+export interface SimSave {
+  v: 1;
+  t: number;
+  n: number;
+  wn: number;
+  tv: number;
+  sp: number;
+  g: Guest[];
+  w: Worker[];
+  lb: LooseBalloon[];
+}
+
 export interface Worker {
   id: number;
   kind: StaffKind;
@@ -425,6 +482,105 @@ export class Simulation {
 
   constructor(private readonly world: World) {}
 
+  // ---------- saving: the people in the park, so a loaded park goes on as it stopped ----------
+
+  /** Guests, staff and the clocks (goes into the save's `sim`; buildings keep their own live state). */
+  serialize(): SimSave {
+    return {
+      v: 1,
+      t: this.time,
+      n: this.nextId,
+      wn: this.nextWorkerId,
+      tv: this.totalVisitors,
+      sp: this.spawnTimer,
+      // NaN (no trash) doesn't survive JSON: it is written as null and read back as NaN.
+      g: this.guests.filter((g) => g.state !== 'gone'),
+      w: this.workers,
+      lb: this.looseBalloons,
+    };
+  }
+
+  /**
+   * Brings back the people from a save (call right after `world.load`). Anything that no longer fits the park — a
+   * guest bound for a building that is gone, a seat or a place in line nobody holds — is set straight, so nobody
+   * gets stuck. Unknown data is ignored: the park then simply starts empty, as before v6.
+   */
+  load(raw: unknown): void {
+    const d = raw as Partial<SimSave> | null;
+    if (!d || d.v !== 1 || !Array.isArray(d.g)) return;
+    const world = this.world;
+    const cells = world.cells.length;
+    // Fresh guest as a template: a field missing in the save gets a sane value.
+    const ids = this.nextId;
+    const template = this.newGuest('adult');
+    this.nextId = ids;
+    for (const sg of d.g) {
+      if (!sg || typeof sg.id !== 'number' || this.byId.has(sg.id)) continue;
+      const g: Guest = { ...template, ...sg, needs: { ...template.needs, ...sg.needs } };
+      if (g.trash === null || typeof g.trash !== 'number') g.trash = NaN;
+      if (!Array.isArray(g.route)) g.route = [];
+      if (!Array.isArray(g.thoughts)) g.thoughts = [];
+      if (!Array.isArray(g.visited)) g.visited = [];
+      if (!(g.cell >= 0 && g.cell < cells)) g.cell = world.entrance;
+      if (!(g.next >= 0 && g.next < cells)) g.next = g.cell;
+      this.guests.push(g);
+      this.byId.set(g.id, g);
+    }
+    for (const sw of Array.isArray(d.w) ? d.w : []) {
+      if (!sw || typeof sw.id !== 'number' || !STAFF_KINDS.includes(sw.kind)) continue;
+      const w: Worker = { ...sw, route: Array.isArray(sw.route) ? sw.route : [] };
+      if (!(w.cell >= 0 && w.cell < cells)) w.cell = w.next = w.prevCell = world.entrance;
+      this.workers.push(w);
+    }
+    for (const lb of Array.isArray(d.lb) ? d.lb : []) if (lb && typeof lb.x === 'number') this.looseBalloons.push(lb);
+    this.time = +d.t! || 0;
+    this.nextId = Math.max(+d.n! || 1, ...this.guests.map((g) => g.id + 1), 1);
+    this.nextWorkerId = Math.max(+d.wn! || 1, ...this.workers.map((w) => w.id + 1), 1);
+    this.totalVisitors = Math.max(0, +d.tv! || 0);
+    this.spawnTimer = +d.sp! || 2;
+
+    // Set straight what doesn't match: buildings hold only guests that are theirs, guests only buildings that exist.
+    const busy: GuestState[] = ['queuing', 'entering', 'inside', 'exiting'];
+    for (const b of world.buildings.values()) {
+      b.queue = b.queue.filter((id) => this.byId.get(id)?.target === b.id && this.byId.get(id)?.state === 'queuing');
+      b.slots = b.slots.map((id, k) => {
+        const g = this.byId.get(id);
+        return g && g.target === b.id && g.slot === k && busy.includes(g.state) ? id : 0;
+      });
+    }
+    for (const g of this.guests) {
+      const b = g.target !== null ? world.buildings.get(g.target) : undefined;
+      if (g.target !== null && !b) {
+        g.target = null;
+        if (g.state !== 'arriving' && g.state !== 'leaving' && g.state !== 'departing') {
+          g.state = 'idle';
+          g.route = [];
+          g.next = g.cell;
+          g.progress = 0;
+        }
+      } else if (b && (g.state === 'entering' || g.state === 'inside' || g.state === 'exiting') && b.slots[g.slot] !== g.id) {
+        this.toIdle(g);
+      } else if (b && g.state === 'queuing' && !b.queue.includes(g.id)) {
+        this.toIdle(g);
+      }
+      // Benches remember who sits on them only while the game runs: take the seats again.
+      if (g.state === 'sitting' && g.bench >= 0 && g.seat >= 0 && world.benches[g.bench]) world.takeSeat(g.bench, g.seat);
+      else if (g.state === 'sitting') {
+        g.bench = g.seat = -1;
+        this.toIdle(g);
+      } else if (g.seat >= 0) g.seat = -1;
+      // A guest standing off the paths (a path was removed) walks on from the park gate.
+      const c = world.cells[g.cell];
+      if (g.state !== 'arriving' && g.state !== 'departing' && !busy.includes(g.state) && c !== PATH && c !== QUEUE) {
+        g.cell = g.next = g.prevCell = world.entrance;
+        g.route = [];
+        g.progress = 0;
+      }
+    }
+    // Groups whose leader is gone go on alone.
+    for (const g of this.guests) if (g.group && !this.byId.has(g.group)) g.group = 0;
+  }
+
   update(dt: number): void {
     dt = Math.min(dt, 0.1);
     this.time += dt;
@@ -517,7 +673,9 @@ export class Simulation {
 
   /** 0..1 progress of the running session, or null if the ride doesn't run now. */
   rideProgress(b: Building): number | null {
-    return b.phase === 'running' || b.phase === 'testing' ? Math.min(1, b.phaseTime / b.def.duration) : null;
+    // An emergency stop freezes the ride where it is (the session goes on after the repair).
+    const frozen = b.phase === 'broken' && b.breakdown === 'stop';
+    return b.phase === 'running' || b.phase === 'testing' || frozen ? Math.min(1, b.phaseTime / b.def.duration) : null;
   }
 
   /** Guest position on the path in cell units (x, y = grid column, row; fractional). */
@@ -656,6 +814,9 @@ export class Simulation {
       thoughts: [],
       visited: [],
       spent: 0,
+      known: [],
+      trail: [],
+      steer: -1,
     };
     return g;
   }
@@ -700,7 +861,8 @@ export class Simulation {
   }
 
   private updateRide(b: Building, dt: number): void {
-    b.phaseTime += dt;
+    // Stopped with riders on it: the session clock stands still until the repair.
+    if (!(b.phase === 'broken' && b.breakdown === 'stop')) b.phaseTime += dt;
     const riders = b.slots.map((id) => this.byId.get(id)).filter((g): g is Guest => !!g && g.target === b.id);
     if (b.def.stepLoad && (b.phase === 'loading' || b.phase === 'unloading')) this.stepLoad(b, riders, dt);
     switch (b.phase) {
@@ -723,28 +885,39 @@ export class Simulation {
         if (seated > 0 && boarding === 0 && still && (full || enough || b.phaseTime >= MAX_LOAD)) {
           b.phase = 'running';
           b.phaseTime = 0;
+          // A worn ride may stop with an emergency somewhere in this session.
+          b.stopAt = planStop(b, Math.random(), Math.random());
         }
         break;
       }
-      case 'running':
+      case 'running': {
+        if (b.stopAt >= 0 && b.phaseTime >= b.stopAt * b.def.duration) {
+          // Emergency stop: everything freezes with the riders on it; a mechanic is called.
+          b.stopAt = -1;
+          this.breakDown(b, 'stop');
+          for (const g of riders) if (g.state === 'inside') this.emote(g, 'broken', true, b);
+          break;
+        }
+        // Rides that let riders off one by one (spiral slide): whoever is done goes on their way right away.
+        const rel = b.def.release;
+        if (rel) {
+          const p = b.phaseTime / b.def.duration;
+          for (const g of riders) if (g.state === 'inside' && p >= rel.first + g.slot * rel.gap + rel.time) this.finishVisit(g, b);
+        }
         if (b.phaseTime >= b.def.duration) {
           b.phase = 'unloading';
           b.phaseTime = 0;
-          for (const g of riders) this.finishVisit(g, b);
+          for (const g of riders) if (g.state === 'inside') this.finishVisit(g, b);
           if (b.pending) {
             this.world.earn(b.pending, b);
             this.income.push({ ...this.center(b), amount: b.pending });
             b.pending = 0;
           }
           // Riders get off as usual; a broken ride then stands until a mechanic repairs it.
-          if (wearAndBreak(this.world, b, Math.random())) {
-            b.phase = 'broken';
-            b.breakdowns++;
-            this.lastBreakdown = b;
-            this.breakdownCount++;
-          }
+          if (wearAndBreak(this.world, b, Math.random())) this.breakDown(b, 'worn');
         }
         break;
+      }
       case 'broken':
         break;
       case 'unloading':
@@ -772,7 +945,11 @@ export class Simulation {
       for (const n of NEEDS) {
         // Sitting on a bench is the one time a guest doesn't get more tired; waiting for a ride, they look forward
         // to it rather than get bored.
-        if (n === 'rest' && g.state === 'sitting') continue;
+        if (n === 'rest' && (g.state === 'sitting' || this.restingWithGroup(g))) {
+          // Standing by the group's leader on a bench (no free seat nearby): resting too, only slower.
+          if (g.state !== 'sitting') g.needs.rest = Math.max(0, g.needs.rest - REST_PER_SECOND * STANDING_REST * dt);
+          continue;
+        }
         if (n === 'fun' && g.state === 'queuing' && this.queuingForRide(g)) continue;
         const rate = n === 'thirst' ? NEED_RATE[n] * SEASON_THIRST[this.world.season] : NEED_RATE[n];
         g.needs[n] = Math.min(100, g.needs[n] + rate * dt);
@@ -839,11 +1016,17 @@ export class Simulation {
         break;
       case 'walking':
       case 'leaving': {
+        const from = g.cell;
+        if (g.steer >= 0 && g.next === g.cell && !g.route.length) this.steerStep(g);
+        if (g.state !== 'walking' && g.state !== 'leaving') break;
         const r = this.move(g, dt);
+        if (g.cell !== from) this.stepped(g);
+        // Stepped onto a new cell: maybe a shop door is right here (buying on the way).
+        if (g.state === 'walking' && g.cell !== from && g.bench < 0 && this.passBy(g)) break;
         if (r === 'blocked') {
           if (g.state === 'leaving') this.leave(g);
           else this.toIdle(g);
-        } else if (r === 'arrived') this.arrive(g);
+        } else if (r === 'arrived' && g.steer < 0) this.arrive(g); // finding the way by eye: one step done, not there yet
         break;
       }
       case 'queuing':
@@ -957,13 +1140,17 @@ export class Simulation {
     return g.target !== null && this.world.buildings.get(g.target)?.def.category === 'ride';
   }
 
-  /** Resting on a bench: tiredness goes away, mood goes up a little; gets up when rested or the bench is gone. */
+  /**
+   * Resting on a bench: tiredness goes away, mood goes up a little; gets up when rested or the bench is gone. A
+   * group's leader sat down for the whole group (the tiredest member counts), so they stay until the group is rested
+   * — otherwise a rested leader would get up at once and sit down again and again.
+   */
   private sitting(g: Guest, dt: number): void {
     if (!this.world.benches[g.bench]) return this.toIdle(g);
     g.needs.rest = Math.max(0, g.needs.rest - REST_PER_SECOND * dt);
     g.happiness = Math.min(100, g.happiness + SIT_JOY * dt);
     g.timer -= dt;
-    if (g.timer <= 0 || g.needs.rest <= 0) {
+    if (g.timer <= 0 || this.groupRest(g) <= 0) {
       this.emote(g, 'relief');
       this.toIdle(g);
     }
@@ -1010,7 +1197,7 @@ export class Simulation {
     if (g.souvenir || g.souvenirAsked || g.happiness < SOUVENIR_MOOD) return false;
     g.souvenirAsked = true;
     if (Math.random() >= SOUVENIR_HOME) return false;
-    const stalls = this.buildingsWith('souvenir').filter((b) => g.money >= b.price);
+    const stalls = this.buildingsWith('souvenir').filter((b) => g.money >= b.price && this.knows(g, b));
     if (!stalls.length) return false;
     // Drop whatever the guest was heading for (as `leave` does), then off to the stall.
     this.toIdle(g);
@@ -1021,10 +1208,10 @@ export class Simulation {
   private goToAtm(g: Guest): boolean {
     // Only from the path: a guest on a ride or in a line is taken off it by `leave` (see goForSouvenir).
     if (g.withdrawals >= ATM_VISITS || (g.state !== 'idle' && g.state !== 'walking')) return false;
-    const atms = this.buildingsWith('cash');
+    const atms = this.buildingsWith('cash').filter((b) => this.knows(g, b));
     if (!atms.length) return false;
     this.toIdle(g);
-    return this.goToAny(g, atms);
+    return this.goToAny(g, atms, true);
   }
 
   /**
@@ -1058,10 +1245,66 @@ export class Simulation {
     return false;
   }
 
+  /** A guest without a map sees an info kiosk and goes to buy one (see MAP_NEW_AGE …); false if not now. */
+  private wantMap(g: Guest): boolean {
+    const fresh = g.age < MAP_NEW_AGE;
+    const sight = fresh ? MAP_NEW_SIGHT : ITEM_SIGHT;
+    if (Math.random() >= (fresh ? MAP_NEW_CHANCE : MAP_LATER_CHANCE)) return false;
+    this.position(g, this.gpos);
+    const kiosks = [...this.world.buildings.values()].filter((b) => {
+      if (b.def.item !== 'map' || g.money < b.price + 2) return false;
+      const c = this.center(b);
+      return (c.x - this.gpos.x) ** 2 + (c.y - this.gpos.y) ** 2 <= sight * sight;
+    });
+    return kiosks.length > 0 && this.goToAny(g, kiosks);
+  }
+
+  /** Path cell → shops whose way in is on it (for buying on the way); rebuilt when the park changes. */
+  private readonly doors = new Map<number, Building[]>();
+  private doorsVersion = -1;
+
+  private shopsAt(cell: number): Building[] | undefined {
+    if (this.doorsVersion !== this.world.version) {
+      this.doorsVersion = this.world.version;
+      this.doors.clear();
+      for (const b of this.world.buildings.values()) {
+        if (b.def.category !== 'shop' && b.def.category !== 'facility') continue;
+        for (const c of this.world.accessCells(b)) {
+          const list = this.doors.get(c);
+          if (list) list.push(b);
+          else this.doors.set(c, [b]);
+        }
+      }
+    }
+    return this.doors.get(cell);
+  }
+
+  /**
+   * Walking right past a shop's door (RCT style): a guest who is getting hungry / thirsty / needs the toilet stops
+   * by on the way, and one without a map picks one up at a kiosk. Group members follow their leader instead.
+   */
+  private passBy(g: Guest): boolean {
+    if (g.group && g.group !== g.id) return false;
+    const shops = this.shopsAt(g.cell);
+    if (!shops) return false;
+    for (const b of shops) {
+      if (b.id === g.target || b.id === g.lastVisited || g.money < b.price + 1) continue;
+      if (b.queue.length >= this.queuePlaces(b)) continue;
+      const wants =
+        (b.def.item === 'map' && !g.map && Math.random() < MAP_PASS_CHANCE) ||
+        NEEDS.some((n) => (b.def.satisfies[n] ?? 0) > 0 && g.needs[n] >= NEED_THRESHOLD[n] - PASS_EARLY);
+      if (!wants) continue;
+      this.toIdle(g);
+      if (this.goToAny(g, [b])) return true;
+    }
+    return false;
+  }
+
   /** Sends a tired guest to the nearest bench with a free seat; false if there is none. */
   private goToBench(g: Guest): boolean {
     const w = this.world;
-    const route = findPath(w, g.next, (c) => w.freeSeat(c) >= 0);
+    // A bench they can see the way to (with a map: any).
+    const route = findPath(w, g.next, (c) => w.freeSeat(c) >= 0, g.map ? Infinity : SEE_WAY);
     if (!route) return false;
     g.bench = route.length ? route[0] : g.next;
     g.target = null;
@@ -1273,6 +1516,57 @@ export class Simulation {
     return findPath(world, w.cell, (c) => world.needsCleaning(c) && !taken.has(c));
   }
 
+  /** The ride breaks down: closed, counted, and the nearest free mechanic is called to it by radio. */
+  private breakDown(b: Building, kind: 'stop' | 'worn'): void {
+    b.phase = 'broken';
+    b.breakdown = kind;
+    b.breakdowns++;
+    this.lastBreakdown = b;
+    this.breakdownCount++;
+    this.callMechanic(b);
+  }
+
+  /** Rides no mechanic can walk to (no path to their exit side); the ride window says so. */
+  private readonly unreachable = new Set<number>();
+
+  /**
+   * Radio call (RCT): the nearest mechanic that isn't already on a repair drops what they're doing (walking about or
+   * on the way to an inspection — not a job in hand) and heads to the broken ride.
+   */
+  private callMechanic(b: Building): void {
+    const world = this.world;
+    const goals = new Set(world.serviceCells(b));
+    let best: Worker | null = null;
+    let bestRoute: number[] | null = null;
+    for (const w of this.workers) {
+      if (w.kind !== 'mechanic' || w.work > 0) continue;
+      const job = w.job >= 0 ? world.buildings.get(w.job) : undefined;
+      if (job && job !== b && job.phase === 'broken') continue;
+      // From the cell they are stepping onto (no jump back mid-step).
+      const route = findPath(world, w.next, (c) => goals.has(c));
+      if (route && (!bestRoute || route.length < bestRoute.length)) [best, bestRoute] = [w, route];
+    }
+    if (!best || !bestRoute) {
+      if (this.workers.some((w) => w.kind === 'mechanic')) this.unreachable.add(b.id);
+      return;
+    }
+    this.unreachable.delete(b.id);
+    best.job = b.id;
+    best.route = bestRoute;
+    best.task = bestRoute.length ? bestRoute[0] : best.next;
+  }
+
+  /**
+   * Who is dealing with a broken ride, for the ride window: a mechanic repairing it / on the way, none hired, none
+   * can get there, or waiting for a mechanic to be free.
+   */
+  repairStatus(b: Building): 'fixing' | 'onWay' | 'noMechanic' | 'unreachable' | 'waiting' {
+    const w = this.workers.find((o) => o.kind === 'mechanic' && o.job === b.id);
+    if (w) return w.work > 0 ? 'fixing' : 'onWay';
+    if (!this.workers.some((o) => o.kind === 'mechanic')) return 'noMechanic';
+    return this.unreachable.has(b.id) ? 'unreachable' : 'waiting';
+  }
+
   /** Route next to the nearest broken ride, or else one due for inspection, that no other mechanic has taken. */
   private findRideJob(w: Worker): number[] | null {
     const world = this.world;
@@ -1285,6 +1579,7 @@ export class Simulation {
       const route = findPath(world, w.cell, (c) => goals.has(c));
       if (!route) continue;
       w.job = goals.get(route.length ? route[0] : w.cell)!;
+      this.unreachable.delete(w.job);
       return route;
     }
     return null;
@@ -1498,7 +1793,11 @@ export class Simulation {
   }
 
   private inside(g: Guest, b: Building, dt: number): void {
-    if (b.def.category === 'ride') return;
+    if (b.def.category === 'ride') {
+      // Stuck on a ride stopped by an emergency: the longer the wait, the worse the mood.
+      if (b.phase === 'broken' && b.breakdown === 'stop') g.happiness -= STUCK_ANNOYANCE * dt;
+      return;
+    }
     g.timer -= dt;
     if (g.timer <= 0) this.finishVisit(g, b);
   }
@@ -1603,9 +1902,88 @@ export class Simulation {
     g.state = 'idle';
     g.target = null;
     g.slot = -1;
+    g.steer = -1;
+  }
+
+  // ---------- what a guest knows of the park (RCT: without a map only what they have seen) ----------
+
+  /** Does the guest know of this building (seen it, been there, or has a map)? */
+  private knows(g: Guest, b: Building): boolean {
+    return g.map || g.known.includes(b.id);
+  }
+
+  /** Looks around: buildings within SIGHT (to their nearest edge, roughly) become known. */
+  private look(g: Guest): void {
+    if (g.map) return;
+    this.position(g, this.gpos);
+    const gx = this.gpos.x;
+    const gy = this.gpos.y;
+    // Signposts close by: their reach counts as seen too.
+    const signs: { x: number; y: number }[] = [];
+    for (const b of this.world.buildings.values()) {
+      if (b.def.id !== 'sign') continue;
+      const c = this.center(b);
+      if ((c.x - gx) ** 2 + (c.y - gy) ** 2 <= SIGN_READ * SIGN_READ) signs.push({ x: c.x, y: c.y });
+    }
+    for (const b of this.world.buildings.values()) {
+      if (b.def.category === 'decor' || g.known.includes(b.id)) continue;
+      const c = this.center(b);
+      const reach = SIGHT + Math.max(b.def.w, b.def.h) / 2;
+      const seen = (c.x - gx) ** 2 + (c.y - gy) ** 2 <= reach * reach;
+      if (seen || signs.some((s) => (c.x - s.x) ** 2 + (c.y - s.y) ** 2 <= SIGN_REACH * SIGN_REACH)) g.known.push(b.id);
+    }
+    // Forget buildings that are gone (ids may be reused).
+    if (g.known.length > 8 && g.known.some((id) => !this.world.buildings.has(id))) g.known = g.known.filter((id) => this.world.buildings.has(id));
+  }
+
+  /** A step onto a new cell: remember it (for exploring), look around. */
+  private stepped(g: Guest): void {
+    g.trail.push(g.cell);
+    if (g.trail.length > TRAIL_LEN) g.trail.shift();
+    this.look(g);
+  }
+
+  /**
+   * Finding the way by eye (no map) to a known building further than the guest can see the way: at each junction
+   * the way that heads towards it (sometimes another one). Once the way is in sight, the exact path; after too many
+   * steps the guest is lost.
+   */
+  private steerStep(g: Guest): void {
+    const world = this.world;
+    const b = g.target !== null ? world.buildings.get(g.target) : undefined;
+    if (!b) return this.toIdle(g);
+    const goals = world.accessCells(b);
+    if (!goals.length) return this.toIdle(g);
+    if (goals.includes(g.cell)) {
+      g.steer = -1; // there: `move` reports arrival
+      return;
+    }
+    const near = findPath(world, g.cell, (c) => goals.includes(c), SEE_WAY);
+    if (near) {
+      g.route = near;
+      g.steer = -1;
+      return;
+    }
+    if (--g.steer <= 0) {
+      g.lost = rand(...LOST_TIME);
+      this.lastLost = this.time;
+      this.emote(g, 'lost', true);
+      this.toIdle(g);
+      return this.wander(g);
+    }
+    const opts = world.neighbors(g.cell).filter((n) => world.cells[n] === PATH);
+    if (!opts.length) return this.toIdle(g);
+    const forward = opts.filter((o) => o !== g.prevCell);
+    const pool = forward.length ? forward : opts;
+    const c = this.center(b);
+    const d = (n: number) => ((n % GRID_SIZE) + 0.5 - c.x) ** 2 + (Math.floor(n / GRID_SIZE) + 0.5 - c.y) ** 2;
+    // Mostly the way that points at it; now and then another one, and a way just walked counts as worse.
+    const score = (n: number) => d(n) * (g.trail.includes(n) ? 1.6 : 1);
+    g.route = [Math.random() < STEER_RANDOM ? pick(pool) : pool.reduce((a, n) => (score(n) < score(a) ? n : a))];
   }
 
   private decide(g: Guest): void {
+    this.look(g);
     if (this.followLeader(g)) return;
     // Lost: wander about, unless an info kiosk is in sight.
     if (g.lost > 0) {
@@ -1614,15 +1992,24 @@ export class Simulation {
     }
     if (g.cooldown <= 0) {
       if (g.money < LOW_CASH && this.goToAtm(g)) return;
+      // A map first (RCT: guests pick one up at a kiosk by the gate), before heading off anywhere.
+      if (!g.map && this.wantMap(g)) return;
       const need = this.urgentNeed(g);
       if (need) {
         // Tired: a bench first, otherwise a coffee (shops that ease `rest`).
-        if (need === 'rest' ? this.goToBench(g) || this.goTo(g, 'rest') : this.goTo(g, need)) return;
+        const found = need === 'rest' ? (this.goToBench(g) ? 'ok' : this.goTo(g, 'rest')) : this.goTo(g, need);
+        if (found === 'ok') return;
         this.lastComplaint[need] = this.time;
         // "No ride suits me" was just thought (goTo); don't also think "nothing to do".
         if (!(need === 'fun' && this.lastNoRideForMe === this.time)) this.emote(g, NEED_EMOTE[need]);
-        g.happiness -= 4;
-        g.cooldown = 6;
+        if (found === 'unknown') {
+          // There is one somewhere, but the guest hasn't seen it: walk on and look (RCT), check again soon.
+          g.happiness -= 0.5;
+          g.cooldown = SEARCH_RECHECK;
+        } else {
+          g.happiness -= 4;
+          g.cooldown = 6;
+        }
       } else if (this.shopForItem(g)) return;
     }
     this.wander(g);
@@ -1642,6 +2029,8 @@ export class Simulation {
     }
     if (g.needs.bladder >= 85) return false;
     if (g.cooldown > 0) return true;
+    // The leader sat down to rest: sit too if a seat is free close by (otherwise wait by them, resting standing).
+    if (leader.state === 'sitting' && this.sitNearLeader(g)) return true;
     const busy = leader.state === 'walking' || leader.state === 'queuing' || leader.state === 'entering' || leader.state === 'inside';
     const b = busy && leader.target !== null && leader.bench < 0 ? this.world.buildings.get(leader.target) : undefined;
     if (b && b.id !== g.lastVisited && g.money >= b.price && (b.def.category !== 'ride' || this.suits(g, b)) && this.goToAny(g, [b])) return true;
@@ -1662,6 +2051,32 @@ export class Simulation {
     }
     // Close enough: wait by the leader.
     g.cooldown = 1;
+    return true;
+  }
+
+  /** Tiredness that decides when a guest gets up: a leader's is the tiredest of their group, anyone else's their own. */
+  private groupRest(g: Guest): number {
+    let rest = g.needs.rest;
+    if (g.group === g.id) for (const o of this.guests) if (o.group === g.id) rest = Math.max(rest, o.needs.rest);
+    return rest;
+  }
+
+  /** A group member standing by their leader who sits on a bench. */
+  private restingWithGroup(g: Guest): boolean {
+    if (!g.group || g.group === g.id || g.state !== 'idle') return false;
+    return this.byId.get(g.group)?.state === 'sitting';
+  }
+
+  /** A tired group member takes a free seat on a bench close to the sitting leader; false if there is none nearby. */
+  private sitNearLeader(g: Guest): boolean {
+    if (g.needs.rest < 1) return false;
+    const w = this.world;
+    const route = findPath(w, g.next, (c) => w.freeSeat(c) >= 0);
+    if (!route || route.length > GROUP_BENCH_REACH) return false;
+    g.bench = route.length ? route[0] : g.next;
+    g.target = null;
+    g.route = route;
+    g.state = 'walking';
     return true;
   }
 
@@ -1693,9 +2108,14 @@ export class Simulation {
     return best;
   }
 
-  /** Sends the guest to a reachable building that satisfies the need; false if there is none. */
-  private goTo(g: Guest, need: Need): boolean {
-    let all = [...this.world.buildings.values()].filter((b) => (b.def.satisfies[need] ?? 0) > 0);
+  /**
+   * Sends the guest to a building that satisfies the need: 'ok'; 'unknown' — there are some, but the guest knows of
+   * none (no map): they walk on and look; 'none' — nothing in the park (or nothing reachable / to their taste).
+   */
+  private goTo(g: Guest, need: Need): 'ok' | 'unknown' | 'none' {
+    const kind = [...this.world.buildings.values()].filter((b) => (b.def.satisfies[need] ?? 0) > 0);
+    let all = kind.filter((b) => this.knows(g, b));
+    if (kind.length && !all.length) return 'unknown';
     if (need === 'fun') {
       const rides = all;
       // A parent picks rides the kids like (and rides along, even if it's a bit tame for them).
@@ -1707,7 +2127,7 @@ export class Simulation {
         this.emote(g, 'picky');
       }
     }
-    if (!all.length) return false;
+    if (!all.length) return 'none';
     // Guests see how long a line is: a full one only if every other choice is full too.
     const roomy = all.filter((b) => b.queue.length < this.queuePlaces(b));
     if (roomy.length) all = roomy;
@@ -1717,29 +2137,29 @@ export class Simulation {
       const fresh = all.filter((b) => b.id !== g.lastVisited);
       if (fresh.length) attempts.unshift([this.pickByExcitement(fresh)]);
     }
-    for (const candidates of attempts) if (this.goToAny(g, candidates, true)) return true;
-    return false;
+    for (const candidates of attempts) if (this.goToAny(g, candidates, true)) return 'ok';
+    return 'none';
   }
 
   /**
-   * Sends the guest to the nearest reachable building of these; false if none can be reached. `mayGetLost`: a guest
-   * without a map may lose the way to a far goal and wander instead (still true: they set off).
+   * Sends the guest to the nearest reachable building of these; false if none can be reached. `byEye`: a guest
+   * without a map takes the exact way only if it is short (SEE_WAY cells) — further away they find the way by eye
+   * (`steerStep`), and in a tangled park may get lost.
    */
-  private goToAny(g: Guest, candidates: Building[], mayGetLost = false): boolean {
+  private goToAny(g: Guest, candidates: Building[], byEye = false): boolean {
     const goals = new Map<number, number>();
     for (const b of candidates) for (const c of this.world.accessCells(b)) goals.set(c, b.id);
     const route = findPath(this.world, g.next, (c) => goals.has(c));
     if (!route) return false;
-    if (mayGetLost && !g.map && route.length > LOST_FROM && Math.random() < Math.min(LOST_MAX, (route.length - LOST_FROM) * LOST_PER_CELL + 0.1)) {
-      g.lost = rand(...LOST_TIME);
-      this.lastLost = this.time;
-      this.emote(g, 'lost', true);
-      this.wander(g);
+    g.target = goals.get(route.length ? route[0] : g.next)!;
+    g.state = 'walking';
+    if (byEye && !g.map && route.length > SEE_WAY) {
+      g.route = [];
+      g.steer = Math.round(route.length * STEER_SLACK + STEER_EXTRA);
       return true;
     }
-    g.target = goals.get(route.length ? route[0] : g.next)!;
     g.route = route;
-    g.state = 'walking';
+    g.steer = -1;
     return true;
   }
 
@@ -1774,9 +2194,13 @@ export class Simulation {
     add(c + GRID_SIZE);
     if (!opts.length) return;
     const forward = opts.filter((o) => o !== g.prevCell);
-    g.route = [pick(forward.length ? forward : opts)];
+    const pool = forward.length ? forward : opts;
+    // Exploring: ways not walked lately first (RCT guests without a map wander until they see what they want).
+    const fresh = pool.filter((o) => !g.trail.includes(o));
+    g.route = [pick(fresh.length ? fresh : pool)];
     g.state = 'walking';
     g.target = null;
+    g.steer = -1;
   }
 
   private leave(g: Guest): void {

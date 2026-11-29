@@ -24,19 +24,30 @@ setLanguage(platform.getLanguage());
 
 const world = new World();
 const raw = await platform.loadSave();
+let saved: SaveData | null = null;
 if (raw) {
   try {
-    world.load(JSON.parse(raw) as SaveData);
+    saved = JSON.parse(raw) as SaveData;
+    if (!world.load(saved)) saved = null;
   } catch {
     // A broken save starts a fresh park.
+    saved = null;
   }
 }
 
 const sim = new Simulation(world);
+// The guests and staff come back where they were (v6+); a save without them starts with an empty park as before.
+if (saved?.sim) {
+  try {
+    sim.load(saved.sim);
+  } catch {
+    // People that can't be restored: the park itself is loaded, visitors simply arrive anew.
+  }
+}
 const view = new ParkView(document.getElementById('game')!, world, sim);
 // After "Reset all" nothing may save again, or the reload would bring the old park back.
 let resetting = false;
-const save = () => (resetting ? Promise.resolve() : platform.save(JSON.stringify(world.serialize())));
+const save = () => (resetting ? Promise.resolve() : platform.save(JSON.stringify({ ...world.serialize(), sim: sim.serialize() })));
 const ui = new Ui(document.getElementById('ui')!, world, sim, view.rig, async () => {
   resetting = true;
   await platform.save('');

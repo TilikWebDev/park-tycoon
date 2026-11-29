@@ -7,7 +7,10 @@ export const ENTRANCE_X = Math.floor(GRID_SIZE / 2);
 export const ENTRANCE_Y = GRID_SIZE - 1;
 
 export const START_MONEY = 5_000;
-export const PATH_COST = 10;
+/** Path tile price by surface (World `PathSurface`), cheapest first: the plain cobblestone path, asphalt, bricks. */
+export const PATH_COSTS = [10, 12, 15] as const;
+/** The plain (cobblestone) path. */
+export const PATH_COST = PATH_COSTS[0];
 export const QUEUE_COST = 15;
 export const BIN_COST = 30;
 /** A bench on the side of a path: seats two tired guests. */
@@ -32,4 +35,4 @@ export const REFUND_RATE = 0.5;
  * v4: research saves the researched ids, current item and priorities (v3 — a count in fixed order).
  * v5: turns of bins / lamps / benches (`it`); older saves load with nothing turned.
  */
-export const SAVE_VERSION = 5;
+export const SAVE_VERSION = 8;

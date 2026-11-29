@@ -82,6 +82,7 @@ const RIDE_LIGHT: Record<string, number> = {
   ferris: 0x7fd0ff,
   bumper: 0x8f7dff,
   ghost: 0x9a6bff,
+  drop: 0x7ff0d8,
   coaster: 0xff6a50,
 };
 /** How far (cells) a lamp's light visibly reaches; gameplay "lit" reach is LAMP_REACH. */
@@ -175,6 +176,11 @@ const EMOTE_MOOD: Record<Emote, 'good' | 'bad' | 'meh'> = {
   lost: 'bad', noCash: 'bad', balloonGone: 'meh', wet: 'bad',
   scared: 'bad', sick: 'bad', expensive: 'bad', waitTooLong: 'bad', lineFull: 'bad', broken: 'bad', dirty: 'bad', leaving: 'bad',
 };
+/**
+ * Thoughts shown over heads in the default mode: problems the player can fix (sick, leaving, broken ride, too
+ * expensive, long wait, lost, out of cash). Everyday ones ("fun!", "yummy") stay in the guest window only.
+ */
+const IMPORTANT_EMOTES = new Set<Emote>(['sick', 'leaving', 'broken', 'expensive', 'waitTooLong', 'lost', 'noCash']);
 const ARROW_OK = new THREE.MeshBasicMaterial({ color: 0x5be36b, side: THREE.DoubleSide });
 const ARROW_BAD = new THREE.MeshBasicMaterial({ color: 0xff4136, side: THREE.DoubleSide });
 const ARROW_GEOMETRY = (() => {
@@ -196,6 +202,8 @@ export class ParkView {
   readonly scene = new THREE.Scene();
   readonly rig = new CameraRig(GRID_SIZE);
 
+  /** Path tiles, one mesh per surface (`PathSurface`): cobblestones, asphalt, bricks. */
+  private readonly pathMeshes: THREE.InstancedMesh[];
   private readonly paths: THREE.InstancedMesh;
   private readonly queues: THREE.InstancedMesh;
   private readonly rails: THREE.InstancedMesh;
@@ -305,12 +313,14 @@ export class ParkView {
     this.grid.renderOrder = 1;
     this.scene.add(this.grid);
 
-    this.paths = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(1, 0.05, 1),
-      nightLit(new THREE.MeshToonMaterial({ map: makePathTexture(), gradientMap: mat(0).gradientMap })),
-      GRID_SIZE * GRID_SIZE,
-    );
-    this.paths.receiveShadow = true;
+    const tileGeo = new THREE.BoxGeometry(1, 0.05, 1);
+    this.pathMeshes = [makePathTexture(), makeAsphaltTexture(), makeBricksTexture()].map((map) => {
+      const m = new THREE.InstancedMesh(tileGeo, nightLit(new THREE.MeshToonMaterial({ map, gradientMap: mat(0).gradientMap })), GRID_SIZE * GRID_SIZE);
+      m.receiveShadow = true;
+      m.count = 0;
+      return m;
+    });
+    this.paths = this.pathMeshes[0];
     // Queue lines: blue-grey tiles with railings along the sides.
     this.queues = new THREE.InstancedMesh(
       new THREE.BoxGeometry(1, 0.05, 1),
@@ -338,8 +348,7 @@ export class ParkView {
       this.scene.add(m);
     }
     this.litterMesh.setColorAt(0, new THREE.Color(0xffffff));
-    this.paths.count = 0;
-    this.scene.add(this.paths);
+    this.scene.add(...this.pathMeshes);
 
     this.crowd = new Crowd(this.scene, world, sim, this.models);
 
@@ -500,7 +509,7 @@ export class ParkView {
       };
     };
     const has = (kind: 'bin' | 'lamp' | 'bench') => c.kind === kind || (c.kind === 'tile' && (kind === 'bin' ? w.bins : kind === 'lamp' ? w.lamps : w.benches)[c.from]);
-    if (c.kind === 'tile') part(null)(w.cells[c.from] === QUEUE ? this.queues : this.paths, 0, 0.025, 0);
+    if (c.kind === 'tile') part(null)(w.cells[c.from] === QUEUE ? this.queues : (this.pathMeshes[w.surface[c.from]] ?? this.paths), 0, 0.025, 0);
     if (has('bin')) {
       const add = part('bin');
       add(this.binBodies, BIN_OFFSET[0], 0.17, BIN_OFFSET[1]);
@@ -577,8 +586,8 @@ export class ParkView {
     this.updateBadges();
     for (const [id, m] of this.models) {
       const b = this.world.buildings.get(id);
-      // A broken ride stands still.
-      if (!b || !m.update || b.phase === 'broken') continue;
+      // A broken ride stands still; one stopped by an emergency is held where it stopped (frozen progress).
+      if (!b || !m.update || (b.phase === 'broken' && b.breakdown !== 'stop')) continue;
       this.boarding.clear();
       b.slots.forEach((id, i) => {
         const g = id ? this.sim.guest(id) : undefined;
@@ -999,7 +1008,7 @@ export class ParkView {
   }
 
   private rebuildPaths(): void {
-    let n = 0;
+    const counts = this.pathMeshes.map(() => 0);
     let q = 0;
     let rails = 0;
     let posts = 0;
@@ -1036,7 +1045,8 @@ export class ParkView {
       const y = Math.floor(i / GRID_SIZE);
       this.m4.makeTranslation(x + 0.5, 0.025, y + 0.5);
       if (cells[i] === PATH) {
-        this.paths.setMatrixAt(n++, this.m4);
+        const s = w.surface[i] < this.pathMeshes.length ? w.surface[i] : 0;
+        this.pathMeshes[s].setMatrixAt(counts[s]++, this.m4);
         // Edge lines on sides towards grass or a building — not towards other paths/queues or a door onto this cell.
         for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
           const nx = x + dx;
@@ -1095,8 +1105,10 @@ export class ParkView {
         }
       }
     }
-    this.paths.count = n;
-    this.paths.instanceMatrix.needsUpdate = true;
+    this.pathMeshes.forEach((m, k) => {
+      m.count = counts[k];
+      m.instanceMatrix.needsUpdate = true;
+    });
     this.queues.count = q;
     this.queues.instanceMatrix.needsUpdate = true;
     this.rails.count = rails;
@@ -1106,7 +1118,7 @@ export class ParkView {
     this.curbs.count = curbs;
     this.curbs.instanceMatrix.needsUpdate = true;
     // Bounds are cached for frustum culling: recompute them, or tiles added later outside the old bounds vanish.
-    for (const m of [this.paths, this.queues, this.rails, this.posts, this.curbs]) m.computeBoundingSphere();
+    for (const m of [...this.pathMeshes, this.queues, this.rails, this.posts, this.curbs]) m.computeBoundingSphere();
   }
 
   /**
@@ -1651,6 +1663,9 @@ export class ParkView {
   private readonly headPos = new THREE.Vector3();
 
   private addEmote(guest: number, emote: Emote): void {
+    // The setting: none, all, or (default) only the thoughts that ask the player to do something.
+    const mode = this.world.bubbles;
+    if (mode === 'off' || (mode === 'important' && !IMPORTANT_EMOTES.has(emote))) return;
     // A guest shows one bubble at a time; too many at once would hide the park.
     const same = this.emoteBubbles.findIndex((b) => b.guest === guest);
     if (same >= 0) this.emoteBubbles.splice(same, 1)[0].el.remove();
@@ -1970,6 +1985,79 @@ function makePathTexture(repeatX = 1, repeatY = 1): THREE.Texture {
     tex.repeat.set(repeatX, repeatY);
   }
   return tex;
+}
+
+/**
+ * Asphalt tile: smooth mid grey (darker than the sandy cobbles, still soft — art-style.md) with quiet grit, a few
+ * slightly darker patches. No joints, so a stretch of asphalt reads as one road.
+ */
+function makeAsphaltTexture(): THREE.Texture {
+  const S = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = S;
+  const ctx = canvas.getContext('2d')!;
+  const rnd = seeded(31);
+  ctx.fillStyle = '#8c8f94';
+  ctx.fillRect(0, 0, S, S);
+  // Soft patches, wrapped round the edges so tiles join without seams.
+  for (let i = 0; i < 10; i++) {
+    const x = rnd() * S;
+    const y = rnd() * S;
+    const r = 14 + rnd() * 26;
+    for (const dx of [-S, 0, S]) {
+      for (const dy of [-S, 0, S]) {
+        const g = ctx.createRadialGradient(x + dx, y + dy, 0, x + dx, y + dy, r);
+        g.addColorStop(0, rnd() < 0.5 ? 'rgba(120, 123, 129, 0.35)' : 'rgba(156, 159, 164, 0.3)');
+        g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(x + dx - r, y + dy - r, r * 2, r * 2);
+      }
+    }
+  }
+  // Fine grit: tiny light and dark specks (a few % off the base, quiet).
+  for (let i = 0; i < 900; i++) {
+    ctx.fillStyle = rnd() < 0.5 ? 'rgba(170, 173, 178, 0.55)' : 'rgba(110, 113, 118, 0.55)';
+    ctx.fillRect(Math.floor(rnd() * S), Math.floor(rnd() * S), 1.5, 1.5);
+  }
+  return paintedTexture(canvas);
+}
+
+/**
+ * Brick path tile: muted terracotta bricks in running bond with soft mortar, a light top edge on each brick. Rows
+ * line up across tile borders.
+ */
+function makeBricksTexture(): THREE.Texture {
+  const S = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = S;
+  const ctx = canvas.getContext('2d')!;
+  const rnd = seeded(57);
+  ctx.fillStyle = '#9c7464';
+  ctx.fillRect(0, 0, S, S);
+  const rows = 6;
+  const rh = S / rows;
+  const bw = S / 3;
+  const tones = ['#c98d73', '#c08268', '#d1987e', '#bb7d64', '#c78a70'];
+  for (let r = 0; r < rows; r++) {
+    const offset = r % 2 ? bw / 2 : 0;
+    for (let c = -1; c < 3; c++) {
+      const x = c * bw + offset + 2;
+      const y = r * rh + 2;
+      const w = bw - 4;
+      const h = rh - 4;
+      ctx.fillStyle = 'rgba(80, 45, 35, 0.3)';
+      ctx.beginPath();
+      ctx.roundRect(x + 1, y + 1.5, w, h, 4);
+      ctx.fill();
+      ctx.fillStyle = tones[Math.floor(rnd() * tones.length)];
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, 4);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 232, 215, 0.35)';
+      ctx.fillRect(x + 4, y + 2, w - 8, 2.5);
+    }
+  }
+  return paintedTexture(canvas);
 }
 
 /** Smooth painted texture: mipmapped and filtered (the game no longer uses pixel-art rendering). */

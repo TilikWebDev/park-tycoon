@@ -1,10 +1,10 @@
 import * as THREE from 'three';
 import { BUILDING_BY_ID, footprint, type BuildingDef, type Rotation } from '../game/buildings';
-import { BENCH_COST, BIN_COST, LAMP_COST, PATH_COST, QUEUE_COST, REFUND_RATE } from '../game/config';
+import { BENCH_COST, BIN_COST, LAMP_COST, PATH_COSTS, QUEUE_COST, REFUND_RATE } from '../game/config';
 import { BUILDING, EMPTY, PATH, QUEUE, type Building, type PathItem, type World } from '../game/World';
 import { t } from '../i18n';
 import type { Ghost, ParkView } from '../render/ParkView';
-import type { Ui } from '../ui/Ui';
+import { PATH_TOOLS, type Ui } from '../ui/Ui';
 
 /** Over a building, a tap opens a guest only if one is this close to the finger (px); elsewhere the usual slack. */
 const GUEST_OVER_BUILDING = 9;
@@ -196,7 +196,7 @@ export class InputController {
       } else this.mode = 'tap';
       return;
     }
-    if ((this.ui.tool === 'path' || this.ui.tool === 'queue') && cell) {
+    if ((this.ui.tool in PATH_TOOLS || this.ui.tool === 'queue') && cell) {
       // Paths and queues go in straight lines: press, drag along a row or column, let go to build.
       this.mode = 'line';
       this.lineStart = cell;
@@ -464,8 +464,11 @@ export class InputController {
   /** Free cells of the line (the ones that will be built) and what they cost. */
   private lineCost(): { free: number; cost: number } {
     const w = this.world;
-    const free = this.lineCells().filter((c) => w.inBounds(c.x, c.y) && w.cells[w.idx(c.x, c.y)] === EMPTY).length;
-    return { free, cost: free * (this.ui.tool === 'queue' ? QUEUE_COST : PATH_COST) };
+    const surface = PATH_TOOLS[this.ui.tool];
+    // A path tool also repaints path tiles of another surface (same price as a new tile).
+    const can = (i: number) => (surface === undefined ? w.cells[i] === EMPTY : w.canLayPath(i, surface));
+    const free = this.lineCells().filter((c) => w.inBounds(c.x, c.y) && can(w.idx(c.x, c.y))).length;
+    return { free, cost: free * (this.ui.tool === 'queue' ? QUEUE_COST : PATH_COSTS[surface ?? 0]) };
   }
 
   /** Green strip over the line if it can be built (something free, enough money), red if not. */
@@ -485,7 +488,7 @@ export class InputController {
     const queue = this.ui.tool === 'queue';
     let noMoney = false;
     for (const c of this.lineCells()) {
-      const err = queue ? this.world.placeQueue(c.x, c.y) : this.world.placePath(c.x, c.y);
+      const err = queue ? this.world.placeQueue(c.x, c.y) : this.world.placePath(c.x, c.y, PATH_TOOLS[this.ui.tool] ?? 0);
       if (err === 'noMoney') noMoney = true;
     }
     if (noMoney) this.ui.toast(t('err.noMoney'));
@@ -588,8 +591,9 @@ export class InputController {
       const ok = this.world.cells[i] === PATH && !taken[i];
       return this.view.setGhost({ ...cell, w: 1, h: 1, state: ok ? 'ok' : 'bad' });
     }
-    if (tool === 'path' || tool === 'queue') {
-      const free = this.world.cells[this.world.idx(cell.x, cell.y)] === EMPTY;
+    if (tool in PATH_TOOLS || tool === 'queue') {
+      const i = this.world.idx(cell.x, cell.y);
+      const free = tool === 'queue' ? this.world.cells[i] === EMPTY : this.world.canLayPath(i, PATH_TOOLS[tool]);
       return this.view.setGhost({ ...cell, w: 1, h: 1, state: free ? 'ok' : 'bad' });
     }
     if (tool === 'bulldoze') {
@@ -808,7 +812,7 @@ export class InputController {
     this.view.setGhost({ x: c.x, y: c.y, w: 1, h: 1, state: ok ? 'ok' : 'bad' });
     this.view.setCellCarry(c);
     const cost =
-      c.kind === 'bin' ? BIN_COST : c.kind === 'lamp' ? LAMP_COST : c.kind === 'bench' ? BENCH_COST : this.world.cells[c.from] === QUEUE ? QUEUE_COST : PATH_COST;
+      c.kind === 'bin' ? BIN_COST : c.kind === 'lamp' ? LAMP_COST : c.kind === 'bench' ? BENCH_COST : this.world.cells[c.from] === QUEUE ? QUEUE_COST : (PATH_COSTS[this.world.surface[c.from] as 0 | 1 | 2] ?? PATH_COSTS[0]);
     // Bins, lamps and benches turn (to another side / corner of the tile); a bare tile has nothing to turn.
     this.ui.setMoveState(true, ok, Math.floor(cost * REFUND_RATE), c.kind !== 'tile');
   }

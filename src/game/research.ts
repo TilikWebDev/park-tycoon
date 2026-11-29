@@ -19,7 +19,7 @@ export const DEFAULT_FUNDING: Funding = 1;
 
 /** Available from the start: one gentle ride, food, a drink, a toilet, decor. */
 export const START_UNLOCKED = new Set([
-  'carousel', 'burger', 'drinks', 'toilet', 'tree', 'pine', 'bush', 'flowers', 'lamp', 'bench',
+  'carousel', 'burger', 'drinks', 'toilet', 'tree', 'pine', 'bush', 'flowers', 'lamp', 'bench', 'sign',
 ]);
 
 /**
@@ -46,6 +46,8 @@ export const RESEARCH: { id: string; points: number }[] = [
   { id: 'coaster', points: 8 },
   // Added after the coaster (v0.39): a late shop, and older saves' research order stays as it was.
   { id: 'souvenirs', points: 3 },
+  // v0.42: added at the end, so older saves keep their order.
+  { id: 'drop', points: 6 },
 ];
 
 /** Research priorities: the build-menu categories the player can check. */

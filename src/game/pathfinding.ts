@@ -5,14 +5,16 @@ const N = GRID_SIZE * GRID_SIZE;
 const prev = new Int32Array(N);
 const seen = new Uint32Array(N);
 const queue = new Int32Array(N);
+const dist = new Int32Array(N);
 let stamp = 0;
 
 /**
  * Breadth-first search over path cells from `start` to the nearest cell where `isGoal` is true.
  * Returns the steps as a stack: goal first, the first step last (so callers `pop()` the next cell).
- * An empty array means the start already is a goal; null means no goal is reachable.
+ * An empty array means the start already is a goal; null means no goal is reachable (within `maxLen` steps, if
+ * given: what a guest without a map can see the way to).
  */
-export function findPath(world: World, start: number, isGoal: (cell: number) => boolean): number[] | null {
+export function findPath(world: World, start: number, isGoal: (cell: number) => boolean, maxLen = Infinity): number[] | null {
   if (world.cells[start] !== PATH) return null;
   if (isGoal(start)) return [];
   stamp++;
@@ -21,8 +23,10 @@ export function findPath(world: World, start: number, isGoal: (cell: number) => 
   queue[tail++] = start;
   seen[start] = stamp;
   prev[start] = -1;
+  dist[start] = 0;
   while (head < tail) {
     const c = queue[head++];
+    if (dist[c] > maxLen) break;
     if (isGoal(c)) {
       const stack: number[] = [];
       for (let p = c; p !== start; p = prev[p]) stack.push(p);
@@ -40,6 +44,7 @@ export function findPath(world: World, start: number, isGoal: (cell: number) => 
     if (seen[to] === stamp || w.cells[to] !== PATH) return;
     seen[to] = stamp;
     prev[to] = from;
+    dist[to] = dist[from] + 1;
     queue[tail++] = to;
   }
 }

@@ -83,6 +83,12 @@ export interface BuildingDef {
    */
   stepLoad: boolean;
   /**
+   * Riders finish one by one during the run (spiral slide): the rider in seat i is done at
+   * (first + i·gap + time) of the run and goes on their way at once instead of waiting for the end of the session.
+   * The model plays the same timeline (shares of the run).
+   */
+  release?: { first: number; gap: number; time: number };
+  /**
    * Not offered in the build menu: its mechanic isn't in the game yet (AGENTS.md: no objects without their function).
    * Already placed ones stay (old saves) and still count as scenery.
    */
@@ -121,7 +127,10 @@ const DEFS: Def[] = [
   { id: 'teacups', exit: [3, 1], ratings: { excitement: 2.2, intensity: 1.5, nausea: 1.6 }, upkeep: 25, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 3, h: 3, cost: 900, price: 5, capacity: 8, duration: 9, satisfies: { fun: 50 }, joy: 9, color: 0x4fb3c9, icon: '🫖' },
   // Spiral slide: a lift up an open tower, then down a chute round it on a mat. Small and cheap; the way in is at
   // the back (the chute passes high over it), out at the side by the landing mat.
-  { id: 'spiral', exit: [2, 1], ratings: { excitement: 2.6, intensity: 1.8, nausea: 0.5 }, upkeep: 20, staff: 1, entrance: [0, -1], model: { w: 2, h: 2, scale: 1 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 2, h: 2, cost: 700, price: 5, capacity: 6, duration: 14, satisfies: { fun: 45 }, joy: 8, color: 0xe8553f, icon: '🌀' },
+  { id: 'spiral', exit: [2, 1], ratings: { excitement: 2.6, intensity: 1.8, nausea: 0.5 }, upkeep: 20, staff: 1, entrance: [0, -1], model: { w: 2, h: 2, scale: 1 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 2, h: 2, cost: 700, price: 5, capacity: 6, duration: 14, release: { first: 0.24, gap: 0.115, time: 0.17 }, satisfies: { fun: 45 }, joy: 8, color: 0xe8553f, icon: '🌀' },
+  // Drop tower: a ring of seats round a tall mast goes up slowly (one turn on the way), waits at the top, drops and
+  // is caught by the brakes low on the mast. Short and intense: teenagers love it, kids don't ride.
+  { id: 'drop', exit: [3, 1], ratings: { excitement: 5.4, intensity: 7.4, nausea: 2.2 }, upkeep: 60, staff: 1, entrance: [1, 3], model: { w: 3, h: 3, scale: 1 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 3, h: 3, cost: 2600, price: 10, capacity: 8, duration: 13, satisfies: { fun: 75 }, joy: 14, color: 0x2aa89a, icon: '🗼' },
   { id: 'ghost', exit: [3, 1], ratings: { excitement: 4.6, intensity: 3.3, nausea: 1.1 }, upkeep: 45, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 3, h: 3, cost: 1800, price: 9, capacity: 8, duration: 13, satisfies: { fun: 60 }, joy: 12, color: 0x5b4a8a, icon: '👻' },
   { id: 'coaster', exit: [-1, 3], ratings: { excitement: 6.6, intensity: 6.9, nausea: 4.2 }, upkeep: 90, staff: 1, entrance: [-1, 1], model: { w: 5, h: 3, scale: 1.5, oz: -0.22 }, category: 'ride', menu: 'rides', sub: 'coaster', w: 8, h: 5, cost: 4500, price: 13, capacity: 6, duration: 14, satisfies: { fun: 90 }, joy: 20, color: 0xd63c2f, icon: '🎢' },
   { id: 'burger', upkeep: 15, goods: 2, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'food', w: 1, h: 1, cost: 300, price: 5, capacity: 2, duration: 3, satisfies: { hunger: 60 }, salty: 15, joy: 3, color: 0xe67e22, icon: '🍔' },
@@ -149,6 +158,8 @@ const DEFS: Def[] = [
   // Lamp: needs day and night (light after dark). Bench: needs guest tiredness (sit down to rest). Until then hidden.
   decor({ id: 'lamp', sub: 'ornaments', w: 1, h: 1, cost: 40, upkeep: 2, color: 0x2d3436, icon: '💡', hidden: true }),
   decor({ id: 'bench', sub: 'ornaments', w: 1, h: 1, cost: 30, color: 0x9c6b3f, icon: '🪑', hidden: true }),
+  // Signpost by a path: guests without a map who pass it learn what is around (see Simulation, SIGN_*). Not scenery.
+  decor({ id: 'sign', sub: 'ornaments', w: 1, h: 1, cost: 40, color: 0x2f8f6a, icon: '🪧' }),
   decor({ id: 'fountain', sub: 'ornaments', w: 2, h: 2, cost: 400, upkeep: 8, color: 0x5fb8e8, icon: '⛲' }),
 ];
 

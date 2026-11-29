@@ -277,6 +277,30 @@ function puck(p: THREE.Object3D, r: number, h: number, c: Color, x: number, y: n
   return m;
 }
 
+/**
+ * Pennant on a pole top: a thin flat triangle (not a cone — from above that reads as a pyramid) flying towards +x
+ * from the pole at x/z, its top edge at `top`, with a soft wave so it shows from every side.
+ */
+function pennant(p: THREE.Object3D, c: number, x: number, top: number, z: number, len = 0.2, h = 0.13) {
+  const n = 6;
+  const pos: number[] = [];
+  const idx: number[] = [];
+  for (let i = 0; i <= n; i++) {
+    const k = i / n;
+    const half = (h / 2) * (1 - k); // narrows to a point at the tip
+    const wave = Math.sin(k * Math.PI * 1.4) * 0.025 * k;
+    pos.push(k * len, -h / 2 + half, wave, k * len, -h / 2 - half, wave);
+    if (i < n) idx.push(i * 2, i * 2 + 1, i * 2 + 2, i * 2 + 1, i * 2 + 3, i * 2 + 2);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  const m = add(p, new THREE.Mesh(geo, matDouble(c)));
+  m.position.set(x, top, z);
+  return m;
+}
+
 /** Ring (torus) lying flat at height y: trims, rims. */
 function ring(p: THREE.Object3D, r: number, tube: number, c: Color, x: number, y: number, z: number) {
   const m = add(p, new THREE.Mesh(new THREE.TorusGeometry(r, tube, 8, 40), material(c)));
@@ -440,9 +464,7 @@ const builders: Record<string, Builder> = {
     canopy(spin, 1.1, 0.52, [def.color, WHITE], 12, 0, 1.32, 0);
     ball(spin, 0.08, GOLD, 0, 1.9, 0);
     capsule(spin, 0.012, 0.3, 0x8a6a50, 0, 1.92, 0);
-    const flag = add(spin, new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.16, 3), mat(0xef5a4f)));
-    flag.rotation.z = -Math.PI / 2;
-    flag.position.set(0.08, 2.17, 0);
+    pennant(spin, 0xef5a4f, 0.008, 2.2, 0);
 
     return {
       seats,
@@ -1061,6 +1083,32 @@ const builders: Record<string, Builder> = {
     }
     for (let i = 0; i < 3; i++) rbox(g, 0.74, 0.035, 0.085, wood(0xc98e57), 0.5, 0.2, 0.42 + i * 0.09, 0.015);
     for (let i = 0; i < 2; i++) rbox(g, 0.74, 0.075, 0.035, wood(0xb87d4a), 0.5, 0.29 + i * 0.1, 0.36, 0.015);
+  },
+
+  sign(g, def) {
+    // Signpost: a wooden post on a small stone foot, three painted arrow boards pointing different ways.
+    puck(g, 0.14, 0.06, 0xc9b28a, 0.5, 0, 0.5, 0.02);
+    capsule(g, 0.035, 0.98, 0x8a5a36, 0.5, 0.04, 0.5);
+    ball(g, 0.05, GOLD, 0.5, 1.03, 0.5);
+    const arrow = new THREE.Shape();
+    arrow.moveTo(0.03, -0.055);
+    arrow.lineTo(0.33, -0.055);
+    arrow.lineTo(0.41, 0);
+    arrow.lineTo(0.33, 0.055);
+    arrow.lineTo(0.03, 0.055);
+    arrow.closePath();
+    const boards: [number, number, number][] = [[0.88, 0.35, def.color], [0.72, 2.5, 0xf2b84b], [0.56, -1.4, 0xe0574a]];
+    for (const [y, yaw, color] of boards) {
+      const pivot = new THREE.Group();
+      pivot.position.set(0.5, y, 0.5);
+      pivot.rotation.y = yaw;
+      g.add(pivot);
+      const geo = new THREE.ExtrudeGeometry(arrow, { depth: 0.03, bevelEnabled: true, bevelSize: 0.008, bevelThickness: 0.008, bevelSegments: 2 });
+      geo.translate(0, 0, -0.015);
+      add(pivot, new THREE.Mesh(geo, mat(color)));
+      // A light stripe painted along the board.
+      rbox(pivot, 0.2, 0.014, 0.052, WHITE, 0.19, -0.007, 0, 0.005); // a bit thicker than the board: no shared faces
+    }
   },
 
   fountain(g, def) {
@@ -1853,205 +1901,313 @@ const teacups: Builder = (g, def) => {
   };
 };
 
-/** Spiral slide: chute geometry and the ride timeline (shares of a session). */
-const SLIDE_TOP = 1.95;
-const SLIDE_BOTTOM = 0.14;
-const SLIDE_TURNS = 2.25;
-const SLIDE_R = 0.6;
-/** The lift goes up during [0, LIFT_UP]; riders leave it one by one from FIRST_GO, SLIDE_GAP apart, each taking
- * SLIDE_TIME (the first STEP_OFF of it stepping from the cage onto the chute); then the empty lift comes down. */
-const LIFT_UP = 0.21;
-const FIRST_GO = 0.24;
-const SLIDE_GAP = 0.115;
-const SLIDE_TIME = 0.17;
-const STEP_OFF = 0.18;
-const LIFT_DOWN: [number, number] = [0.85, 0.985];
-/** Riders in the lift (= the ride's capacity), sitting round the bench. */
-const LIFT_SEATS = 6;
-/** The lift cage: floor height above its level, bench radius and the riders' seat height on it. */
-const CAGE_R = 0.24;
-const BENCH_Y = 0.12;
-const BENCH_R = 0.14;
-/** How far ahead along the chute (share of it) a sliding rider faces. */
-const LOOK_AHEAD = 0.08;
-/** Height of the lookout roof above the deck: riders' eyes at the top must be well under its scalloped edge. */
-const ROOF_H = 0.95;
-
 /**
- * Spiral slide with a lift: an open lattice tower (four posts, rings, braces) with a lift cage running up its middle,
- * a lookout under a pointed roof at the top, and a chute winding down round the tower. Riders get into the cage at
- * the bottom and sit on its bench facing out; when the ride starts the lift takes them up (the park drops away — in
- * first person too), then one after another they step onto the chute and slide down to the mat by the exit, while
- * the empty lift goes back down. The way in is on the back, where the chute passes high overhead.
+ * Spiral slide (a helter-skelter): a lift tower in the middle with the chute winding round it. Riders ride the lift
+ * up inside the tower, step out onto the round deck on top, sit in the top of the chute by the deck edge and slide
+ * round the tower down to the mat by the exit. Timeline in shares of a session: the lift goes up during
+ * [0, LIFT_UP]; riders leave it one by one (`def.release`: from `first`, `gap` apart, each taking `time`; the first STEP_OFF
+ * of it walking from the lift to the chute); then the empty lift comes down.
  */
+const LIFT_UP = 0.21;
+const STEP_OFF = 0.2;
+const LIFT_DOWN: [number, number] = [0.85, 0.985];
+/** Riders in the lift (= the ride's capacity), sitting round a bench in the cage, facing out. */
+const LIFT_SEATS = 6;
+const BENCH_Y = 0.12;
+const BENCH_R = 0.12;
+/** Lift tower: centre, half size; round deck on top (floor height, radius); roof above the deck. */
+/** The spiral's bottom end lies on the exit line (z 1.5) and its outer edge just inside the footprint (x 0). */
+const TOWER = { x: 0.78, z: 0.88 };
+const TOWER_HALF = 0.26;
+const DECK_Y = 2.5;
+const DECK_R = 0.46;
+const ROOF_H = 0.95;
+/** Lift cage: half size; it stops with its floor level with the deck. */
+const CAGE_HALF = 0.2;
+const LIFT_TOP = DECK_Y - 0.09;
+/**
+ * The chute round the tower: centre-line radius, half width of the floor, wall height, turns. It goes down
+ * clockwise seen from above (the angle falls) and ends on the +z side heading +x, towards the exit; with 1.75 turns
+ * it starts on the +x side of the deck. The lowest turn passes over the lift door half a turn before the end — high
+ * enough to walk under. Then a straight run-out to the mat.
+ */
+const SLIDE_R = 0.62;
+const SLIDE_HALF = 0.14;
+const SLIDE_WALL = 0.11;
+const SLIDE_TURNS = 1.75;
+const SLIDE_TOP = DECK_Y - 0.03;
+const SLIDE_BOTTOM = 0.12;
+const RUNOUT = 0.24;
+/** How far ahead (share of the slide) a sliding rider faces: they — and the first-person camera — look down the chute. */
+const LOOK_AHEAD = 0.05;
+
 const spiral: Builder = (g, def) => {
-  const cx = 1;
-  const cz = 1;
-  // Chute centre line: s = 0 at the top, 1 at the bottom; it ends pointing to the exit side (+x).
-  const at = (s: number, r = SLIDE_R) => {
-    const a = (1 - s) * SLIDE_TURNS * Math.PI * 2;
-    return v(cx + Math.cos(a) * r, SLIDE_TOP - s * (SLIDE_TOP - SLIDE_BOTTOM), cz + Math.sin(a) * r);
+  const L = TOWER;
+  // The riders' timeline is shared with the simulation, which lets each rider go once they are on the mat.
+  const rel = def.release ?? { first: 0.24, gap: 0.115, time: 0.17 };
+  /** Floor height of the spiral at k (share of the spiral from the top): level by the deck for a moment, then down. */
+  const FLAT = 0.03;
+  const spiralY = (k: number) => {
+    const d = Math.max(0, k - FLAT) / (1 - FLAT);
+    const drop = (d < 0.1 ? (d * d) / 0.2 : d - 0.05) / 0.95; // eases from level into the steady slope
+    return SLIDE_TOP - drop * (SLIDE_TOP - SLIDE_BOTTOM);
   };
-  puck(g, 0.5, 0.05, CREAM, cx, 0, cz);
-  // Lattice tower: four posts on the diagonals, a ring every so often, X braces on each face.
-  const postR = 0.32;
-  const posts = [0, 1, 2, 3].map((k) => (k * Math.PI) / 2 + Math.PI / 4);
-  for (const a of posts) capsule(g, 0.028, SLIDE_TOP + 0.05, def.color, cx + Math.cos(a) * postR, 0, cz + Math.sin(a) * postR);
+  // ---- the chute's centre line: round the tower, then the run-out ----
+  const endA = Math.PI / 2;
+  const startA = endA + SLIDE_TURNS * Math.PI * 2;
+  /** Centre point and the horizontal "outer side" direction at each sample along the chute. */
+  const path: { p: THREE.Vector3; n: THREE.Vector3 }[] = [];
+  const nSpiral = Math.round(SLIDE_TURNS * 96);
+  for (let i = 0; i <= nSpiral; i++) {
+    const k = i / nSpiral;
+    const a = startA - k * (startA - endA);
+    path.push({
+      p: v(L.x + Math.cos(a) * SLIDE_R, spiralY(k), L.z + Math.sin(a) * SLIDE_R),
+      n: v(Math.cos(a), 0, Math.sin(a)),
+    });
+  }
+  const end = path[path.length - 1].p.clone();
+  for (let i = 1; i <= 12; i++) {
+    const k = i / 12;
+    path.push({ p: v(end.x + RUNOUT * k, SLIDE_BOTTOM - 0.03 * k, end.z), n: v(0, 0, 1) });
+  }
+  const lens = [0];
+  for (let i = 1; i < path.length; i++) lens.push(lens[i - 1] + path[i].p.distanceTo(path[i - 1].p));
+  const total = lens[lens.length - 1];
+  /** Point along the whole chute at e (0 top … 1 end of the run-out), `off` sideways (+ = outer side). */
+  const slideAt = (e: number, off = 0) => {
+    const d = Math.min(1, Math.max(0, e)) * total;
+    let i = 1;
+    while (i < lens.length - 1 && lens[i] < d) i++;
+    const k = (d - lens[i - 1]) / Math.max(1e-6, lens[i] - lens[i - 1]);
+    const a = path[i - 1];
+    const b = path[i];
+    const n = a.n.clone().lerp(b.n, k).normalize();
+    return a.p.clone().lerp(b.p, k).addScaledVector(n, off);
+  };
+
+  // ---- lift tower: four corner posts, a frame every level, braces on the back face, a door frame at the front ----
+  rbox(g, TOWER_HALF * 2 + 0.12, 0.05, TOWER_HALF * 2 + 0.12, CREAM, L.x, 0, L.z, 0.02);
+  const corners: [number, number][] = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+  for (const [kx, kz] of corners) capsule(g, 0.032, DECK_Y - 0.05, def.color, L.x + kx * TOWER_HALF, 0, L.z + kz * TOWER_HALF);
+  const corner = (k: number, y: number) => v(L.x + corners[k % 4][0] * TOWER_HALF, y, L.z + corners[k % 4][1] * TOWER_HALF);
   const levels = 5;
   for (let i = 1; i <= levels; i++) {
-    const y = (i * SLIDE_TOP) / levels;
-    ring(g, postR, 0.016, i % 2 ? WHITE : def.color, cx, y, cz);
+    const y = i === levels ? DECK_Y - 0.08 : (i * DECK_Y) / levels;
+    for (let k = 0; k < 4; k++) {
+      // No bar low across the front face (−z, corners 0–1): that's the door.
+      if (k === 0 && i === 1) continue;
+      beam(g, corner(k, y), corner(k + 1, y), 0.014, WHITE, 5);
+    }
   }
   for (let i = 0; i < levels; i++) {
-    const y0 = (i * SLIDE_TOP) / levels;
-    const y1 = ((i + 1) * SLIDE_TOP) / levels;
-    for (let k = 0; k < 4; k++) {
-      const a0 = posts[k];
-      const a1 = posts[(k + 1) % 4];
-      const p0 = v(cx + Math.cos(a0) * postR, y0, cz + Math.sin(a0) * postR);
-      const p1 = v(cx + Math.cos(a1) * postR, y1, cz + Math.sin(a1) * postR);
-      // No braces low on the back face (-z, between posts 2 and 3): that's the way in to the lift.
-      if (k !== 2 || i > 1) beam(g, i % 2 ? p0 : p1, i % 2 ? p1 : p0, 0.01, WHITE, 5);
-    }
+    const y0 = (i * DECK_Y) / levels;
+    const y1 = ((i + 1) * DECK_Y) / levels - (i === levels - 1 ? 0.08 : 0);
+    // X braces on the back face (−x, corners 3–0) only: the other sides stay open, for the view from the lift.
+    beam(g, corner(3, y0), corner(0, y1), 0.009, WHITE, 4);
+    beam(g, corner(0, y0), corner(3, y1), 0.009, WHITE, 4);
   }
-  // Lookout at the top: a ring-shaped floor round the lift shaft, four posts, a pointed striped roof with bulbs.
-  const deck = add(g, new THREE.Mesh(new THREE.RingGeometry(CAGE_R + 0.03, 0.44, 32).rotateX(-Math.PI / 2), matDouble(CREAM)));
-  deck.position.set(cx, SLIDE_TOP + 0.06, cz);
-  ring(g, 0.44, 0.022, GOLD, cx, SLIDE_TOP + 0.06, cz);
-  // The roof stands high enough that riders at the top (and the first-person camera) see out under it.
-  for (const a of posts) capsule(g, 0.022, ROOF_H, GOLD, cx + Math.cos(a) * 0.4, SLIDE_TOP + 0.06, cz + Math.sin(a) * 0.4);
-  canopy(g, 0.52, 0.42, [def.color, WHITE], 10, cx, SLIDE_TOP + ROOF_H + 0.05, cz);
-  for (let i = 0; i < 10; i++) {
-    const a = (i / 10) * Math.PI * 2;
-    ball(g, 0.025, glow(i % 2 ? 0xffe680 : 0xff9a7a, (i % 2) as 0 | 1), cx + Math.cos(a) * 0.52, SLIDE_TOP + ROOF_H + 0.06, cz + Math.sin(a) * 0.52);
-  }
-  ball(g, 0.05, GOLD, cx, SLIDE_TOP + ROOF_H + 0.49, cz);
-  capsule(g, 0.01, 0.25, 0x8a6a50, cx, SLIDE_TOP + ROOF_H + 0.49, cz);
-  const flag = add(g, new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.14, 3), mat(0xffd36b)));
-  flag.rotation.z = -Math.PI / 2;
-  flag.position.set(cx + 0.07, SLIDE_TOP + ROOF_H + 0.69, cz);
-  // Lift machinery under the roof: a drum with a cable down to the cage.
-  puck(g, 0.06, 0.05, 0x5a6670, cx, SLIDE_TOP + ROOF_H - 0.02, cz);
+  // The whole front face is the doorway: a gold lintel between the corner posts.
+  beam(g, v(L.x - TOWER_HALF, 0.62, L.z - TOWER_HALF - 0.01), v(L.x + TOWER_HALF, 0.62, L.z - TOWER_HALF - 0.01), 0.022, GOLD, 6);
 
-  // The lift cage: floor, a round bench, four slim posts, a top ring; it hangs on a cable from the drum.
+  // ---- round deck on top: a floor round the lift shaft on brackets, a railing open only where the chute starts ----
+  const hole = CAGE_HALF + 0.02;
+  const deckShape = new THREE.Shape();
+  deckShape.absarc(0, 0, DECK_R, 0, Math.PI * 2, false);
+  const shaft = new THREE.Path();
+  shaft.moveTo(-hole, -hole);
+  shaft.lineTo(hole, -hole);
+  shaft.lineTo(hole, hole);
+  shaft.lineTo(-hole, hole);
+  shaft.lineTo(-hole, -hole);
+  deckShape.holes.push(shaft);
+  const deckGeo = new THREE.ExtrudeGeometry(deckShape, { depth: 0.05, bevelEnabled: false, curveSegments: 32 });
+  deckGeo.rotateX(Math.PI / 2); // shape x/y → world x/z, extruded downwards from the floor
+  const deck = add(g, new THREE.Mesh(deckGeo, mat(CREAM)));
+  deck.position.set(L.x, DECK_Y, L.z);
+  deck.castShadow = true;
+  // A rim band round the deck edge, and brackets from the tower posts out under it.
+  const band = add(g, new THREE.Mesh(new THREE.CylinderGeometry(DECK_R + 0.012, DECK_R + 0.012, 0.06, 40, 1, true), matDouble(def.color)));
+  band.position.set(L.x, DECK_Y - 0.03, L.z);
+  for (const [kx, kz] of corners) {
+    const r = DECK_R - 0.03;
+    beam(g, corner(0, 0).set(L.x + kx * TOWER_HALF, DECK_Y - 0.38, L.z + kz * TOWER_HALF), v(L.x + kx * r * Math.SQRT1_2, DECK_Y - 0.05, L.z + kz * r * Math.SQRT1_2), 0.014, WHITE, 5);
+  }
+  // Railing round the deck, open over the top of the chute (+x side, angle 0).
+  const railR = DECK_R - 0.03;
+  // The chute starts at angle 0 and runs off towards −z, so the gap spans from just past 0 back to GAP_TO.
+  const gapFrom = 0.03;
+  const gapTo = -0.5;
+  const railSeg = 14;
+  const railAt = (a: number, y: number) => v(L.x + Math.cos(a) * railR, y, L.z + Math.sin(a) * railR);
+  const railSpan = Math.PI * 2 - (gapFrom - gapTo);
+  for (let i = 0; i < railSeg; i++) {
+    const a0 = gapFrom + (i / railSeg) * railSpan;
+    const a1 = gapFrom + ((i + 1) / railSeg) * railSpan;
+    for (const h of [0.17, 0.33]) beam(g, railAt(a0, DECK_Y + h), railAt(a1, DECK_Y + h), 0.012, WHITE, 5);
+    const p = railAt(a0, DECK_Y);
+    capsule(g, 0.013, i === 0 ? 0.4 : 0.35, i === 0 ? GOLD : WHITE, p.x, DECK_Y, p.z);
+  }
+  const lastPost = railAt(gapTo, DECK_Y);
+  capsule(g, 0.013, 0.4, GOLD, lastPost.x, DECK_Y, lastPost.z);
+  // Roof: four posts on the diagonals, a striped canopy with bulbs over the deck and the top of the chute.
+  for (const [kx, kz] of corners) capsule(g, 0.022, ROOF_H, GOLD, L.x + kx * (DECK_R - 0.06) * Math.SQRT1_2, DECK_Y, L.z + kz * (DECK_R - 0.06) * Math.SQRT1_2);
+  const roofR = 0.7;
+  canopy(g, roofR, 0.5, [def.color, WHITE], 12, L.x, DECK_Y + ROOF_H, L.z);
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    ball(g, 0.025, glow(i % 2 ? 0xffe680 : 0xff9a7a, (i % 2) as 0 | 1), L.x + Math.cos(a) * roofR, DECK_Y + ROOF_H + 0.01, L.z + Math.sin(a) * roofR);
+  }
+  ball(g, 0.05, GOLD, L.x, DECK_Y + ROOF_H + 0.52, L.z);
+  pennant(g, 0xffd36b, L.x + 0.006, DECK_Y + ROOF_H + 0.72, L.z, 0.17, 0.11);
+  capsule(g, 0.01, 0.22, 0x8a6a50, L.x, DECK_Y + ROOF_H + 0.52, L.z);
+  puck(g, 0.07, 0.06, 0x5a6670, L.x, DECK_Y + ROOF_H - 0.08, L.z);
+
+  // ---- lift cage: floor, a round bench, corner posts, a top frame and low rails (open at the front and the +x side) ----
   const cage = new THREE.Group();
-  cage.position.set(cx, 0.05, cz);
+  cage.position.set(L.x, 0.05, L.z);
   g.add(cage);
-  puck(cage, CAGE_R, 0.04, 0xd9d9e0, 0, 0, 0);
-  ring(cage, CAGE_R, 0.012, GOLD, 0, 0.04, 0);
+  rbox(cage, CAGE_HALF * 2, 0.04, CAGE_HALF * 2, 0xd9d9e0, 0, 0, 0, 0.01);
   puck(cage, BENCH_R + 0.03, BENCH_Y - 0.04, 0xc98a5a, 0, 0.04, 0);
-  for (const a of posts) capsule(cage, 0.012, 0.44, WHITE, Math.cos(a) * (CAGE_R - 0.02), 0.04, Math.sin(a) * (CAGE_R - 0.02));
-  ring(cage, CAGE_R - 0.02, 0.012, WHITE, 0, 0.48, 0);
-  ring(cage, CAGE_R - 0.02, 0.01, WHITE, 0, 0.26, 0);
-  const cable = capsule(g, 0.006, 1, 0x3a3a44, cx, 0, cz);
+  const cc = (k: number, y: number) => v(corners[k][0] * (CAGE_HALF - 0.02), y, corners[k][1] * (CAGE_HALF - 0.02));
+  for (let k = 0; k < 4; k++) capsule(cage, 0.012, 0.5, GOLD, cc(k, 0).x, 0.04, cc(k, 0).z);
+  for (let k = 0; k < 4; k++) {
+    beam(cage, cc(k, 0.54), cc((k + 1) % 4, 0.54), 0.012, GOLD, 5);
+    // Low rails on the back and the −x side only: in at the front (−z) below, out at the +x side on top.
+    if (k === 2 || k === 3) beam(cage, cc(k, 0.28), cc((k + 1) % 4, 0.28), 0.01, WHITE, 5);
+  }
+  const cable = capsule(g, 0.006, 1, 0x3a3a44, L.x, 0, L.z);
 
-  // The chute: a ribbon between an inner and outer radius, the outer edge banked up, round rails on both edges.
-  const N = 140;
-  const pos: number[] = [];
-  const idx: number[] = [];
-  for (let i = 0; i <= N; i++) {
-    const s = i / N;
-    const inner = at(s, SLIDE_R - 0.15);
-    const outer = at(s, SLIDE_R + 0.15);
-    pos.push(inner.x, inner.y, inner.z, outer.x, outer.y + 0.05, outer.z);
-    if (i < N) {
-      const k = i * 2;
-      idx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2);
-    }
+  // ---- the chute: a trough (floor and two walls) with rounded rims along the whole centre line ----
+  const strip = (inner: number, outer: number, innerUp: number, outerUp: number, color: number, from = 0) => {
+    const pos: number[] = [];
+    const idx: number[] = [];
+    const pts = path.slice(from);
+    pts.forEach(({ p, n }, i) => {
+      pos.push(p.x + n.x * inner, p.y + innerUp, p.z + n.z * inner, p.x + n.x * outer, p.y + outerUp, p.z + n.z * outer);
+      if (i < pts.length - 1) idx.push(i * 2, i * 2 + 1, i * 2 + 2, i * 2 + 1, i * 2 + 3, i * 2 + 2);
+    });
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    const m = add(g, new THREE.Mesh(geo, matDouble(color)));
+    m.castShadow = true;
+    return m;
+  };
+  // At the top the inner wall starts a little later: that's where riders get in from the deck.
+  const entry = 6;
+  strip(-SLIDE_HALF, SLIDE_HALF, 0, 0, 0xffd36b); // floor
+  strip(-SLIDE_HALF, -SLIDE_HALF, 0, SLIDE_WALL, def.color, entry); // inner wall
+  strip(SLIDE_HALF, SLIDE_HALF, 0, SLIDE_WALL, def.color); // outer wall
+  for (const [off, from] of [[-SLIDE_HALF, entry], [SLIDE_HALF, 0]] as const) {
+    const pts = path
+      .slice(from)
+      .filter((_, i, all) => i % 3 === 0 || i === all.length - 1)
+      .map(({ p, n }) => p.clone().addScaledVector(n, off).setY(p.y + SLIDE_WALL));
+    add(g, new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 240, 0.018, 6), mat(WHITE))).castShadow = true;
   }
-  const chuteGeo = new THREE.BufferGeometry();
-  chuteGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  chuteGeo.setIndex(idx);
-  chuteGeo.computeVertexNormals();
-  const chute = add(g, new THREE.Mesh(chuteGeo, matDouble(0xffd36b)));
-  chute.castShadow = true;
-  for (const [r, dy] of [[SLIDE_R + 0.16, 0.09], [SLIDE_R - 0.16, 0.035]] as const) {
-    const pts: THREE.Vector3[] = [];
-    for (let i = 0; i <= 60; i++) {
-      const p = at(i / 60, r);
-      p.y += dy;
-      pts.push(p);
-    }
-    const rail = add(g, new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 160, 0.022, 6), mat(WHITE)));
-    rail.castShadow = true;
+  // A back wall across the top end of the chute (it starts heading −z, so the wall lies along x), flush with the
+  // walls, with a rim on top; the deck floor reaches out under it.
+  const top = path[0].p;
+  rbox(g, SLIDE_HALF * 2, SLIDE_WALL, 0.024, def.color, top.x, top.y, top.z + 0.012, 0.008);
+  beam(g, v(top.x - SLIDE_HALF, top.y + SLIDE_WALL, top.z + 0.012), v(top.x + SLIDE_HALF, top.y + SLIDE_WALL, top.z + 0.012), 0.018, WHITE, 6);
+  puck(g, 0.19, 0.05, 0x4aa8e8, end.x + RUNOUT + 0.12, 0, end.z, 0.02);
+  // Brackets from the tower to the inner edge every eighth of a turn, with a strut under the outer edge; none low
+  // over the lift door (front, angle −π/2), where guests walk in under the chute.
+  const arms = Math.round(SLIDE_TURNS * 8);
+  for (let i = 1; i <= arms; i++) {
+    const k = i / arms;
+    const a = startA - k * (startA - endA);
+    const y = spiralY(k);
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    const toDoor = Math.abs(Math.atan2(Math.sin(a + Math.PI / 2), Math.cos(a + Math.PI / 2)));
+    if (y < 1.2 && toDoor < 1.0) continue;
+    if (y < 0.3) continue;
+    const wall = TOWER_HALF / Math.max(Math.abs(ca), Math.abs(sa)); // where this direction meets the tower side
+    const inner = SLIDE_R - SLIDE_HALF;
+    const outer = SLIDE_R + SLIDE_HALF;
+    beam(g, v(L.x + ca * wall, y - 0.08, L.z + sa * wall), v(L.x + ca * inner, y - 0.02, L.z + sa * inner), 0.016, def.color, 5);
+    beam(g, v(L.x + ca * outer, y - 0.02, L.z + sa * outer), v(L.x + ca * wall, y - 0.34, L.z + sa * wall), 0.01, WHITE, 4);
   }
-  // Posts under the outer edge, a bridge from the deck to the start of the chute, and a soft mat at the bottom.
-  for (let s = 0.12; s < 0.98; s += 0.11) {
-    const p = at(s, SLIDE_R + 0.12);
-    capsule(g, 0.02, p.y, 0xd9d9e0, p.x, 0, p.z);
+  // Short legs under the low end of the spiral and the run-out.
+  for (const e of [0.86, 0.93]) {
+    const p = slideAt(e);
+    capsule(g, 0.02, p.y - 0.01, 0xe4e4ea, p.x, 0, p.z);
   }
-  const start = at(0);
-  const dir = Math.atan2(start.x - cx, start.z - cz);
-  const bridge = rbox(g, 0.22, 0.03, 0.26, CREAM, cx + Math.sin(dir) * 0.5, SLIDE_TOP + 0.04, cz + Math.cos(dir) * 0.5, 0.01);
-  bridge.rotation.y = dir;
-  const end = at(1);
-  puck(g, 0.2, 0.05, 0x4aa8e8, end.x + 0.18, 0, end.z, 0.02);
 
-  // Riders: one anchor each, placed every frame: in the cage (going up with it), stepping onto the chute, sliding,
-  // and on the mat at the bottom.
+  // ---- riders: one anchor each, placed every frame: in the cage, walking across the deck, sliding, on the mat ----
   const seats: THREE.Object3D[] = [];
   for (let i = 0; i < LIFT_SEATS; i++) {
     const o = new THREE.Object3D();
     g.add(o);
     seats.push(o);
   }
-  // Seat i round the bench, facing out; no seat towards the way in (-z), so riders walk in through a gap.
   const benchA = (i: number) => (i * Math.PI * 2) / LIFT_SEATS;
-  const inCage = (o: THREE.Object3D, i: number, y: number) => {
+  const inCage = (o: THREE.Object3D, i: number, floor: number) => {
     const a = benchA(i);
-    o.position.set(cx + Math.cos(a) * BENCH_R, y + BENCH_Y, cz + Math.sin(a) * BENCH_R);
+    o.position.set(L.x + Math.cos(a) * BENCH_R, floor + 0.04 + BENCH_Y, L.z + Math.sin(a) * BENCH_R);
     o.rotation.set(0, Math.atan2(Math.cos(a), Math.sin(a)), 0);
   };
   const onMat = (o: THREE.Object3D, i: number) => {
-    o.position.set(end.x + 0.16 + (i % 2) * 0.12, 0.06, end.z + (Math.floor(i / 2) - 1) * 0.16);
+    o.position.set(end.x + RUNOUT + 0.06 + (i % 2) * 0.12, 0.06, end.z + (Math.floor(i / 2) - 1) * 0.14);
     o.rotation.set(0, Math.PI / 2, 0); // facing +x, towards the exit
   };
+  // From the lift: across the deck to its edge by the top of the chute, then into the chute.
+  const gapPoint = v(L.x + Math.cos(-0.12) * (DECK_R - 0.06), DECK_Y, L.z + Math.sin(-0.12) * (DECK_R - 0.06));
+  const firstSlide = 0.012;
+  const into = slideAt(firstSlide);
   const smooth = (x: number) => x * x * (3 - 2 * x);
-  const tmp = new THREE.Vector3();
-  const liftY = (p: number | null, phase: string) => {
-    if (p === null) return phase === 'unloading' ? 0 : 0;
-    if (p < LIFT_UP) return smooth(p / LIFT_UP) * SLIDE_TOP;
-    if (p < LIFT_DOWN[0]) return SLIDE_TOP;
-    if (p < LIFT_DOWN[1]) return SLIDE_TOP * (1 - smooth((p - LIFT_DOWN[0]) / (LIFT_DOWN[1] - LIFT_DOWN[0])));
+  const liftY = (p: number | null) => {
+    if (p === null) return 0;
+    if (p < LIFT_UP) return smooth(p / LIFT_UP) * LIFT_TOP;
+    if (p < LIFT_DOWN[0]) return LIFT_TOP;
+    if (p < LIFT_DOWN[1]) return LIFT_TOP * (1 - smooth((p - LIFT_DOWN[0]) / (LIFT_DOWN[1] - LIFT_DOWN[0])));
     return 0;
   };
+  const tmp = new THREE.Vector3();
   seats.forEach((o, i) => inCage(o, i, 0.05));
   return {
     seats,
     sitting: true,
-    // In from the back (the chute is high over that side), up to the cage; out at the side by the mat.
-    gate: anchor(g, 0.55, 0, 0.06),
-    walkEnd: anchor(g, cx, 0, cz - CAGE_R),
-    exitGate: anchor(g, 1.96, 0, 1),
-    staff: [anchor(g, 0.12, 0, 0.3, Math.PI / 2)],
+    // In straight from the entrance cell (x 0.5) under the low turn to the open front of the tower; out along the
+    // exit line from the mat.
+    walkEnd: anchor(g, 0.5, 0, 0.36),
+    exitWalkEnd: anchor(g, end.x + RUNOUT + 0.3, 0, end.z),
+    staff: [anchor(g, 0.1, 0, 0.2, Math.PI / 2)],
     update(_t, p, _turn, { phase }) {
-      const y = liftY(p, phase);
+      const y = liftY(p);
       cage.position.y = 0.05 + y;
-      // The cable from the drum down to the cage roof.
-      const top = SLIDE_TOP + ROOF_H - 0.02;
-      const bottom = 0.05 + y + 0.48;
+      // The cable from the drum down to the top frame of the cage.
+      const top = DECK_Y + ROOF_H - 0.08;
+      const bottom = 0.05 + y + 0.54;
       cable.scale.y = Math.max(0.01, top - bottom);
       cable.position.y = bottom + (top - bottom) / 2;
       seats.forEach((o, i) => {
         if (p === null) return phase === 'unloading' ? onMat(o, i) : inCage(o, i, 0.05);
-        const u = (p - FIRST_GO - i * SLIDE_GAP) / SLIDE_TIME;
+        const u = (p - rel.first - i * rel.gap) / rel.time;
         if (u <= 0) return inCage(o, i, 0.05 + y);
         if (u >= 1) return onMat(o, i);
         if (u < STEP_OFF) {
-          // Off the bench, across the deck to the top of the chute.
-          inCage(o, i, 0.05 + SLIDE_TOP);
-          const k = smooth(u / STEP_OFF);
-          tmp.copy(start);
-          o.position.lerp(tmp.setY(start.y + 0.05), k);
-          o.rotation.set(0, Math.atan2(start.x - cx, start.z - cz), 0);
+          // Up from the bench, across the deck to the gap in the railing, then into the chute.
+          const k = u / STEP_OFF;
+          inCage(o, i, 0.05 + y);
+          if (k < 0.6) {
+            const w = smooth(k / 0.6);
+            o.position.lerp(tmp.copy(gapPoint).setY(DECK_Y + 0.02), w);
+            o.rotation.set(0, Math.atan2(gapPoint.x - o.position.x, gapPoint.z - o.position.z) || o.rotation.y, 0);
+          } else {
+            const w = smooth((k - 0.6) / 0.4);
+            o.position.copy(gapPoint).setY(DECK_Y + 0.02).lerp(tmp.copy(into).setY(into.y + 0.05), w);
+            o.rotation.set(0, Math.atan2(into.x - gapPoint.x, into.z - gapPoint.z), 0);
+          }
           return;
         }
-        const s = (u - STEP_OFF) / (1 - STEP_OFF);
-        const e = smooth(s) * 0.15 + s * 0.85; // a gentle push off, then sliding
-        // Facing a little way ahead along the turn (into the curve): the rider — and the first-person camera — looks
-        // down the chute rather than off its outer edge.
-        const here = at(e);
-        const ahead = at(Math.min(1, e + LOOK_AHEAD));
+        const sNow = (u - STEP_OFF) / (1 - STEP_OFF);
+        const e = firstSlide + (1 - firstSlide) * (smooth(sNow) * 0.15 + sNow * 0.85); // a gentle push off, then sliding
+        const here = slideAt(e);
+        const ahead = slideAt(Math.min(1, e + LOOK_AHEAD));
         if (e + LOOK_AHEAD > 1) ahead.x += 0.3;
         o.position.set(here.x, here.y + 0.05, here.z);
         o.rotation.set(0, Math.atan2(ahead.x - here.x, ahead.z - here.z), 0);
@@ -2060,8 +2216,138 @@ const spiral: Builder = (g, def) => {
   };
 };
 
+/**
+ * Drop tower: a ring of seats round a tall mast. Timeline in shares of a session: riders sit at the bottom, the ring
+ * goes up slowly making one whole turn (everyone sees the whole park), waits at the top, falls freely, is caught by
+ * the brake fins low on the mast (the speed carries on smoothly into the braking), waits a moment and settles down.
+ */
+const DROP = {
+  c: 1.5,
+  mastR: 0.15,
+  mastH: 5.6,
+  /** Seat height of the ring: at rest (legs dangle over the platform), the top, where braking starts, after the brakes. */
+  rest: 0.32,
+  top: 5.0,
+  low: 0.62,
+  seatR: 0.43,
+  seats: 8,
+  lift: [0.06, 0.5] as [number, number],
+  fallAt: 0.64,
+  fall: 0.075,
+  brake: 0.06,
+  settle: [0.85, 0.97] as [number, number],
+};
+/** Braking starts where the falling speed equals the starting speed of an ease-out down to `low`. */
+const DROP_BRAKE_Y = (DROP.fall * DROP.low + DROP.brake * DROP.top) / (DROP.fall + DROP.brake);
+
+const dropTower: Builder = (g, def) => {
+  const C = DROP.c;
+  const smooth = (x: number) => x * x * (3 - 2 * x);
+  // ---- base: round platform, the foot of the mast ----
+  puck(g, 1.38, 0.07, CREAM, C, 0, C, 0.02);
+  ring(g, 1.375, 0.022, def.color, C, 0.065, C);
+  for (let i = 0; i < 20; i++) {
+    const a = (i / 20) * Math.PI * 2;
+    ball(g, 0.026, glow(i % 2 ? 0xffe680 : 0x7ff0d8, (i % 2) as 0 | 1), C + Math.cos(a) * 1.38, 0.08, C + Math.sin(a) * 1.38);
+  }
+  puck(g, 0.34, 0.1, 0x8d8d9b, C, 0.06, C, 0.03);
+  // ---- mast: stripes, a column of chasing bulbs on two sides, brake fins low down, a crown at the top ----
+  capsule(g, DROP.mastR, DROP.mastH, 0xe9e6f0, C, 0, C);
+  for (let y = 0.9; y < DROP.mastH - 0.3; y += 0.8) ring(g, DROP.mastR + 0.004, 0.02, def.color, C, y, C);
+  for (const side of [0, 2]) {
+    const a = (side * Math.PI) / 2 + Math.PI / 4;
+    for (let k = 0, y = 0.5; y < DROP.mastH - 0.2; y += 0.32, k++) {
+      ball(g, 0.022, glow(k % 2 ? 0xffe680 : 0x7ff0d8, (k % 2) as 0 | 1), C + Math.cos(a) * (DROP.mastR + 0.01), y, C + Math.sin(a) * (DROP.mastR + 0.01));
+    }
+  }
+  // Brake fins (copper) on four sides from just above the resting ring to where braking starts.
+  const finFrom = DROP.rest + 0.2;
+  const finTo = DROP_BRAKE_Y + 0.3;
+  for (let k = 0; k < 4; k++) {
+    const a = (k * Math.PI) / 2;
+    const fin = rbox(g, 0.04, finTo - finFrom, 0.07, 0xc98a5a, 0, finFrom, 0, 0.01);
+    fin.position.x = C + Math.cos(a) * (DROP.mastR + 0.012);
+    fin.position.z = C + Math.sin(a) * (DROP.mastR + 0.012);
+    fin.rotation.y = -a;
+  }
+  // Crown: the motor house, a ring of bulbs, a ball and a flag.
+  puck(g, 0.3, 0.2, def.color, C, DROP.mastH - 0.12, C, 0.05);
+  ring(g, 0.3, 0.025, WHITE, C, DROP.mastH - 0.02, C);
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    ball(g, 0.028, glow(i % 2 ? 0xffe680 : 0xff9a7a, (i % 2) as 0 | 1), C + Math.cos(a) * 0.31, DROP.mastH + 0.02, C + Math.sin(a) * 0.31);
+  }
+  ball(g, 0.07, GOLD, C, DROP.mastH + 0.16, C);
+  capsule(g, 0.01, 0.26, 0x8a6a50, C, DROP.mastH + 0.18, C);
+  pennant(g, 0xffd36b, C + 0.008, DROP.mastH + 0.42, C);
+
+  // ---- the ring: a collar round the mast, arms out to eight outward-facing seats with shoulder bars ----
+  const ringG = new THREE.Group();
+  ringG.position.set(C, DROP.rest, C);
+  g.add(ringG);
+  puck(ringG, 0.25, 0.34, def.color, 0, -0.14, 0, 0.05);
+  ring(ringG, 0.252, 0.02, WHITE, 0, 0.2, 0);
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+    ball(ringG, 0.022, glow(i % 2 ? 0xffe680 : 0x7ff0d8, (i % 2) as 0 | 1), Math.cos(a) * 0.255, 0.1, Math.sin(a) * 0.255);
+  }
+  const seats: THREE.Object3D[] = [];
+  for (let i = 0; i < DROP.seats; i++) {
+    const a = (i / DROP.seats) * Math.PI * 2;
+    const s = new THREE.Object3D();
+    s.position.set(Math.cos(a) * DROP.seatR, 0, Math.sin(a) * DROP.seatR);
+    s.rotation.y = Math.atan2(Math.cos(a), Math.sin(a)); // local +z points out, away from the mast
+    ringG.add(s);
+    beam(ringG, v(Math.cos(a) * 0.22, 0.02, Math.sin(a) * 0.22), v(Math.cos(a) * (DROP.seatR - 0.1), 0.02, Math.sin(a) * (DROP.seatR - 0.1)), 0.022, 0x8d8d9b, 6);
+    rbox(s, 0.19, 0.04, 0.16, 0x3a3f4a, 0, -0.04, 0, 0.015); // seat pan
+    rbox(s, 0.19, 0.36, 0.045, def.color, 0, -0.04, -0.1, 0.02); // back
+    // Shoulder bars: down from the top of the back over the shoulders, a bar across the front.
+    for (const x of [-0.065, 0.065]) beam(s, v(x, 0.3, -0.08), v(x, 0.12, 0.08), 0.016, GOLD, 6);
+    beam(s, v(-0.065, 0.12, 0.08), v(0.065, 0.12, 0.08), 0.016, GOLD, 6);
+    seats.push(anchor(s, 0, 0.0, 0.0, 0));
+  }
+
+  /** Height of the ring and its turn at p (null: standing). */
+  const heightAt = (p: number) => {
+    const [l0, l1] = DROP.lift;
+    if (p < l0) return DROP.rest;
+    if (p < l1) return DROP.rest + (DROP.top - DROP.rest) * smooth((p - l0) / (l1 - l0));
+    if (p < DROP.fallAt) return DROP.top;
+    const f = (p - DROP.fallAt) / DROP.fall;
+    if (f < 1) return DROP.top - (DROP.top - DROP_BRAKE_Y) * f * f; // free fall: speeding up
+    const b = (p - DROP.fallAt - DROP.fall) / DROP.brake;
+    if (b < 1) return DROP_BRAKE_Y - (DROP_BRAKE_Y - DROP.low) * (1 - (1 - b) * (1 - b)); // brakes: slowing down
+    const [s0, s1] = DROP.settle;
+    if (p < s0) return DROP.low;
+    if (p < s1) return DROP.low - (DROP.low - DROP.rest) * smooth((p - s0) / (s1 - s0));
+    return DROP.rest;
+  };
+  return {
+    seats,
+    sitting: true,
+    // Riders walk round the edge of the platform to their seat (not through the mast and the others).
+    walkEnd: anchor(g, C, 0, 2.82),
+    exitWalkEnd: anchor(g, 2.82, 0, C),
+    rim: { center: anchor(g, C, 0.07, C), edge: anchor(g, C + 0.95, 0.07, C) },
+    update(_t, p) {
+      if (p === null) {
+        ringG.position.y = DROP.rest;
+        ringG.rotation.y = 0;
+        return;
+      }
+      ringG.position.y = heightAt(p);
+      // One whole turn on the way up (back where everyone got in).
+      const [l0, l1] = DROP.lift;
+      ringG.rotation.y = -Math.PI * 2 * smooth(Math.min(1, Math.max(0, (p - l0) / (l1 - l0))));
+      // A small shiver at the top just before the drop.
+      if (p > DROP.fallAt - 0.03 && p < DROP.fallAt) ringG.position.y += Math.sin(p * 900) * 0.008;
+    },
+  };
+};
+
 Object.assign(builders, {
   burger: burgerShop,
+  drop: dropTower,
   teacups,
   spiral,
   umbrellas: umbrellaShop,

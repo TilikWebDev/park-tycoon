@@ -2,7 +2,7 @@ import { SEASON_RAIN, seasonOf, type Season } from './seasons';
 import { advanceWeather, newWeather, type Weather, type WeatherState } from './weather';
 import { advance, allResearched, isUnlocked, monthlyCost, newResearch, RESEARCH, restoreResearch, type ResearchState } from './research';
 import { BUILDING_BY_ID, footprint, rotateCell, type BuildingDef, type Rotation } from './buildings';
-import { NEW_RELIABILITY } from './maintenance';
+import { INSPECT_DEFAULT, INSPECT_INTERVALS, NEW_RELIABILITY } from './maintenance';
 import {
   RIDE_LIGHT_REACH,
   SHOP_LIGHT_REACH,
@@ -17,7 +17,7 @@ import {
   ENTRANCE_Y,
   GRID_SIZE,
   MAX_LITTER,
-  PATH_COST,
+  PATH_COSTS,
   QUEUE_COST,
   REFUND_RATE,
   SAVE_VERSION,
@@ -90,7 +90,17 @@ export interface Building {
   turnGoal: number;
   /** Rides: share of recent time spent broken, 0..100 (a running average; lowers the park rating). */
   downtime: number;
+  /** Rides: index in INSPECT_INTERVALS — how often mechanics inspect it (the player sets it in the ride window). */
+  inspectEvery: number;
+  /** What broke ('stop': emergency stop mid-session, riders stuck on it; 'worn': at the end of a session). */
+  breakdown: Breakdown;
+  /** This session stops with an emergency at this share of it; -1 = no stop planned. */
+  stopAt: number;
 }
+
+export type Breakdown = '' | 'stop' | 'worn';
+export type Bubbles = 'important' | 'all' | 'off';
+export const BUBBLE_MODES: Bubbles[] = ['important', 'all', 'off'];
 
 export type PlaceError = 'outOfBounds' | 'occupied' | 'noMoney' | 'locked';
 
@@ -108,11 +118,18 @@ export function turnOffset(ox: number, oz: number, turn: number): [number, numbe
   return [ox, oz];
 }
 
+/**
+ * Path surfaces, for looks only (as in the classic tycoons, guests walk all of them the same): 0 cobblestones,
+ * 1 asphalt, 2 brick. The player picks one per tile; laying another surface over a path repaints it.
+ */
+export const PATH_SURFACES = ['cobble', 'asphalt', 'bricks'] as const;
+export type PathSurface = 0 | 1 | 2;
+
 export interface SaveData {
   v: number;
   money: number;
   paths: number[];
-  buildings: { d: string; x: number; y: number; r?: number; n: number; m: number; p?: number; bt?: number; rl?: number; ins?: number; bd?: number; brk?: 1 }[];
+  buildings: { d: string; x: number; y: number; r?: number; n: number; m: number; p?: number; bt?: number; rl?: number; ins?: number; bd?: number; brk?: 1; i?: number; st?: BuildingLive }[];
   /** Queue path cells (v3+). */
   q?: number[];
   /** Dirt and bins: [cell, amount] pairs; hired staff counts. */
@@ -140,7 +157,35 @@ export interface SaveData {
   rs?: { f: number; p: number; d?: number; ids?: string[]; c?: string | null; cat?: string[] };
   /** Weather: kind and game days left in the spell. */
   wx?: { k: Weather; d: number };
+  /** v8: thought bubbles setting (World `bubbles`). */
+  bb?: Bubbles;
+  /** v7: path tiles with a surface other than cobblestones: [cell, surface]. */
+  ps?: [number, number][];
+  /** v6: the people in the park (guests, staff) — see Simulation `serialize` / `load`. Older saves start empty. */
+  sim?: unknown;
 }
+
+/**
+ * v6: what a building is doing right now, so a saved park resumes as it was (guests in line, a ride mid-session):
+ * phase, seconds in it, queue and seats (guest ids), tickets of the session, price refusals, wheel turn, downtime.
+ */
+export interface BuildingLive {
+  ph: RidePhase;
+  pt: number;
+  q: number[];
+  s: number[];
+  pd: number;
+  rf: number;
+  tn: number;
+  tg: number;
+  dt: number;
+  ok: boolean;
+  /** v8: inspection interval index, breakdown kind, planned emergency stop. */
+  iv?: number;
+  bk?: Breakdown;
+  sa?: number;
+}
+const RIDE_PHASES: RidePhase[] = ['testing', 'loading', 'running', 'unloading', 'broken'];
 
 /** Rides are entered through a queue line, like in tycoon games; shops and toilets straight from a path. */
 export function needsQueue(def: BuildingDef): boolean {
@@ -192,12 +237,19 @@ export class World {
   /** 1 = a lamp stands on this path cell (at its far corner). */
   readonly lamps = new Uint8Array(GRID_SIZE * GRID_SIZE);
   lampCount = 0;
+  /** Surface of each path cell (`PathSurface`; 0 elsewhere). */
+  readonly surface = new Uint8Array(GRID_SIZE * GRID_SIZE);
   /** Taken seats per bench as a bit mask (bit k = seat k), not saved: guests stand up on load. */
   readonly benchSeats = new Uint8Array(GRID_SIZE * GRID_SIZE);
   /** Bumped whenever litter, vomit, bins or benches change (the view redraws them). */
   dirtVersion = 0;
   /** Hired staff by kind; each is paid STAFF_WAGE a month. */
   hired: Record<StaffKind, number> = { janitor: 0, mechanic: 0, entertainer: 0 };
+  /**
+   * Thought bubbles over guests' heads (a setting): only the important ones (complaints that need the player), all,
+   * or none. In RCT1/2 thoughts were only in the guest window; every thought is still kept there either way.
+   */
+  bubbles: Bubbles = 'important';
 
   /** What has been researched and how research is funded (research.ts). */
   research: ResearchState = newResearch();
@@ -333,7 +385,8 @@ export class World {
     this.scenery.fill(0);
     const R = SCENERY_REACH;
     for (const b of this.buildings.values()) {
-      if (b.def.category !== 'decor') continue;
+      // Signposts are for finding the way, not for the view.
+      if (b.def.category !== 'decor' || b.def.id === 'sign') continue;
       const { w, h } = footprint(b.def, b.rot);
       for (let y = Math.max(0, b.y - R); y < Math.min(this.size, b.y + h + R); y++) {
         for (let x = Math.max(0, b.x - R); x < Math.min(this.size, b.x + w + R); x++) {
@@ -494,6 +547,7 @@ export class World {
     if (from === to || !this.canLiftTile(from) || to < 0 || to >= this.cells.length || this.cells[to] !== EMPTY) return false;
     this.cells[to] = this.cells[from];
     this.cells[from] = EMPTY;
+    [this.surface[to], this.surface[from]] = [this.surface[from], 0];
     for (const kind of PATH_ITEMS) {
       const arr = this.itemArray(kind);
       [arr[to], arr[from]] = [arr[from], 0];
@@ -587,8 +641,27 @@ export class World {
     return true;
   }
 
-  placePath(x: number, y: number): PlaceError | null {
-    return this.placeWalkway(x, y, PATH, PATH_COST);
+  /** Lays a path tile with this surface, or repaints an existing path tile with another surface (same price). */
+  placePath(x: number, y: number, surface: PathSurface = 0): PlaceError | null {
+    if (!this.inBounds(x, y)) return 'outOfBounds';
+    const i = this.idx(x, y);
+    if (this.cells[i] === PATH) {
+      if (this.surface[i] === surface) return 'occupied';
+      // Repainting costs the new surface's price (the old tile is not refunded).
+      if (this.money < PATH_COSTS[surface]) return 'noMoney';
+      this.spend('construction', PATH_COSTS[surface]);
+      this.surface[i] = surface;
+      this.changed();
+      return null;
+    }
+    const err = this.placeWalkway(x, y, PATH, PATH_COSTS[surface]);
+    if (!err) this.surface[i] = surface;
+    return err;
+  }
+
+  /** Whether a path tool with this surface would do something on the cell: lay a new tile or repaint one. */
+  canLayPath(i: number, surface: PathSurface): boolean {
+    return this.cells[i] === EMPTY || (this.cells[i] === PATH && this.surface[i] !== surface);
   }
 
   placeQueue(x: number, y: number): PlaceError | null {
@@ -653,9 +726,12 @@ export class World {
     return null;
   }
 
-  private addBuilding(def: BuildingDef, x: number, y: number, rot: Rotation): Building {
+  /** `id`: keep a saved building's id (guests in the save refer to it), if it is free. */
+  private addBuilding(def: BuildingDef, x: number, y: number, rot: Rotation, id?: number): Building {
+    const keep = id !== undefined && id > 0 && !this.buildings.has(id);
+    if (keep) this.nextId = Math.max(this.nextId, id + 1);
     const b: Building = {
-      id: this.nextId++,
+      id: keep ? id : this.nextId++,
       def,
       x,
       y,
@@ -677,6 +753,9 @@ export class World {
       downtime: 0,
       turn: 0,
       turnGoal: 0,
+      inspectEvery: INSPECT_DEFAULT,
+      breakdown: '',
+      stopAt: -1,
     };
     this.fill(b, BUILDING, b.id);
     this.buildings.set(b.id, b);
@@ -727,8 +806,9 @@ export class World {
       this.litter[i] = 0;
       this.vomit[i] = 0;
       this.dirtVersion++;
-      const cost = this.cells[i] === QUEUE ? QUEUE_COST : PATH_COST;
+      const cost = this.cells[i] === QUEUE ? QUEUE_COST : (PATH_COSTS[this.surface[i] as PathSurface] ?? PATH_COSTS[0]);
       this.cells[i] = EMPTY;
+      this.surface[i] = 0;
       this.spend('construction', -Math.floor(cost * REFUND_RATE));
       this.changed();
       return true;
@@ -923,6 +1003,8 @@ export class World {
       q,
       buildings: [...this.buildings.values()].map((b) => ({ d: b.def.id, x: b.x, y: b.y, r: b.rot, n: b.visits, m: b.revenue, p: b.price, bt: b.built,
         ...(b.def.category === 'ride' ? { rl: Math.round(b.reliability * 10) / 10, ins: b.inspected, bd: b.breakdowns, ...(b.phase === 'broken' ? { brk: 1 as const } : {}) } : {}),
+        i: b.id,
+        st: { ph: b.phase, pt: b.phaseTime, q: b.queue, s: b.slots, pd: b.pending, rf: b.refusals, tn: b.turn, tg: b.turnGoal, dt: b.downtime, ok: b.tested, iv: b.inspectEvery, bk: b.breakdown, sa: b.stopAt },
       })),
       t: this.time,
       litter: this.sparse(this.litter),
@@ -935,6 +1017,8 @@ export class World {
         const arr = this.itemArray(kind);
         return [...arr.keys()].filter((i) => arr[i] > 1).map((i) => [k, i, arr[i] - 1] as [number, number, number]);
       }),
+      ps: this.sparse(this.surface),
+      bb: this.bubbles,
       hired: this.hired,
       loan: this.loan,
       fee: this.entranceFee,
@@ -952,7 +1036,10 @@ export class World {
     };
   }
 
-  /** Restores a save; returns false (and keeps the fresh park) if the save is unusable. v1 had no rotation, v1–2 no economy. */
+  /**
+   * Restores a save; returns false (and keeps the fresh park) if the save is unusable. v1 had no rotation, v1–2 no
+   * economy, v1–5 no ids and live state of buildings (they start empty, rides tested and loading).
+   */
   load(data: SaveData): boolean {
     if (!data || data.v < 1 || data.v > SAVE_VERSION) return false;
     this.money = Math.floor(data.money);
@@ -975,6 +1062,9 @@ export class World {
     const onPath = (i: number) => i >= 0 && i < this.cells.length && this.cells[i] === PATH;
     for (const [i, n] of data.litter ?? []) if (onPath(i)) this.litter[i] = Math.min(MAX_LITTER, n);
     for (const i of data.vomit ?? []) if (onPath(i)) this.vomit[i] = 1;
+    if (data.bb && BUBBLE_MODES.includes(data.bb)) this.bubbles = data.bb;
+    // v7: surfaces (older saves: all cobblestones).
+    for (const [i, s] of data.ps ?? []) if (onPath(i) && s > 0 && s < PATH_SURFACES.length) this.surface[i] = s;
     for (const [i, n] of data.bins ?? []) if (onPath(i)) [this.bins[i], this.binFill[i]] = [1, Math.min(BIN_CAPACITY, n)];
     for (const i of data.benches ?? []) if (onPath(i)) this.benches[i] = 1;
     for (const i of data.lamps ?? []) if (onPath(i) && !this.lamps[i]) [this.lamps[i], this.lampCount] = [1, this.lampCount + 1];
@@ -993,7 +1083,8 @@ export class World {
         this.money += def.cost;
         continue;
       }
-      const b = this.addBuilding(def, s.x, s.y, rot);
+      // Saves before v6 had no ids: the moved-up ids of the old order are fine, nothing referred to them.
+      const b = this.addBuilding(def, s.x, s.y, rot, s.i);
       b.visits = s.n ?? 0;
       // v1 stored revenue as `r` (now the rotation).
       b.revenue = data.v === 1 ? (s.r ?? 0) : (s.m ?? 0);
@@ -1005,6 +1096,25 @@ export class World {
       b.reliability = Math.min(NEW_RELIABILITY, Math.max(0, s.rl ?? NEW_RELIABILITY));
       b.inspected = s.ins ?? this.time;
       b.breakdowns = s.bd ?? 0;
+      // v6: resume what the building was doing (the Simulation drops guests that didn't make it into the save).
+      const st = s.st;
+      if (st) {
+        if (RIDE_PHASES.includes(st.ph) && (def.category === 'ride' || st.ph === 'loading')) b.phase = st.ph;
+        b.tested = !!st.ok || def.category !== 'ride';
+        if (b.phase === 'testing') b.tested = false;
+        b.phaseTime = Math.max(0, +st.pt || 0);
+        b.queue = Array.isArray(st.q) ? st.q.filter((n) => typeof n === 'number') : [];
+        if (Array.isArray(st.s)) for (let k = 0; k < b.slots.length; k++) b.slots[k] = typeof st.s[k] === 'number' ? st.s[k] : 0;
+        b.pending = Math.max(0, Math.floor(+st.pd || 0));
+        b.refusals = Math.max(0, +st.rf || 0);
+        b.turn = +st.tn || 0;
+        b.turnGoal = +st.tg || 0;
+        b.downtime = Math.max(0, +st.dt || 0);
+        if (typeof st.iv === 'number' && st.iv >= 0 && st.iv < INSPECT_INTERVALS.length) b.inspectEvery = st.iv | 0;
+        if (b.phase === 'broken' && (st.bk === 'stop' || st.bk === 'worn')) b.breakdown = st.bk;
+        else if (b.phase === 'broken') b.breakdown = 'worn';
+        if (typeof st.sa === 'number' && b.phase === 'running') b.stopAt = st.sa;
+      } else if (b.phase === 'broken') b.breakdown = 'worn';
     }
     this.cells[this.entrance] = PATH;
     this.changed();

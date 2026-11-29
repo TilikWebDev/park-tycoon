@@ -1479,6 +1479,37 @@ body {
 }
 
 
+/* Ride window: how often a mechanic inspects it — a label over four equal buttons; the chosen one is gold. */
+.inspect-row {
+  flex-direction: column;
+  align-items: stretch !important;
+  gap: 6px;
+}
+
+.inspect-btns {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.inspect-btn {
+  padding: 6px 2px;
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inspect-btn.on {
+  background: var(--gold-bg) !important;
+  box-shadow: inset 0 0 0 1.5px var(--gold), 0 3px 0 var(--line-strong);
+}
+
+/* Under a breakdown warning: who is dealing with it. */
+.repair-status {
+  margin-top: 4px;
+  font-weight: 850;
+}
+
 /* ---------- moving a building, hold ring ---------- */
 
 .move-ctrl {

@@ -15,7 +15,7 @@ import {
   type Funding,
 } from '../game/research';
 import { BUILDING_BY_ID, BUILDINGS, footprint, MENU, NEEDS, type BuildingDef, type MenuId, type Rotation } from '../game/buildings';
-import { BENCH_COST, BIN_COST, LAMP_COST, PATH_COST, QUEUE_COST } from '../game/config';
+import { BENCH_COST, BIN_COST, LAMP_COST, PATH_COSTS, QUEUE_COST } from '../game/config';
 import { DARK, darkness, dayPart } from '../game/daynight';
 import {
   DAY_SECONDS,
@@ -32,16 +32,22 @@ import {
   type MonthReport,
 } from '../game/economy';
 import type { Emote, Guest, Simulation } from '../game/Simulation';
-import { needsQueue, STAFF_KINDS, type Building, type StaffKind, type World } from '../game/World';
+import { BUBBLE_MODES, needsQueue, STAFF_KINDS, type Building, type PathSurface, type StaffKind, type World } from '../game/World';
 import { language, t } from '../i18n';
-import { needsInspection } from '../game/maintenance';
+import { INSPECT_INTERVALS, needsInspection } from '../game/maintenance';
 import { RATING_MAX, RATING_PART_MIN, RATING_PARTS } from '../game/parkRating';
 import { ageMonths, fairPrice, ratingLevel, rideRatings } from '../game/ratings';
 import type { CameraRig } from '../render/CameraRig';
 
 
-/** 'pan', 'path', 'queue', 'bin', 'seat' (bench on a path), 'light' (lamp on a path), 'bulldoze' or a building id. */
+/**
+ * 'pan', 'path' / 'asphalt' / 'bricks' (paths with that surface), 'queue', 'bin', 'seat' (bench on a path), 'light'
+ * (lamp on a path), 'bulldoze' or a building id.
+ */
 export type Tool = string;
+
+/** Path tools and the surface each lays (World `PathSurface`). */
+export const PATH_TOOLS: Record<string, PathSurface> = { path: 0, asphalt: 1, bricks: 2 };
 
 /** Actions the UI asks the input controller to do. */
 export type Command = 'rotateMove' | 'finishMove' | 'deleteMove' | 'rotatePlacement';
@@ -65,15 +71,25 @@ type NoticeId =
 type Notice = [NoticeId, string, string];
 
 /** Paths menu icon, drawn: a winding cobbled path with grass tufts (the emoji ones read as rails or roads). */
+/** Paths: a paving tile like the ones laid in the park (same stones and colors), with tufts of grass. */
 const ICON_PATHS =
   '<svg class="draw-icon" viewBox="0 0 32 32" width="1em" height="1em">' +
-  '<path d="M5 30C7 21 21 23 23 14S21 4 27 2" fill="none" stroke="#a97d47" stroke-width="10.5" stroke-linecap="round"/>' +
-  '<path d="M5 30C7 21 21 23 23 14S21 4 27 2" fill="none" stroke="#ecd3a0" stroke-width="7.5" stroke-linecap="round"/>' +
-  '<g fill="#d9b57a" stroke="#b18750" stroke-width=".7">' +
-  '<ellipse cx="7.2" cy="26.5" rx="2.3" ry="1.7"/><ellipse cx="11.6" cy="22.6" rx="2.4" ry="1.6"/>' +
-  '<ellipse cx="16.8" cy="20.6" rx="2.4" ry="1.6"/><ellipse cx="21.2" cy="17" rx="2.2" ry="1.6"/>' +
-  '<ellipse cx="22.6" cy="11.4" rx="2.1" ry="1.5"/><ellipse cx="23.4" cy="6.2" rx="2" ry="1.4"/></g>' +
-  '<g fill="#5fae4e"><path d="M26 27l1-4 1 4z"/><path d="M28 27.5l.6-3 .8 3z"/><path d="M4 13l1-4 1.2 4z"/><path d="M6.2 13.4l.7-3 .8 3z"/></g>' +
+  '<path d="M-3.2 14.5L16.0 24.1L16.0 28.6L-3.2 19.0z" fill="#c2a272"/><path d="M16.0 24.1L35.2 14.5L35.2 19.0L16.0 28.6z" fill="#9c7f55"/><path d="M16.0 4.9L35.2 14.5L16.0 24.1L-3.2 14.5z" fill="#a98a5e"/><ellipse cx="15.5" cy="8.2" rx="4.3" ry="2.25" fill="#efdcb2"/><ellipse cx="10.9" cy="12.0" rx="4.3" ry="2.25" fill="#e0c592"/><ellipse cx="3.4" cy="14.3" rx="4.3" ry="2.25" fill="#efdcb2"/><ellipse cx="21.6" cy="11.2" rx="4.3" ry="2.25" fill="#e0c592"/><ellipse cx="17.0" cy="15.0" rx="4.3" ry="2.25" fill="#efdcb2"/><ellipse cx="9.5" cy="17.3" rx="4.3" ry="2.25" fill="#e0c592"/><ellipse cx="27.6" cy="14.3" rx="4.3" ry="2.25" fill="#efdcb2"/><ellipse cx="23.0" cy="18.0" rx="4.3" ry="2.25" fill="#e0c592"/><ellipse cx="15.5" cy="20.3" rx="4.3" ry="2.25" fill="#efdcb2"/><g fill="#5fae4e"><path d="M1.6 20l1-4.2 1.2 4.2z"/><path d="M3.8 20.6l.8-3.2 .9 3.2z"/><path d="M27.6 9.6l.9-3.8 1.1 3.8z"/></g>' +
+  '</svg>';
+/** Asphalt: a smooth grey tile with fine grit and a painted dashed line. */
+const ICON_ASPHALT =
+  '<svg class="draw-icon" viewBox="0 0 32 32" width="1em" height="1em">' +
+  '<path d="M-3.2 14.5L16.0 24.1L16.0 28.6L-3.2 19.0z" fill="#6e7176"/><path d="M16.0 24.1L35.2 14.5L35.2 19.0L16.0 28.6z" fill="#5c5f64"/><path d="M16.0 4.9L35.2 14.5L16.0 24.1L-3.2 14.5z" fill="#8c8f94"/><circle cx="14.1" cy="17.5" r=".7" fill="#a3a6aa"/><circle cx="19.3" cy="20.1" r=".7" fill="#a3a6aa"/><circle cx="8.9" cy="10.4" r=".7" fill="#9a9da2"/><circle cx="11.9" cy="19.0" r=".7" fill="#9a9da2"/><circle cx="7.9" cy="16.5" r=".7" fill="#7f8287"/><circle cx="15.5" cy="15.5" r=".7" fill="#9a9da2"/><circle cx="21.3" cy="15.6" r=".7" fill="#9a9da2"/><circle cx="18.5" cy="20.1" r=".7" fill="#9a9da2"/><circle cx="27.3" cy="13.1" r=".7" fill="#a3a6aa"/><circle cx="24.0" cy="12.4" r=".7" fill="#9a9da2"/><circle cx="31.8" cy="14.3" r=".7" fill="#9a9da2"/><circle cx="29.0" cy="15.5" r=".7" fill="#9a9da2"/><circle cx="5.0" cy="16.5" r=".7" fill="#a3a6aa"/><circle cx="20.1" cy="18.6" r=".7" fill="#9a9da2"/><path d="M8.8 10.9L12.2 12.6" stroke="#f1e2b0" stroke-width="1.3" stroke-linecap="round"/><path d="M14.6 13.8L17.9 15.5" stroke="#f1e2b0" stroke-width="1.3" stroke-linecap="round"/><path d="M20.3 16.7L23.7 18.3" stroke="#f1e2b0" stroke-width="1.3" stroke-linecap="round"/><g fill="#5fae4e"><path d="M1.6 20l1-4.2 1.2 4.2z"/><path d="M3.8 20.6l.8-3.2 .9 3.2z"/><path d="M27.6 9.6l.9-3.8 1.1 3.8z"/></g>' +
+  '</svg>';
+/** Brick path: a tile of terracotta bricks in running bond. */
+const ICON_BRICKS =
+  '<svg class="draw-icon" viewBox="0 0 32 32" width="1em" height="1em">' +
+  '<path d="M-3.2 14.5L16.0 24.1L16.0 28.6L-3.2 19.0z" fill="#b5806a"/><path d="M16.0 24.1L35.2 14.5L35.2 19.0L16.0 28.6z" fill="#956454"/><path d="M16.0 4.9L35.2 14.5L16.0 24.1L-3.2 14.5z" fill="#9c6f5f"/><path d="M15.9 5.3L24.7 9.7L20.9 11.7L12.1 7.3z" fill="#cf947a"/><path d="M25.5 10.1L34.3 14.5L30.5 16.5L21.7 12.1z" fill="#c4876b"/><path d="M11.1 7.7L15.1 9.7L11.3 11.7L7.3 9.7z" fill="#d79e84"/><path d="M15.9 10.1L24.7 14.5L20.9 16.5L12.1 12.1z" fill="#bf8268"/><path d="M25.5 14.9L29.5 16.9L25.7 18.9L21.7 16.9z" fill="#cf947a"/><path d="M6.3 10.1L15.1 14.5L11.3 16.5L2.5 12.1z" fill="#c4876b"/><path d="M15.9 14.9L24.7 19.3L20.9 21.3L12.1 16.9z" fill="#d79e84"/><path d="M1.5 12.5L5.5 14.5L1.7 16.5L-2.3 14.5z" fill="#bf8268"/><path d="M6.3 14.9L15.1 19.3L11.3 21.3L2.5 16.9z" fill="#cf947a"/><path d="M15.9 19.7L19.9 21.7L16.1 23.7L12.1 21.7z" fill="#c4876b"/><g fill="#5fae4e"><path d="M27.6 9.6l.9-3.8 1.1 3.8z"/><path d="M1.6 20l1-4.2 1.2 4.2z"/></g>' +
+  '</svg>';
+/** Queue: a tile of the cool queue paving with two gold posts and a red rope, as queue lines look in the park. */
+const ICON_QUEUE =
+  '<svg class="draw-icon" viewBox="0 0 32 32" width="1em" height="1em">' +
+  '<path d="M-3.2 14.5L16.0 24.1L16.0 28.6L-3.2 19.0z" fill="#aab5bf"/><path d="M16.0 24.1L35.2 14.5L35.2 19.0L16.0 28.6z" fill="#87929d"/><path d="M16.0 4.9L35.2 14.5L16.0 24.1L-3.2 14.5z" fill="#8b97a3"/><ellipse cx="15.5" cy="8.2" rx="4.3" ry="2.25" fill="#eef2f5"/><ellipse cx="10.9" cy="12.0" rx="4.3" ry="2.25" fill="#d5dde4"/><ellipse cx="3.4" cy="14.3" rx="4.3" ry="2.25" fill="#eef2f5"/><ellipse cx="21.6" cy="11.2" rx="4.3" ry="2.25" fill="#d5dde4"/><ellipse cx="17.0" cy="15.0" rx="4.3" ry="2.25" fill="#eef2f5"/><ellipse cx="9.5" cy="17.3" rx="4.3" ry="2.25" fill="#d5dde4"/><ellipse cx="27.6" cy="14.3" rx="4.3" ry="2.25" fill="#eef2f5"/><ellipse cx="23.0" cy="18.0" rx="4.3" ry="2.25" fill="#d5dde4"/><ellipse cx="15.5" cy="20.3" rx="4.3" ry="2.25" fill="#eef2f5"/><path d="M7.6 13.2Q16 19.8 24.4 13.2" fill="none" stroke="#d2453f" stroke-width="1.9" stroke-linecap="round"/><g fill="#e2b04a" stroke="#a87726" stroke-width=".7"><rect x="6.2" y="7.6" width="2.8" height="10.6" rx="1.3"/><rect x="23" y="7.6" width="2.8" height="10.6" rx="1.3"/></g><g fill="#f6cf6a" stroke="#a87726" stroke-width=".6"><circle cx="7.6" cy="7.8" r="1.9"/><circle cx="24.4" cy="7.8" r="1.9"/></g>' +
   '</svg>';
 
 const MENU_ICONS: Record<MenuId, string> = { paths: ICON_PATHS, rides: '🎠', food: '🍔', facilities: '🚻', decor: '🌳' };
@@ -87,15 +103,19 @@ function iconSpan(cls: string, icon: string): HTMLSpanElement {
 }
 
 /** Things built on path cells (not buildings): the "Paths" menu. */
-const PATH_ITEMS: { id: Tool; icon: string; cost: number; hint: 'drag' | 'onPath' }[] = [
-  { id: 'path', icon: '🟫', cost: PATH_COST, hint: 'drag' },
-  { id: 'queue', icon: '🚧', cost: QUEUE_COST, hint: 'drag' },
-  { id: 'bin', icon: '🗑️', cost: BIN_COST, hint: 'onPath' },
-  { id: 'seat', icon: '🪑', cost: BENCH_COST, hint: 'onPath' },
-  { id: 'light', icon: '💡', cost: LAMP_COST, hint: 'onPath' },
+/** Groups of the "Paths" menu, as in tycoon games: path surfaces, queue lines, things put on a path. */
+const PATH_GROUPS = ['surfaces', 'queues', 'pathItems'] as const;
+const PATH_ITEMS: { id: Tool; icon: string; cost: number; hint: 'drag' | 'onPath'; group: (typeof PATH_GROUPS)[number] }[] = [
+  { id: 'path', icon: ICON_PATHS, cost: PATH_COSTS[0], hint: 'drag', group: 'surfaces' },
+  { id: 'asphalt', icon: ICON_ASPHALT, cost: PATH_COSTS[1], hint: 'drag', group: 'surfaces' },
+  { id: 'bricks', icon: ICON_BRICKS, cost: PATH_COSTS[2], hint: 'drag', group: 'surfaces' },
+  { id: 'queue', icon: ICON_QUEUE, cost: QUEUE_COST, hint: 'drag', group: 'queues' },
+  { id: 'bin', icon: '🗑️', cost: BIN_COST, hint: 'onPath', group: 'pathItems' },
+  { id: 'seat', icon: '🪑', cost: BENCH_COST, hint: 'onPath', group: 'pathItems' },
+  { id: 'light', icon: '💡', cost: LAMP_COST, hint: 'onPath', group: 'pathItems' },
 ];
-const PATH_ITEM_NAME: Record<string, 'tool.path' | 'tool.queue' | 'b.bin' | 'b.bench' | 'b.lamp'> = {
-  path: 'tool.path', queue: 'tool.queue', bin: 'b.bin', seat: 'b.bench', light: 'b.lamp',
+const PATH_ITEM_NAME: Record<string, 'tool.path' | 'tool.asphalt' | 'tool.bricks' | 'tool.queue' | 'b.bin' | 'b.bench' | 'b.lamp'> = {
+  path: 'tool.path', asphalt: 'tool.asphalt', bricks: 'tool.bricks', queue: 'tool.queue', bin: 'b.bin', seat: 'b.bench', light: 'b.lamp',
 };
 
 /**
@@ -220,13 +240,20 @@ export class Ui {
       settings.hidden = true;
       this.refresh();
     });
-    settings.append(researchAll, addMoney, reset);
+    // Thought bubbles over heads: important only / all / none (tap to switch).
+    const bubbles = el('button', 'help-btn');
+    const bubblesText = el('span', '');
+    bubbles.append(el('span', 'icon', '💭'), bubblesText);
+    const showBubbles = () => (bubblesText.textContent = `${t('opt.bubbles')}: ${t(`opt.bubbles.${this.world.bubbles}`)}`);
+    showBubbles();
+    bubbles.addEventListener('click', () => {
+      this.world.bubbles = BUBBLE_MODES[(BUBBLE_MODES.indexOf(this.world.bubbles) + 1) % BUBBLE_MODES.length];
+      showBubbles();
+    });
+    settings.append(bubbles);
+    // The published site (production build) has no cheats and no reset: those are for local development only.
+    if (import.meta.env.DEV) settings.append(researchAll, addMoney, reset);
     hud.append(settings);
-    // The published site (production build) has no cheats: the gear and its menu show only in local development.
-    if (!import.meta.env.DEV) {
-      settingsBtn.remove();
-      settings.remove();
-    }
 
     // Map control: turn the view by 45°.
     const rotate = el('button', 'map-btn', '🔄');
@@ -422,6 +449,23 @@ export class Ui {
   }
 
   /** Price with − / + buttons; guests compare it with the fair price (shown next to it for rides). */
+  /** Rides: how often mechanics inspect it (RCT's inspection interval), four buttons in a row. */
+  private inspectRow(b: Building): HTMLElement {
+    const row = el('div', 'panel-row inspect-row');
+    row.append(el('span', '', t('panel.inspectEvery')));
+    const btns = el('span', 'inspect-btns');
+    INSPECT_INTERVALS.forEach((_, k) => {
+      const btn = el('button', `chip-btn inspect-btn${b.inspectEvery === k ? ' on' : ''}`, t(`inspect.${k}` as 'inspect.0'));
+      btn.addEventListener('click', () => {
+        b.inspectEvery = k;
+        this.renderPanel();
+      });
+      btns.append(btn);
+    });
+    row.append(btns);
+    return row;
+  }
+
   private priceRow(b: Building, fair: number | null = null): HTMLElement {
     const r = el('div', 'panel-row price-row');
     const minus = el('button', 'step', '−');
@@ -1037,7 +1081,12 @@ export class Ui {
       );
       this.menu.append(row);
     };
-    if (id === 'paths') addRow(PATH_ITEMS.map((p) => this.pathItemCard(p.id, p.icon, t(PATH_ITEM_NAME[p.id]), p.cost, t(p.hint))));
+    if (id === 'paths') {
+      for (const group of PATH_GROUPS) {
+        this.menu.append(el('div', 'menu-sub', t(`sub.${group}`)));
+        addRow(PATH_ITEMS.filter((p) => p.group === group).map((p) => this.pathItemCard(p.id, p.icon, t(PATH_ITEM_NAME[p.id]), p.cost, t(p.hint))));
+      }
+    }
     const groups = MENU[id].filter((sub) => BUILDINGS.some((d) => d.menu === id && d.sub === sub && this.listed(d)));
     for (const sub of groups) {
       if (groups.length > 1) this.menu.append(el('div', 'menu-sub', t(`sub.${sub}`)));
@@ -1049,7 +1098,7 @@ export class Ui {
   private pathItemCard(id: Tool, icon: string, name: string, cost: number, hint: string): HTMLButtonElement {
     const c = el('button', 'card');
     c.classList.toggle('active', this.tool === id);
-    c.append(el('span', 'icon', icon), el('span', 'name', name));
+    c.append(iconSpan('icon', icon), el('span', 'name', name));
     const meta = el('span', 'meta');
     meta.append(el('span', 'cost', this.price(cost)), el('span', 'size', hint));
     c.append(meta);
@@ -1121,7 +1170,9 @@ export class Ui {
       const info = el('div', 'selected-info');
       const cost = el('span', 'cost', ` ${this.price(item.cost)}`);
       this.selectedCost = cost;
-      info.append(el('b', '', `${item.icon} ${t(PATH_ITEM_NAME[item.id])}`), cost);
+      const title = el('b');
+      title.append(iconSpan('', item.icon), ` ${t(PATH_ITEM_NAME[item.id])}`);
+      info.append(title, cost);
       text.append(info, el('div', 'selected-hint', t(item.hint === 'drag' ? 'selected.dragHint' : 'selected.itemHint')));
       const cancel = el('button', 'selected-cancel', `✕ ${t('cancel')}`);
       cancel.addEventListener('click', () => this.setTool('pan'));
@@ -1215,7 +1266,7 @@ export class Ui {
     if (this.sim.breakdownCount !== this.breakdownsSeen) {
       this.breakdownsSeen = this.sim.breakdownCount;
       const b = this.sim.lastBreakdown;
-      if (b && this.world.buildings.has(b.id)) this.toast(`🔧 ${t('toast.broken')}: ${t(`b.${b.def.id}`)}`);
+      if (b && this.world.buildings.has(b.id)) this.toast(`🔧 ${t(b.breakdown === 'stop' ? 'toast.stopped' : 'toast.broken')}: ${t(`b.${b.def.id}`)}`);
     }
     if (!hasRide) notes.unshift(['start', '💡', t('hint.start')]);
     else if ([...this.world.buildings.values()].some((b) => needsQueue(b.def) && !this.world.hasEntrance(b))) {
@@ -1295,11 +1346,11 @@ export class Ui {
     const menu = (m: MenuId) => ({ icon: MENU_ICONS[m], label: t(`menu.${m}`), run: () => this.toggleMenu(m) });
     const tool = (tool: Tool, icon: string, label: string) => ({ icon, label, run: () => this.setTool(tool) });
     const staff = { icon: '👷', label: t('staff'), run: () => this.toggleStaff() };
-    const queue = { icon: '🚧', label: t('tool.queue'), run: () => this.setTool('queue') };
+    const queue = { icon: ICON_QUEUE, label: t('tool.queue'), run: () => this.setTool('queue') };
     const bin = tool('bin', '🗑️', t('b.bin'));
     switch (id) {
       case 'start':
-        return [tool('path', '🟫', t('tool.path')), menu('rides'), queue];
+        return [tool('path', ICON_PATHS, t('tool.path')), menu('rides'), queue];
       case 'fun':
       case 'noRideForMe':
         return [menu('rides')];
@@ -1326,7 +1377,7 @@ export class Ui {
       case 'needQueue':
         return [...show(rides.find((b) => !this.world.hasEntrance(b))), queue];
       case 'cutOff':
-        return [...show(all.find((b) => this.world.hasEntrance(b) && !this.world.connected(b))), tool('path', '🟫', t('tool.path'))];
+        return [...show(all.find((b) => this.world.hasEntrance(b) && !this.world.connected(b))), tool('path', ICON_PATHS, t('tool.path'))];
       case 'dark':
         return [menu('paths'), { icon: '💡', label: t('b.lamp'), run: () => this.setTool('light') }];
       case 'lost':
@@ -1376,7 +1427,8 @@ export class Ui {
       b.id, b.phase, b.slots.filter(Boolean).length, b.visits, b.revenue, this.world.hasEntrance(b), b.price, b.refusals,
       b.tested, r?.excitement, fairPrice(this.world, b), Math.floor(ageMonths(this.world, b)), b.queue.length,
       this.world.hasExit(b), this.sim.queuePlaces(b), Math.round(b.reliability), b.breakdowns,
-      Math.floor((this.world.time - b.inspected) / DAY_SECONDS),
+      Math.floor((this.world.time - b.inspected) / DAY_SECONDS), b.inspectEvery, b.breakdown,
+      b.phase === 'broken' ? this.sim.repairStatus(b) : '',
     ].join('|');
     if (key === this.panelKey && this.panel.childElementCount) return;
     this.panelKey = key;
@@ -1443,11 +1495,17 @@ export class Ui {
         facts.push([t('panel.refusals'), this.fmt.format(b.refusals)]);
       }
       this.panel.append(this.facts(facts));
+      if (r) this.panel.append(this.inspectRow(b));
     }
     if (d.entrance && !this.world.hasEntrance(b)) {
       this.panel.append(el('div', 'ctx-warn', `⚠️ ${t(needsQueue(d) ? 'warn.needQueue' : 'warn.noEntrance')}`));
     } else if (!this.world.connected(b)) this.panel.append(el('div', 'ctx-warn', `⚠️ ${t('warn.cutOffOne')}`));
-    if (b.phase === 'broken') this.panel.append(el('div', 'ctx-warn', `🔧 ${t('warn.rideBroken')}`));
+    if (b.phase === 'broken') {
+      // What broke, and who is dealing with it (RCT: "mechanic on the way", "fixing").
+      const warn = el('div', 'ctx-warn', `🔧 ${t(b.breakdown === 'stop' ? 'warn.rideStopped' : 'warn.rideBroken')}`);
+      warn.append(el('div', 'repair-status', t(`repair.${this.sim.repairStatus(b)}`)));
+      this.panel.append(warn);
+    }
     if (d.exit && !this.world.hasExit(b)) this.panel.append(el('div', 'ctx-warn', `⚠️ ${t('warn.noExit')}`));
     // Moving and demolishing are done by holding the building (turn and trash buttons appear over it): a hint.
     this.panel.append(el('div', 'ctx-hint', `✋ ${t('ctx.holdHint')}`));
