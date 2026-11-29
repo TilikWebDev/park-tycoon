@@ -198,6 +198,11 @@ export class Ui {
     });
     settings.append(researchAll, addMoney, reset);
     hud.append(settings);
+    // The published site (production build) has no cheats: the gear and its menu show only in local development.
+    if (!import.meta.env.DEV) {
+      settingsBtn.remove();
+      settings.remove();
+    }
 
     // Map control: turn the view by 45°.
     const rotate = el('button', 'map-btn', '🔄');
