@@ -33,7 +33,7 @@ export interface MonthRow {
 
 /** What the "player" builds, in order, as soon as the money allows (keeping a small reserve). */
 export const DEFAULT_PLAN = [
-  'carousel', 'burger', 'drinks', 'toilet', 'icecream', 'bumper', 'hotdog', 'ferris', 'popcorn', 'ghost', 'coffee',
+  'carousel', 'burger', 'drinks', 'toilet', 'icecream', 'teacups', 'bumper', 'hotdog', 'spiral', 'ferris', 'popcorn', 'ghost', 'coffee',
   'foodcourt', 'toilet', 'coaster', 'cottoncandy', 'balloons', 'umbrellas', 'info', 'atm', 'souvenirs',
 ];
 
@@ -138,7 +138,7 @@ export function runBalance(months = 12, plan = DEFAULT_PLAN, opts: BalanceOption
  * Finds a spot along the main street. Shops: the entrance on a path. Rides: a short queue from the entrance and a
  * short path from the exit, each laid through free cells to the nearest path (at most LINK cells).
  */
-function place(world: World, def: BuildingDef): boolean {
+export function place(world: World, def: BuildingDef): boolean {
   const ride = def.category === 'ride';
   for (let y = SPINE_FROM; y >= SPINE_TO - 10; y--) {
     for (let d = 1; d <= 14; d++) {

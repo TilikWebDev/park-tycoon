@@ -19,7 +19,7 @@ import {
   pathLength,
   type Point3,
 } from '../game/gate';
-import { BENCH_OFFSET, BENCH_SEAT_Y, ENTER_TIME, ENTERTAIN_RADIUS, EXIT_TIME, LOOSE_BALLOON_LIFE, type Guest, type Simulation, type Worker } from '../game/Simulation';
+import { BENCH_OFFSET, BENCH_SEAT_Y, ENTERTAIN_RADIUS, LOOSE_BALLOON_LIFE, walkInTime, type Guest, type Simulation, type Worker } from '../game/Simulation';
 import { turnOffset, type Building, type World } from '../game/World';
 import { toonMaterial, walkU, type Model } from './models';
 
@@ -31,6 +31,8 @@ const NECK = 0.42;
 const PATH_TOP = 0.05;
 /** Children: smaller body, relatively bigger head. */
 const KID_SCALE = 0.64;
+/** Walking round a ride's rim: one waypoint every this many radians. */
+const RIM_STEP = 0.3;
 const KID_HEAD = 1.22;
 /**
  * Everyone (guests, staff, mascots) is drawn at this size: an adult is about 0.6 of a cell tall, so rides look big
@@ -41,7 +43,10 @@ const PERSON_SCALE = 0.85;
 const HEAD_SCALE = 0.85;
 
 /** Overall size of a person: children smaller, everyone scaled by PERSON_SCALE. */
-const bodyScale = (kid: boolean | undefined) => (kid ? KID_SCALE : 1) * PERSON_SCALE;
+/** Teenagers: between kids and adults. */
+const TEEN_SCALE = 0.86;
+const TEEN_HEAD = 1.08;
+const bodyScale = (kid: boolean | undefined, teen?: boolean) => (kid ? KID_SCALE : teen ? TEEN_SCALE : 1) * PERSON_SCALE;
 
 type Limb = 'legL' | 'legR' | 'armL' | 'armR';
 /**
@@ -53,6 +58,7 @@ type Group = 'body' | 'head' | 'balloon' | 'tool' | 'umbrella';
 /** What a person looks like. Guests and workers both map to it. */
 interface Look {
   kid: boolean;
+  teen?: boolean;
   shirt: number;
   pants: number;
   skin: number;
@@ -309,9 +315,9 @@ export class Crowd {
   private draw(p: Pose, look: Look): void {
     if (this.count >= MAX) return;
     const n = this.count++;
-    const scale = bodyScale(look.kid);
+    const scale = bodyScale(look.kid, look.teen);
     // Mascot costumes keep their big heads (headScale); people get HEAD_SCALE.
-    const head = (look.kid ? KID_HEAD : 1) * (look.headScale ?? HEAD_SCALE);
+    const head = (look.kid ? KID_HEAD : look.teen ? TEEN_HEAD : 1) * (look.headScale ?? HEAD_SCALE);
     this.q.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, p.yaw);
     this.base.compose(this.v.set(p.x, p.y, p.z), this.q, this.s.set(scale, scale, scale));
     for (const { mesh, def } of this.parts) {
@@ -351,7 +357,7 @@ export class Crowd {
   /** Point just above the guest's head as drawn now, for the emote bubble; false if the guest isn't drawn. */
   headOf(g: Guest, time: number, out: THREE.Vector3): boolean {
     const p = this.guestPose(g, time);
-    out.set(p.x, p.y + (NECK + 0.3 * HEAD_SCALE) * bodyScale(g.kid), p.z);
+    out.set(p.x, p.y + (NECK + 0.3 * HEAD_SCALE) * bodyScale(g.kid, g.teen), p.z);
     return p.visible;
   }
 
@@ -365,7 +371,7 @@ export class Crowd {
   eyeOf(g: Guest, time: number, out: THREE.Vector3): number | null {
     const p = this.guestPose(g, time);
     if (!p.visible) return null;
-    const s = bodyScale(g.kid);
+    const s = bodyScale(g.kid, g.teen);
     // Without the walking bob: it shakes a camera at the eyes.
     out.set(p.x, p.y + (NECK + 0.13 * HEAD_SCALE) * s, p.z);
     return p.yaw;
@@ -383,7 +389,7 @@ export class Crowd {
     }
     if (g.state === 'sitting') {
       // On the bench (at the side of the cell its turn puts it), one of two seats, facing the middle of the path.
-      const scale = bodyScale(g.kid);
+      const scale = bodyScale(g.kid, g.teen);
       const turn = this.world.itemTurn('bench', g.bench);
       const [ox, oz] = turnOffset(BENCH_OFFSET + 0.02, g.seat ? 0.13 : -0.13, turn);
       const [fx, fz] = turnOffset(1, 0, turn);
@@ -526,12 +532,29 @@ export class Crowd {
       walkEnd.y = PATH_TOP;
       const a = model.seats[g.slot % model.seats.length];
       const seat = a.getWorldPosition(this.route[3]);
-      seat.y -= HIP * bodyScale(g.kid);
+      seat.y -= HIP * bodyScale(g.kid, g.teen);
       a.getWorldQuaternion(this.q);
       this.fwd.set(0, 0, 1).applyQuaternion(this.q);
       seatYaw = Math.atan2(this.fwd.x, this.fwd.z);
       sitting = !!model.sitting;
-      route.push(walkEnd, seat);
+      if (model.rim) {
+        // Round the rim: from where the gate meets it to the point next to the seat, then in.
+        model.rim.center.getWorldPosition(this.rimC);
+        model.rim.edge.getWorldPosition(this.rimE);
+        const r = Math.hypot(this.rimE.x - this.rimC.x, this.rimE.z - this.rimC.z);
+        const y = this.rimE.y;
+        const a0 = Math.atan2(gate.z - this.rimC.z, gate.x - this.rimC.x);
+        const a1 = Math.atan2(seat.z - this.rimC.z, seat.x - this.rimC.x);
+        let da = a1 - a0;
+        da = Math.atan2(Math.sin(da), Math.cos(da)); // the shorter way round
+        const steps = Math.max(1, Math.ceil(Math.abs(da) / RIM_STEP));
+        while (this.rimPts.length <= steps) this.rimPts.push(new THREE.Vector3());
+        for (let s = 0; s <= steps; s++) {
+          const a = a0 + (da * s) / steps;
+          route.push(this.rimPts[s].set(this.rimC.x + Math.cos(a) * r, y, this.rimC.z + Math.sin(a) * r));
+        }
+        route.push(seat);
+      } else route.push(walkEnd, seat);
     } else if (model.walk?.length) {
       // Walk-through: in up to the start of the walk (out from its end, see viaExit / exitWalkEnd).
       const walkEnd = walkObj ? walkObj.getWorldPosition(this.route[2]) : this.route[2].copy(gate);
@@ -572,7 +595,8 @@ export class Crowd {
     }
 
     // 0 = on the path cell, 1 = at the end of the route.
-    const k = g.state === 'entering' ? 1 - Math.max(0, g.timer) / ENTER_TIME : Math.max(0, g.timer) / EXIT_TIME;
+    const walkTime = walkInTime(b.def);
+    const k = g.state === 'entering' ? 1 - Math.max(0, g.timer) / walkTime : Math.max(0, g.timer) / walkTime;
     let total = 0;
     for (let i = 1; i < route.length; i++) total += route[i].distanceTo(route[i - 1]);
     let d = k * total;
@@ -603,6 +627,9 @@ export class Crowd {
   }
 
   private readonly walkPts: THREE.Vector3[] = [];
+  private readonly rimPts: THREE.Vector3[] = [];
+  private readonly rimC = new THREE.Vector3();
+  private readonly rimE = new THREE.Vector3();
 
   /**
    * Inside a walk-through (the haunted house): waiting at the start while the group gathers, then walking slowly in

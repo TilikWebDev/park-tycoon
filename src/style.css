@@ -7,6 +7,8 @@
  */
 
 :root {
+  /* Every window and the build menu are this wide (on a phone they stretch between the screen edges). */
+  --win-w: min(380px, calc(100% - 2 * var(--gap)));
   --panel: #fff8ea;
   --raised: #fffdf7;
   --raised-hi: #fff1d6;
@@ -619,9 +621,7 @@ body {
   left: var(--gap);
   bottom: calc(var(--bar-h) + var(--gap));
   /* As wide as its cards (four per row at most), not wider. */
-  width: max-content;
-  min-width: 240px;
-  max-width: min(476px, calc(100% - 2 * var(--gap)));
+  width: var(--win-w);
   box-sizing: border-box;
   max-height: calc(100% - var(--bar-h) - 80px);
   overflow-y: auto;
@@ -631,13 +631,29 @@ body {
 
 .menu-grid {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
+  /* One row; scrolls sideways. Room under the cards for their shadow; snap to cards. */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x proximity;
+  padding-bottom: 6px;
+  margin-bottom: -4px;
+  scrollbar-width: thin;
+  overscroll-behavior-x: contain;
 }
 
 .menu-grid .card {
+  flex: 0 0 106px;
   width: 106px;
   box-sizing: border-box;
+  scroll-snap-align: start;
+}
+
+/* Drawn icons sit like emoji: the size of the text, on the baseline. */
+.draw-icon {
+  display: inline-block;
+  vertical-align: -0.12em;
 }
 
 /* Build card: white tile, the icon on a round cream plate, name, price in a gold pill, size / upkeep. */
@@ -775,15 +791,23 @@ body {
   font-size: 16px;
 }
 
-/* ---------- windows: finance, staff, park, help, guest ---------- */
+/* ---------- windows: finance, staff, park, help, guest — all docked on the left, under the top bar ---------- */
+
+/* Windows and the build menu are above everything else (the bottom bar must never cover them on a short screen);
+   their width includes the padding and border, so all of them are exactly --win-w wide. */
+.finance,
+.ctx,
+.menu {
+  z-index: 10;
+  box-sizing: border-box;
+}
 
 .finance {
   pointer-events: auto;
   position: absolute;
   top: calc(var(--gap) + 52px + env(safe-area-inset-top));
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(420px, calc(100% - 2 * var(--gap)));
+  left: var(--gap);
+  width: var(--win-w);
   max-height: calc(100% - var(--bar-h) - 80px);
   overflow-y: auto;
   padding: var(--pad);
@@ -816,8 +840,14 @@ body {
   line-height: 1.25;
 }
 
+/* Labels stay on one line (the number columns give way). */
+.fin-table td:first-child {
+  white-space: nowrap;
+}
+
 .fin-table .num {
-  width: 92px;
+  /* Narrow enough that the longest label ("loan interest") fits on one line in a --win-w window. */
+  width: 74px;
   text-align: right;
   white-space: nowrap;
   font-weight: 800;
@@ -954,7 +984,7 @@ body {
 
 /* Research window (🔬 in the top bar). */
 .finance.research-win {
-  width: min(380px, calc(100% - 2 * var(--gap)));
+  width: var(--win-w);
 }
 
 /* What is being researched: a big icon, the name (or kind), stage, progress bar, when it opens. */
@@ -1210,7 +1240,7 @@ body {
 
 /* Help window for a notice. */
 .help {
-  width: min(380px, calc(100% - 2 * var(--gap)));
+  width: var(--win-w);
 }
 
 .help-why {
@@ -1228,11 +1258,49 @@ body {
   margin-bottom: 4px;
 }
 
-/* Guest window: docked left so the guest stays visible. */
+/* Guest window: on the left like the others, compact. */
 .finance.guest-win {
-  left: var(--gap);
-  transform: none;
-  width: min(300px, calc(100% - 2 * var(--gap)));
+  width: var(--win-w);
+}
+
+/* Needs in two columns: icon and name, the meter under them. */
+.guest-needs {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px 10px;
+  margin: 6px 0 8px;
+}
+
+.guest-need {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.guest-need-name {
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.guest-need .meter {
+  height: 8px;
+}
+
+/* Money, spent, items: one line of small facts. */
+.guest-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0 0 6px;
+  font-size: 12.5px;
+}
+
+.guest-facts b {
+  font-weight: 800;
 }
 
 .guest-status {
@@ -1258,18 +1326,106 @@ body {
   font-size: 12px;
 }
 
-/* ---------- building panel (floats above the building) ---------- */
+/* ---------- building window: docked on the left like every other window ---------- */
 
 .ctx {
   pointer-events: auto;
   position: absolute;
-  left: 0;
-  top: 0;
-  width: 290px;
+  top: calc(var(--gap) + 52px + env(safe-area-inset-top));
+  left: var(--gap);
+  width: var(--win-w);
   max-height: calc(100% - var(--bar-h) - 80px);
   overflow-y: auto;
   padding: var(--pad);
   border-radius: var(--r-lg);
+  animation: window-in 0.22s cubic-bezier(0.3, 1.5, 0.6, 1);
+}
+
+/* Building window: status chips (what the ride does, who is inside, the line). */
+.ctx-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 2px 0 10px;
+}
+
+.ctx-chip {
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--sunken);
+  font-size: 13.5px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.ctx-chip.phase-running { background: #d8f0d2; color: #2f7a35; }
+.ctx-chip.phase-loading,
+.ctx-chip.phase-unloading { background: #fbeccc; color: #8a5a16; }
+.ctx-chip.phase-testing { background: #dbe9f7; color: #2f5f8f; }
+.ctx-chip.phase-broken { background: #f9d6d0; color: #b0372a; }
+
+/* Tiles: a small label on top, the value big and bold under it (ratings add a meter and the level in words). */
+.ctx-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: var(--r-md);
+  background: var(--sunken);
+}
+
+.ctx-tile-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ctx-tile-value {
+  font-size: 16px;
+  font-weight: 800;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.ctx-tile .meter {
+  height: 7px;
+  margin-top: 3px;
+}
+
+.ctx-tile-sub {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.ctx-ratings {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin: 0 0 10px;
+}
+
+.ctx-facts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.price-label {
+  display: flex;
+  flex-direction: column;
+  font-weight: 800;
+}
+
+.price-fair {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
 }
 
 /* How to move / demolish: a soft line at the bottom of the building panel. */
@@ -1692,14 +1848,6 @@ body {
     border-radius: var(--r-lg);
   }
 
-  /* The guest window stays at the top (the followed guest is in the middle below it). */
-  .finance.guest-win {
-    top: calc(var(--gap) + 44px);
-    bottom: auto;
-    right: var(--gap);
-    width: auto;
-    max-height: 42%;
-  }
 
   /* "Аттракционы" fits a research category button at phone width. */
   .res-cat-name {
@@ -1718,14 +1866,26 @@ body {
     padding-right: 8px;
   }
 
-  /* Its desktop width would push it past the right edge of the bottom sheet. */
-  .finance.research-win {
+  /* Their desktop widths would make them narrower than the other bottom sheets. */
+  .finance.research-win,
+  .finance.guest-win {
     width: auto;
   }
 
-  /* Three cards per row on a phone. */
+  /* Three rating tiles across a phone: a bit less padding and a smaller label ("Интенсивность" fits). */
+  .ctx-ratings .ctx-tile {
+    padding: 7px 7px;
+  }
+
+  .ctx-ratings .ctx-tile-label {
+    font-size: 10.5px;
+    letter-spacing: -0.01em;
+  }
+
+  /* A little narrower cards on a phone: three and a bit show, the rest scroll in. */
   .menu-grid .card {
-    width: calc((100% - 16px) / 3);
+    flex-basis: 96px;
+    width: 96px;
   }
 
   .card .icon {

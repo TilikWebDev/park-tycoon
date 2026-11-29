@@ -28,9 +28,11 @@ export const START_UNLOCKED = new Set([
  */
 export const RESEARCH: { id: string; points: number }[] = [
   { id: 'icecream', points: 2 },
+  { id: 'teacups', points: 3 },
   { id: 'bumper', points: 4 },
   { id: 'hotdog', points: 2 },
   { id: 'balloons', points: 2 },
+  { id: 'spiral', points: 3 },
   { id: 'umbrellas', points: 2 },
   { id: 'ferris', points: 4 },
   { id: 'popcorn', points: 2 },

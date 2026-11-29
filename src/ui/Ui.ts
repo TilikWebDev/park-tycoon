@@ -1,3 +1,4 @@
+import { SEASON_ICON } from '../game/seasons';
 import {
   categoryOf as researchCategoryOf,
   RESEARCH,
@@ -63,7 +64,27 @@ type NoticeId =
   | 'broken' | 'brokenQueue' | 'needQueue' | 'lowRating' | 'dark' | 'lost' | 'noCash' | 'cutOff' | 'wet';
 type Notice = [NoticeId, string, string];
 
-const MENU_ICONS: Record<MenuId, string> = { paths: '🛤️', rides: '🎠', food: '🍔', facilities: '🚻', decor: '🌳' };
+/** Paths menu icon, drawn: a winding cobbled path with grass tufts (the emoji ones read as rails or roads). */
+const ICON_PATHS =
+  '<svg class="draw-icon" viewBox="0 0 32 32" width="1em" height="1em">' +
+  '<path d="M5 30C7 21 21 23 23 14S21 4 27 2" fill="none" stroke="#a97d47" stroke-width="10.5" stroke-linecap="round"/>' +
+  '<path d="M5 30C7 21 21 23 23 14S21 4 27 2" fill="none" stroke="#ecd3a0" stroke-width="7.5" stroke-linecap="round"/>' +
+  '<g fill="#d9b57a" stroke="#b18750" stroke-width=".7">' +
+  '<ellipse cx="7.2" cy="26.5" rx="2.3" ry="1.7"/><ellipse cx="11.6" cy="22.6" rx="2.4" ry="1.6"/>' +
+  '<ellipse cx="16.8" cy="20.6" rx="2.4" ry="1.6"/><ellipse cx="21.2" cy="17" rx="2.2" ry="1.6"/>' +
+  '<ellipse cx="22.6" cy="11.4" rx="2.1" ry="1.5"/><ellipse cx="23.4" cy="6.2" rx="2" ry="1.4"/></g>' +
+  '<g fill="#5fae4e"><path d="M26 27l1-4 1 4z"/><path d="M28 27.5l.6-3 .8 3z"/><path d="M4 13l1-4 1.2 4z"/><path d="M6.2 13.4l.7-3 .8 3z"/></g>' +
+  '</svg>';
+
+const MENU_ICONS: Record<MenuId, string> = { paths: ICON_PATHS, rides: '🎠', food: '🍔', facilities: '🚻', decor: '🌳' };
+
+/** An icon span: emoji as text, a drawn icon (SVG markup) as markup. */
+function iconSpan(cls: string, icon: string): HTMLSpanElement {
+  const s = el('span', cls);
+  if (icon.startsWith('<svg')) s.innerHTML = icon;
+  else s.textContent = icon;
+  return s;
+}
 
 /** Things built on path cells (not buildings): the "Paths" menu. */
 const PATH_ITEMS: { id: Tool; icon: string; cost: number; hint: 'drag' | 'onPath' }[] = [
@@ -141,7 +162,6 @@ export class Ui {
     private readonly world: World,
     private readonly sim: Simulation,
     private readonly rig: CameraRig,
-    private readonly anchorOf: (b: Building) => Point,
     onReset: () => void,
   ) {
     root.innerHTML = '';
@@ -172,7 +192,11 @@ export class Ui {
     const settings = el('div', 'settings');
     settings.hidden = true;
     this.settings = settings;
-    settingsBtn.addEventListener('click', () => (settings.hidden = !settings.hidden));
+    settingsBtn.addEventListener('click', () => {
+      const open = settings.hidden;
+      this.closeWindows();
+      settings.hidden = !open;
+    });
     // TEMP: development reset; remove before release (see PROGRESS.md).
     const reset = el('button', 'help-btn danger');
     reset.append(el('span', 'icon', '🗑️'), el('span', '', t('reset')));
@@ -349,10 +373,9 @@ export class Ui {
     this.holdRing.classList.remove('run');
   }
 
-  /** Per frame: keeps the building menu and move controls next to their building as the camera moves. */
+  /** Per frame: keeps the move controls next to the lifted building as the camera moves. */
   frame(moveAnchor: Point | null): void {
     if (moveAnchor) place(this.moveCtrl, moveAnchor);
-    if (this.shown) place(this.panel, this.anchorOf(this.shown));
   }
 
   setTool(tool: Tool): void {
@@ -373,13 +396,12 @@ export class Ui {
     this.toastTimer = window.setTimeout(() => (this.toastEl.style.opacity = '0'), 1800);
   }
 
+  /** Opens the building window (in the middle, like every window; only one window is open at a time). */
   showBuilding(b: Building): void {
-    this.hideGuest();
+    this.closeWindows();
     this.shown = b;
     this.panel.hidden = false;
-    this.toggleMenu(null);
     this.renderPanel();
-    place(this.panel, this.anchorOf(b));
   }
 
   hidePanel(): void {
@@ -388,8 +410,19 @@ export class Ui {
     this.panel.hidden = true;
   }
 
-  /** Price with − / + buttons; guests compare it with the fair price (the building's default). */
-  private priceRow(b: Building): HTMLElement {
+  /** The building's numbers as tiles in two columns: a small label over a big value. */
+  private facts(pairs: [string, string][]): HTMLElement {
+    const grid = el('div', 'ctx-facts');
+    for (const [label, value] of pairs) {
+      const c = el('div', 'ctx-tile');
+      c.append(el('span', 'ctx-tile-label', label), el('b', 'ctx-tile-value', value));
+      grid.append(c);
+    }
+    return grid;
+  }
+
+  /** Price with − / + buttons; guests compare it with the fair price (shown next to it for rides). */
+  private priceRow(b: Building, fair: number | null = null): HTMLElement {
     const r = el('div', 'panel-row price-row');
     const minus = el('button', 'step', '−');
     const plus = el('button', 'step', '+');
@@ -404,7 +437,9 @@ export class Ui {
     plus.addEventListener('click', () => set(b.price + 1));
     const ctrl = el('span', 'stepper');
     ctrl.append(minus, value, plus);
-    r.append(el('span', '', t('panel.price')), ctrl);
+    const label = el('span', 'price-label', t('panel.price'));
+    if (fair !== null) label.append(el('small', 'price-fair', `${t('panel.fair')}: ${this.price(fair)}`));
+    r.append(label, ctrl);
     return r;
   }
 
@@ -416,16 +451,10 @@ export class Ui {
   }
 
   private toggleFinance(): void {
-    this.finance.hidden = !this.finance.hidden;
-    this.settings.hidden = true;
-    if (!this.finance.hidden) {
-      this.staffPanel.hidden = true;
-      this.researchPanel.hidden = true;
-      this.helpPanel.hidden = true;
-      this.hidePanel();
-      this.toggleMenu(null);
-      this.refreshFinance();
-    }
+    const open = this.finance.hidden;
+    this.closeWindows();
+    this.finance.hidden = !open;
+    if (open) this.refreshFinance();
   }
 
   // ---------- guest window: what a guest is doing, needs, thoughts, visits ----------
@@ -520,7 +549,7 @@ export class Ui {
   private refreshGuest(): void {
     const g = this.guestId !== null ? this.sim.guest(this.guestId) : undefined;
     if (!g || g.state === 'gone') return this.hideGuest();
-    this.guestTitle.textContent = `${g.kid ? '🧒' : '🧑'} ${t('guest.name').replace('{n}', String(g.id))}`;
+    this.guestTitle.textContent = `${g.kid ? '🧒' : g.teen ? '🧑‍🎤' : '🧑'} ${t('guest.name').replace('{n}', String(g.id))}`;
     const body = this.guestBody;
     body.innerHTML = '';
     const [icon, status] = this.guestStatus(g);
@@ -539,29 +568,43 @@ export class Ui {
       row.append(el('span', '', label), m, el('b', '', `${Math.round(v)}`));
       body.append(row);
     };
-    const row = (label: string, value: string) => {
-      const r = el('div', 'fin-row');
-      r.append(el('span', '', label), el('b', '', value));
-      body.append(r);
-    };
     bar(t('guest.happiness'), g.happiness, true);
-    for (const n of NEEDS) bar(`${NEED_ICONS[n]} ${t(`guest.need.${n}`)}`, g.needs[n], false);
-    bar(`🤢 ${t('guest.need.nausea')}`, g.nausea, false);
-    row(t('money'), this.price(Math.floor(g.money)));
-    row(t('guest.spent'), this.price(g.spent));
-    const items = [
-      g.balloon ? `🎈 ${t('guest.item.balloon')}` : '',
-      g.map ? `🗺️ ${t('guest.item.map')}` : '',
-      g.umbrella ? `☂️ ${t('guest.item.umbrella')}` : '',
-      g.souvenir ? `🧢 ${t('guest.item.souvenir')}` : '',
-    ].filter(Boolean);
-    row(t('guest.items'), items.length ? items.join(', ') : '—');
-    row(t('guest.time'), `${Math.floor(g.age / DAY_SECONDS)} ${t('guest.days')}`);
-    row(t('guest.likes'), t(g.thrill < 3 ? 'guest.likes.gentle' : g.thrill < 6 ? 'guest.likes.medium' : 'guest.likes.thrill'));
-    if (g.visited.length) row(t('guest.visited'), [...new Set([...g.visited].reverse())].slice(0, 4).map((id) => this.buildingName(id)).join(', '));
-    body.append(el('div', 'menu-sub', t('guest.thoughts')));
+    // Needs and nausea: a two-column grid, each with its icon and name over a meter; a full meter is bad.
+    const needs = el('div', 'guest-needs');
+    const chip = (icon: string, title: string, v: number) => {
+      const c = el('div', 'guest-need');
+      const m = el('span', 'meter');
+      const fill = el('i');
+      const ok = 1 - v / 100;
+      fill.style.width = `${Math.round(Math.max(0, Math.min(100, v)))}%`;
+      fill.className = ok < 0.35 ? 'lvl-extreme' : ok < 0.6 ? 'lvl-high' : 'lvl-low';
+      m.append(fill);
+      c.append(el('span', 'guest-need-name', `${icon} ${title}`), m);
+      needs.append(c);
+    };
+    for (const n of NEEDS) chip(NEED_ICONS[n], t(`guest.need.${n}`), g.needs[n]);
+    chip('🤢', t('guest.need.nausea'), g.nausea);
+    body.append(needs);
+    // Money, what was spent and the items carried, on one line.
+    const facts = el('div', 'guest-facts');
+    const fact = (label: string, value: string) => {
+      const f = el('span');
+      f.append(`${label} `, el('b', '', value));
+      facts.append(f);
+    };
+    fact(t('money'), this.price(Math.floor(g.money)));
+    fact(t('guest.spent'), this.price(g.spent));
+    const items = [g.balloon ? '🎈' : '', g.map ? '🗺️' : '', g.umbrella ? '☂️' : '', g.souvenir ? '🧢' : ''].join('');
+    if (items) fact(t('guest.items'), items);
+    // Who they came with: a family (kids in it) or friends.
+    if (g.group) {
+      const n = this.sim.guests.filter((o) => o.group === g.group).length;
+      if (n > 1) fact(t(this.sim.guests.some((o) => o.group === g.group && o.kid) ? 'guest.family' : 'guest.friends'), String(n));
+    }
+    body.append(facts);
+    // The last few thoughts, newest first.
     if (!g.thoughts.length) body.append(el('div', 'fin-hint', t('guest.noThoughts')));
-    for (const th of [...g.thoughts].reverse()) {
+    for (const th of [...g.thoughts].reverse().slice(0, GUEST_THOUGHTS_SHOWN)) {
       const line = el('div', 'guest-thought');
       line.append(el('span', '', EMOTE_ICONS[th.e]), el('span', '', t(`thought.${th.e}`).replace('{b}', th.b >= 0 ? this.buildingName(th.b) : '')));
       body.append(line);
@@ -638,16 +681,10 @@ export class Ui {
   // ---------- staff ----------
 
   private toggleStaff(): void {
-    this.staffPanel.hidden = !this.staffPanel.hidden;
-    this.settings.hidden = true;
-    if (!this.staffPanel.hidden) {
-      this.finance.hidden = true;
-      this.researchPanel.hidden = true;
-      this.helpPanel.hidden = true;
-      this.hidePanel();
-      this.toggleMenu(null);
-      this.refreshStaff();
-    }
+    const open = this.staffPanel.hidden;
+    this.closeWindows();
+    this.staffPanel.hidden = !open;
+    if (open) this.refreshStaff();
   }
 
   /** Hire / fire staff and see how clean the park is. Built once, numbers refreshed. */
@@ -940,7 +977,7 @@ export class Ui {
       const b = el('button', 'tool menu-btn');
       b.title = t(`menu.${id}`);
       // The bar shows a short label (the menu title stays full).
-      b.append(el('span', 'icon', MENU_ICONS[id]), el('span', 'name', id === 'food' ? t('menu.food.short') : t(`menu.${id}`)));
+      b.append(iconSpan('icon', MENU_ICONS[id]), el('span', 'name', id === 'food' ? t('menu.food.short') : t(`menu.${id}`)));
       b.addEventListener('click', () => this.toggleMenu(this.openMenu === id ? null : id));
       this.menuButtons.set(id, b);
       bar.append(b);
@@ -962,19 +999,11 @@ export class Ui {
   }
 
   private toggleMenu(id: MenuId | null): void {
+    // The build menu replaces any open window: only one is ever open.
+    if (id) this.closeWindows();
     this.openMenu = id;
     this.menu.hidden = !id;
-    if (id) {
-      // The build menu replaces any open window (they would stack on a phone).
-      this.hidePanel();
-      this.helpPanel.hidden = true;
-      this.finance.hidden = true;
-      this.staffPanel.hidden = true;
-      this.researchPanel.hidden = true;
-      this.parkPanel.hidden = true;
-      this.settings.hidden = true;
-      this.renderMenu(id);
-    }
+    if (id) this.renderMenu(id);
     this.syncMenuButtons();
   }
 
@@ -986,24 +1015,33 @@ export class Ui {
   private renderMenu(id: MenuId): void {
     this.menu.innerHTML = '';
     this.cards.clear();
-    const head = el('div', 'menu-head', `${MENU_ICONS[id]} ${t(`menu.${id}`)}`);
+    const head = el('div', 'menu-head');
+    head.append(iconSpan('menu-head-icon', MENU_ICONS[id]), ` ${t(`menu.${id}`)}`);
     const close = el('button', 'menu-close', '✕');
     close.addEventListener('click', () => this.toggleMenu(null));
     head.append(close);
     this.menu.append(head);
-    if (id === 'paths') {
-      const grid = el('div', 'menu-grid');
-      for (const p of PATH_ITEMS) grid.append(this.pathItemCard(p.id, p.icon, t(PATH_ITEM_NAME[p.id]), p.cost, t(p.hint)));
-      this.menu.append(grid);
-    }
-    // Group titles only when the menu has more than one group (otherwise they repeat the menu title).
+    // Groups one under another (a title over each when there is more than one), each group a single row of cards
+    // that scrolls sideways — finger, trackpad, or the mouse wheel.
+    const addRow = (cards: HTMLElement[]) => {
+      const row = el('div', 'menu-grid');
+      row.append(...cards);
+      row.addEventListener(
+        'wheel',
+        (e) => {
+          if (Math.abs(e.deltaY) <= Math.abs(e.deltaX) || row.scrollWidth <= row.clientWidth) return;
+          row.scrollLeft += e.deltaY;
+          e.preventDefault();
+        },
+        { passive: false },
+      );
+      this.menu.append(row);
+    };
+    if (id === 'paths') addRow(PATH_ITEMS.map((p) => this.pathItemCard(p.id, p.icon, t(PATH_ITEM_NAME[p.id]), p.cost, t(p.hint))));
     const groups = MENU[id].filter((sub) => BUILDINGS.some((d) => d.menu === id && d.sub === sub && this.listed(d)));
     for (const sub of groups) {
-      const defs = BUILDINGS.filter((d) => d.menu === id && d.sub === sub && this.listed(d));
       if (groups.length > 1) this.menu.append(el('div', 'menu-sub', t(`sub.${sub}`)));
-      const grid = el('div', 'menu-grid');
-      for (const d of defs) grid.append(this.card(d));
-      this.menu.append(grid);
+      addRow(BUILDINGS.filter((d) => d.menu === id && d.sub === sub && this.listed(d)).map((d) => this.card(d)));
     }
     this.refreshAffordability();
   }
@@ -1135,7 +1173,9 @@ export class Ui {
     icon.textContent = wx === 'rain' ? '🌧️' : wx === 'cloudy' ? '☁️' : DAY_ICONS[dayPart(this.world.time)];
     icon.title = t(`fin.weather.${wx}`);
     this.date.innerHTML = '';
-    this.date.append(`${this.world.dayOfMonth} ${t(`month.${m % 12}`)}`, el('span', 'hud-year', ` · ${t('year')} ${Math.floor(m / 12) + 1}`));
+    const season = el('span', 'hud-season', `${SEASON_ICON[this.world.season]} `);
+    season.title = t(`fin.season.${this.world.season}`);
+    this.date.append(season, `${this.world.dayOfMonth} ${t(`month.${m % 12}`)}`, el('span', 'hud-year', ` · ${t('year')} ${Math.floor(m / 12) + 1}`));
     if (!this.finance.hidden) this.refreshFinance();
     if (!this.staffPanel.hidden) this.refreshStaff();
     if (!this.researchPanel.hidden) this.refreshResearch();
@@ -1237,7 +1277,7 @@ export class Ui {
     const actions = el('div', 'help-actions');
     for (const a of this.helpActions(id)) {
       const b = el('button', 'help-btn');
-      b.append(el('span', 'icon', a.icon), el('span', '', a.label));
+      b.append(iconSpan('icon', a.icon), el('span', '', a.label));
       b.addEventListener('click', () => {
         f.hidden = true;
         a.run();
@@ -1311,7 +1351,8 @@ export class Ui {
   }
 
   /** Only one window at a time. */
-  private closeWindows(): void {
+  /** Closes every window, the build menu and the settings (a tap on the map outside them does this too). */
+  closeWindows(): void {
     this.settings.hidden = true;
     this.hideGuest();
     this.finance.hidden = true;
@@ -1345,46 +1386,63 @@ export class Ui {
     close.addEventListener('click', () => this.hidePanel());
     head.append(close);
     this.panel.append(head);
-    const row = (label: string, value: string) => {
-      const r = el('div', 'panel-row');
-      r.append(el('span', '', label), el('b', '', value));
-      this.panel.append(r);
-    };
     if (d.category !== 'decor') {
       const occupied = b.slots.filter((id) => id).length;
-      if (d.category === 'ride') row(t('panel.status'), t(`status.${b.phase}`));
+      // Status line: what it's doing, how many are inside and in line.
+      // Status chips: what the ride is doing (coloured), how many are inside, how many in line.
+      const status = el('div', 'ctx-chips');
+      if (d.category === 'ride') status.append(el('span', `ctx-chip phase-${b.phase}`, t(`status.${b.phase}`)));
+      const chip = (icon: string, title: string, value: string) => {
+        const c = el('span', 'ctx-chip', `${icon} ${value}`);
+        c.title = title;
+        status.append(c);
+      };
+      chip('👥', t('panel.load'), `${occupied}/${d.capacity}`);
+      chip('⏳', t('panel.queue'), `${b.queue.length}/${this.sim.queuePlaces(b)}`);
+      this.panel.append(status);
+      // Ride ratings: three small labeled meters side by side.
       if (r) {
         if (!b.tested) this.panel.append(el('div', 'ctx-note', t('rating.untested')));
         else {
-          const bar = (label: string, v: number) => {
-            const line = el('div', 'panel-row rating');
+          const ratings = el('div', 'ctx-ratings');
+          for (const [key, v] of [['excitement', r.excitement], ['intensity', r.intensity], ['nausea', r.nausea]] as const) {
+            // A tile: the name, the value big, a meter, and the level in words.
+            const c = el('div', 'ctx-tile');
+            c.title = `${t(`rating.${key}`)}: ${v.toFixed(2)}`;
             const meter = el('span', 'meter');
             const fill = el('i', `lvl-${ratingLevel(v)}`);
             fill.style.width = `${Math.min(100, v * 10)}%`;
             meter.append(fill);
-            line.append(el('span', '', label), meter, el('b', '', `${v.toFixed(2)} · ${t(`rating.${ratingLevel(v)}`)}`));
-            this.panel.append(line);
-          };
-          bar(t('rating.excitement'), r.excitement);
-          bar(t('rating.intensity'), r.intensity);
-          bar(t('rating.nausea'), r.nausea);
+            c.append(el('span', 'ctx-tile-label', t(`rating.${key}`)), el('b', 'ctx-tile-value', v.toFixed(1)), meter, el('span', 'ctx-tile-sub', t(`rating.${ratingLevel(v)}`)));
+            ratings.append(c);
+          }
+          this.panel.append(ratings);
         }
       }
-      row(t('panel.load'), `${occupied} / ${d.capacity}`);
-      row(t('panel.queue'), `${b.queue.length} / ${this.sim.queuePlaces(b)}`);
-      if (d.price || d.category !== 'facility') this.panel.append(this.priceRow(b));
-      else row(t('panel.price'), t('free'));
-      if (r && b.tested) row(t('panel.fair'), this.price(fairPrice(this.world, b)));
-      if (r) row(t('panel.age'), `${Math.floor(ageMonths(this.world, b))} ${t('months')}`);
-      if (r && b.tested) {
-        row(t('panel.reliability'), `${Math.round(b.reliability)}%`);
-        row(t('panel.inspected'), `${Math.floor((this.world.time - b.inspected) / DAY_SECONDS)} ${t('daysAgo')}`);
-        if (b.breakdowns) row(t('panel.breakdowns'), this.fmt.format(b.breakdowns));
+      if (d.price || d.category !== 'facility') this.panel.append(this.priceRow(b, r && b.tested ? fairPrice(this.world, b) : null));
+      else {
+        // Free (toilets, ATM): the price line in the same place as on paid buildings, outside the table.
+        const free = el('div', 'panel-row price-row');
+        free.append(el('span', '', t('panel.price')), el('b', '', t('free')));
+        this.panel.append(free);
       }
-      row(t('panel.upkeep'), `${this.price(d.upkeep)}${t('perMonth')}`);
-      if (b.refusals) row(t('panel.refusals'), this.fmt.format(b.refusals));
-      row(t('panel.visits'), this.fmt.format(b.visits));
-      row(t('panel.revenue'), this.price(b.revenue));
+      // The rest as a small two-column table — the same rows for every building of a kind (zeros included), so the
+      // table never shifts: rides 8 rows ('—' until the test run), paid shops 4, free facilities 2.
+      const facts: [string, string][] = [];
+      const known = !!r && b.tested;
+      if (r) {
+        facts.push([t('panel.reliability'), known ? `${Math.round(b.reliability)}%` : '—']);
+        facts.push([t('panel.inspected'), known ? `${Math.floor((this.world.time - b.inspected) / DAY_SECONDS)} ${t('daysAgo')}` : '—']);
+        facts.push([t('panel.age'), `${Math.floor(ageMonths(this.world, b))} ${t('months')}`]);
+        facts.push([t('panel.breakdowns'), known ? this.fmt.format(b.breakdowns) : '—']);
+      }
+      facts.push([t('panel.upkeep'), `${this.price(d.upkeep)}${t('perMonth')}`]);
+      facts.push([t('panel.visits'), this.fmt.format(b.visits)]);
+      if (d.price || d.category !== 'facility') {
+        facts.push([t('panel.revenue'), this.price(b.revenue)]);
+        facts.push([t('panel.refusals'), this.fmt.format(b.refusals)]);
+      }
+      this.panel.append(this.facts(facts));
     }
     if (d.entrance && !this.world.hasEntrance(b)) {
       this.panel.append(el('div', 'ctx-warn', `⚠️ ${t(needsQueue(d) ? 'warn.needQueue' : 'warn.noEntrance')}`));
@@ -1397,6 +1455,9 @@ export class Ui {
 }
 
 const DAY_ICONS = { day: '☀️', dusk: '🌇', night: '🌙', dawn: '🌅' } as const;
+
+/** How many of a guest's thoughts the guest window lists (the newest). */
+const GUEST_THOUGHTS_SHOWN = 3;
 
 /** Thought icons in the guest window (same as the bubbles over heads). */
 const EMOTE_ICONS: Record<Emote, string> = {

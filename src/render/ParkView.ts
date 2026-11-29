@@ -48,7 +48,17 @@ const DAY_BACKGROUND = new THREE.Color(BACKGROUND);
 const GLOOM_SKY = new THREE.Color(0x8e9bb0);
 const GLOOM_BACKGROUND = new THREE.Color(0x4a5a52);
 const GLOOM: Record<string, number> = { sunny: 0, cloudy: 0.3, rain: 0.55 };
+/** Grass tint per season (multiplies the painted grass). */
+const SEASON_GRASS: Record<string, THREE.Color> = {
+  spring: new THREE.Color(0.97, 1.02, 0.95),
+  summer: new THREE.Color(1, 1, 1),
+  autumn: new THREE.Color(1.1, 0.97, 0.72),
+  winter: new THREE.Color(0.88, 0.94, 0.98),
+};
 /** Raindrops: how many streaks, how long, how fast they fall (world units). */
+/** First person: how fast the camera turns after the guest (per second) walking and on a ride. */
+const FP_WALK_TURN = 4;
+const FP_RIDE_TURN = 14;
 const RAIN_DROPS = 1600;
 const RAIN_LEN = 0.4;
 const RAIN_SPEED = 9;
@@ -67,6 +77,8 @@ const NIGHT_LIGHT_STRENGTH = 1.1;
 const LAMP_LIGHT = 0xffeed2;
 const RIDE_LIGHT: Record<string, number> = {
   carousel: 0xff8fc8,
+  teacups: 0x8fe6ff,
+  spiral: 0xffd36b,
   ferris: 0x7fd0ff,
   bumper: 0x8f7dff,
   ghost: 0x9a6bff,
@@ -218,6 +230,9 @@ export class ParkView {
   private readonly rainDrops = new Float32Array(RAIN_DROPS * 3);
   private readonly rainMatrix = new THREE.Matrix4();
   private gloom = 0;
+  /** Seats whose guest is getting in or out (passed to the ride model each frame, reused). */
+  private readonly boarding = new Set<number>();
+  private readonly rideState = { phase: '', boarding: this.boarding as ReadonlySet<number> };
   private rainAmount = 0;
   private readonly hemi = new THREE.HemisphereLight(0xffffff, 0x6b8f5a, 1.4);
   /** Path lamps: pole, glowing head, cap. Their light is in the night light map (see rebuildLamps). */
@@ -564,7 +579,13 @@ export class ParkView {
       const b = this.world.buildings.get(id);
       // A broken ride stands still.
       if (!b || !m.update || b.phase === 'broken') continue;
-      m.update(time, this.sim.rideProgress(b), b.turn);
+      this.boarding.clear();
+      b.slots.forEach((id, i) => {
+        const g = id ? this.sim.guest(id) : undefined;
+        if (g && (g.state === 'entering' || g.state === 'exiting')) this.boarding.add(i);
+      });
+      this.rideState.phase = b.phase;
+      m.update(time, this.sim.rideProgress(b), b.turn, this.rideState);
       if (m.seats) m.object.updateMatrixWorld(true);
     }
     this.crowd.update(time);
@@ -688,9 +709,10 @@ export class ParkView {
       }
       // No shaking: the camera glides after the eyes instead of jumping with every step and frame.
       this.fpEye.lerp(this.fpTarget, 1 - Math.exp(-dt * 10));
-      // Turn smoothly (guests turn sharply at path corners).
+      // Turn smoothly (guests turn sharply at path corners); on a ride keep up with it — a spiral slide turns fast and
+      // a lagging camera would look out of the curve at the grass instead of down the chute.
       const turn = Math.atan2(Math.sin(yaw - this.fpYaw), Math.cos(yaw - this.fpYaw));
-      this.fpYaw += turn * (1 - Math.exp(-dt * 4));
+      this.fpYaw += turn * (1 - Math.exp(-dt * (g.state === 'inside' ? FP_RIDE_TURN : FP_WALK_TURN)));
       // Tilt with the motion (up a lift hill, down a drop), from a smoothed velocity so uneven frames don't jerk it;
       // standing or walking — a little down.
       if (dt > 0) {
@@ -1098,6 +1120,8 @@ export class ParkView {
   private updateWeather(dt: number): void {
     const kind = this.world.weather.kind;
     const k = Math.min(1, dt * 0.5);
+    // The grass takes on the season's tint (fresh in spring, golden in autumn, pale in winter).
+    this.groundMat.color.lerp(SEASON_GRASS[this.world.season], k * 0.5);
     this.gloom += ((GLOOM[kind] ?? 0) - this.gloom) * k;
     this.rainAmount += ((kind === 'rain' ? 1 : 0) - this.rainAmount) * k;
     if (Math.abs(this.gloom) < 1e-3) this.gloom = 0;
@@ -1573,7 +1597,30 @@ export class ParkView {
   }
 
   /** The guest drawn nearest to a screen point (within a finger's reach), or null. */
-  pickGuest(clientX: number, clientY: number): Guest | null {
+  /**
+   * The building whose model is under the screen position (a ray against the models, nearest hit), or null.
+   * Tall buildings stand over cells behind them on screen: picking by the ground cell would miss a tap on a roof.
+   */
+  pickBuilding(clientX: number, clientY: number): Building | null {
+    const r = this.canvas.getBoundingClientRect();
+    this.ndc.set(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
+    this.raycaster.setFromCamera(this.ndc, this.rig.camera);
+    let best: Building | null = null;
+    let bestD = Infinity;
+    for (const [id, m] of this.models) {
+      const b = this.world.buildings.get(id);
+      if (!b || !m.object.visible) continue;
+      const hit = this.raycaster.intersectObject(m.object, true)[0];
+      if (hit && hit.distance < bestD) {
+        bestD = hit.distance;
+        best = b;
+      }
+    }
+    return best;
+  }
+
+  /** The guest drawn nearest the screen position, within `radius` px (a finger's slack), or null. */
+  pickGuest(clientX: number, clientY: number, radius = PICK_RADIUS): Guest | null {
     const rect = this.container.getBoundingClientRect();
     const px = clientX - rect.left;
     const py = clientY - rect.top;
@@ -1581,7 +1628,7 @@ export class ParkView {
     const h = this.container.clientHeight;
     const time = this.lastTime;
     let best: Guest | null = null;
-    let bestD = PICK_RADIUS * PICK_RADIUS;
+    let bestD = radius * radius;
     const p = new THREE.Vector3();
     for (const g of this.sim.guests) {
       if (g.state === 'departing' || g.state === 'gone' || !this.crowd.headOf(g, time, p)) continue;

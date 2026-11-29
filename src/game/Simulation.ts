@@ -1,4 +1,4 @@
-import { footprint, NEEDS, type Item, type Need } from './buildings';
+import { footprint, NEEDS, type BuildingDef, type Item, type Need } from './buildings';
 import { DAY_SECONDS, FEE_PRICE_EXPECTATION, willPay } from './economy';
 import { fairPrice, rideRatings } from './ratings';
 import { GRID_SIZE } from './config';
@@ -8,6 +8,7 @@ import { computeParkRating, visitChance, type ParkRatingParts } from './parkRati
 import { DARK, darkness } from './daynight';
 import { findPath } from './pathfinding';
 import { RAIN_VISITORS } from './weather';
+import { SEASON_THIRST, SEASON_VISITORS } from './seasons';
 import { PATH, QUEUE, RATING_HISTORY, STAFF_KINDS, type Building, type StaffKind, type World } from './World';
 
 /**
@@ -54,6 +55,10 @@ export interface Guest {
   speed: number;
   /** Children are smaller, slower, carry less money and don't go on roller coasters (height limit). */
   kid: boolean;
+  /** Teenagers: a little smaller than adults, love thrill rides, come mostly at night, often with friends. */
+  teen: boolean;
+  /** Group the guest came with (a family, friends): the leader's id; 0 = alone. The leader's own id = leader. */
+  group: number;
   /** Look: colors of shirt, pants, skin, hair, shoes. */
   shirt: number;
   pants: number;
@@ -157,16 +162,26 @@ export interface IncomeEvent {
   amount: number;
 }
 
-/** Seconds to walk from the path into a seat / to the counter, and back. */
+/**
+ * Seconds to walk from the path to the counter of a shop, and back; into a ride seat and back takes RIDE_WALK_TIME —
+ * the way in is longer (round a platform, up to a cabin) and riders board together, so it barely slows a ride down.
+ */
 export const ENTER_TIME = 1.5;
 export const EXIT_TIME = 1.5;
+export const RIDE_WALK_TIME = 2.5;
+
+/** Seconds a guest takes to walk in to their place in this building (and the same back out). */
+export function walkInTime(def: BuildingDef): number {
+  return def.category === 'ride' ? RIDE_WALK_TIME : ENTER_TIME;
+}
 
 /** Need growth per second (0..100 scale). */
 /**
  * Need growth per second (0..100 scale). Fun grows slower than it used to (1.2): guests also stroll, eat and sit,
  * like in tycoon games, instead of rushing to the next ride every half minute.
  */
-const NEED_RATE: Record<Need, number> = { fun: 0.55, hunger: 0.45, thirst: 0.5, bladder: 0.5, rest: 0.45 };
+// Slowed down with the walking pace (×0.75 when guests started to stroll instead of run, 2026-11-29).
+const NEED_RATE: Record<Need, number> = { fun: 0.42, hunger: 0.34, thirst: 0.38, bladder: 0.38, rest: 0.34 };
 /** Happiness lost per second for each need at 90 or more. */
 const NEED_URGENT_ANNOYANCE = 1;
 /** From this value a guest goes looking for a building that satisfies the need. */
@@ -187,7 +202,7 @@ const SIT_JOY = 0.25;
 const TIRED_SLOW = 75;
 const TIRED_SPEED = 0.7;
 /** Seconds a guest stays before heading home. */
-const MAX_STAY = 420;
+const MAX_STAY = 500;
 /** Guest cap (see Simulation.guestCap) and how often a new one arrives: SPAWN_PER_RIDE / rides seconds, at least SPAWN_MIN. */
 const GUESTS_BASE = 35;
 const GUESTS_PER_SEAT = 3;
@@ -252,7 +267,7 @@ const SOUVENIR_MOOD = 60;
 const SOUVENIR_HOME = 0.6;
 const SOUVENIR_GRACE = 60;
 const SOUVENIR_IMPULSE_MOOD = 50;
-const RAIN_ANNOYANCE = 0.35;
+const RAIN_ANNOYANCE = 0.2;
 const UMBRELLA_SIGHT = 10;
 const UMBRELLA_WANT = 0.6;
 const UMBRELLA_CLOUDY = 0.02;
@@ -320,7 +335,7 @@ const OFFSET_MAX = 0.22;
 export const QUEUE_SPACING = 0.28;
 const PER_TILE = 4;
 /** Places in a line without queue tiles (guests wait at the entrance). */
-const NO_QUEUE_PLACES = 6;
+const NO_QUEUE_PLACES = 8;
 /** Seconds a step-loading wheel takes to turn by one place. */
 const STEP_TURN_TIME = 0.5;
 /** A ride starts once at least half the seats are taken and MIN_LOAD passed, or MAX_LOAD after the first rider, or when full. */
@@ -333,7 +348,28 @@ const SKIN = [0xf5d0b0, 0xe8b48f, 0xc68c63, 0x9a6440, 0x6b4428];
 const HAIR = [0x2b1d14, 0x5a3825, 0xc89b52, 0x1b1b1b, 0xa0522d, 0xd8d0c0];
 const SHOES = [0x1b1b1b, 0x5d4037, 0xffffff, 0xc0392b, 0x2c3e50];
 /** Share of guests that are children. */
-const KID_SHARE = 0.3;
+/** Who arrives: share of families by day (one or two parents with one or two kids), teenagers by day / at night. */
+type GuestKind = 'adult' | 'kid' | 'teen';
+const FAMILY_SHARE = 0.4;
+const SECOND_PARENT = 0.45;
+const TEEN_SHARE_DAY = 0.12;
+const TEEN_SHARE_NIGHT = 0.6;
+/** A park with no ride at least this intense draws only this share of the teenagers. */
+const THRILL_RIDE = 3;
+const TEEN_NO_THRILL = 0.2;
+/** Teenagers come with a friend or two this often. */
+const TEEN_GROUP = 0.5;
+/** At night a family heads home on average after this many seconds (kids' bedtime). */
+const FAMILY_BEDTIME = 40;
+/** A group member stays within this many cells of the leader; they rejoin when further. */
+const GROUP_GAP = 1.6;
+/**
+ * Walking pace, cells per second: an unhurried stroll (it used to be 1.2–1.8, guests looked like they were running).
+ * Staff walk a little faster than guests.
+ */
+const ADULT_SPEED: [number, number] = [0.8, 1.15];
+const KID_SPEED: [number, number] = [0.7, 0.95];
+const STAFF_SPEED: [number, number] = [0.9, 1.1];
 
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
 const pick = <T>(a: T[]) => a[(Math.random() * a.length) | 0];
@@ -538,8 +574,36 @@ export class Simulation {
       this.lastFeeTooHigh = this.time;
       return;
     }
+    // Fewer visitors out of season (most in summer, fewest in winter).
+    if (Math.random() > SEASON_VISITORS[this.world.season]) return;
+    // Who comes: by day families with children, at night mostly teenagers (often a few friends together) — if the
+    // park has a thrill ride for them; a park of gentle rides draws few teenagers.
+    const thrill = [...this.world.buildings.values()].some((b) => b.tested && (b.def.ratings?.intensity ?? 0) >= THRILL_RIDE);
+    const night = darkness(this.world.time) >= DARK;
+    let kinds: GuestKind[];
+    if (!night && Math.random() < FAMILY_SHARE) {
+      kinds = ['adult'];
+      if (Math.random() < SECOND_PARENT) kinds.push('adult');
+      for (let k = Math.random() < 0.5 ? 1 : 2; k > 0; k--) kinds.push('kid');
+    } else if (Math.random() < (night ? TEEN_SHARE_NIGHT : TEEN_SHARE_DAY) * (thrill ? 1 : TEEN_NO_THRILL)) {
+      kinds = Math.random() < TEEN_GROUP ? Array<GuestKind>(Math.random() < 0.5 ? 2 : 3).fill('teen') : ['teen'];
+    } else kinds = ['adult'];
+    if (this.guests.length + kinds.length > this.guestCap(seats, others)) return;
+    const group = kinds.map((k) => this.newGuest(k));
+    // Everyone pays the entry; a group that can't all afford it doesn't come.
+    if (group.some((g) => g.money <= fee)) return;
+    if (group.length > 1) for (const g of group) g.group = group[0].id;
+    for (const g of group) {
+      this.guests.push(g);
+      this.byId.set(g.id, g);
+      this.totalVisitors++;
+    }
+  }
+
+  private newGuest(kind: GuestKind): Guest {
     const e = this.world.entrance;
-    const kid = Math.random() < KID_SHARE;
+    const kid = kind === 'kid';
+    const teen = kind === 'teen';
     const g: Guest = {
       id: this.nextId++,
       cell: e,
@@ -553,21 +617,23 @@ export class Simulation {
       timer: 0,
       needs: { fun: rand(15, 40), hunger: rand(0, 40), thirst: rand(0, 40), bladder: rand(0, 30), rest: rand(0, 20) },
       happiness: 75,
-      money: Math.round(kid ? rand(20, 60) : rand(40, 120)),
-      speed: kid ? rand(1.0, 1.4) : rand(1.2, 1.8),
+      money: Math.round(kid ? rand(20, 60) : teen ? rand(25, 70) : rand(40, 120)),
+      speed: kid ? rand(...KID_SPEED) : rand(...ADULT_SPEED),
       kid,
+      teen,
+      group: 0,
       shirt: pick(SHIRTS),
       pants: pick(PANTS),
       skin: pick(SKIN),
       hair: pick(HAIR),
       shoes: pick(SHOES),
-      hairStyle: kid ? pick([0, 1, 3]) : pick([0, 0, 1, 1, 2, 3]),
+      hairStyle: kid || teen ? pick([0, 1, 3]) : pick([0, 0, 1, 1, 2, 3]),
       cap: pick(SHIRTS),
       // Balloons are bought at a balloon stall; nobody brings one.
       balloon: 0,
       paid: false,
       // Kids like gentle rides; adults range from calm to thrill seekers.
-      thrill: kid ? rand(0.8, 3.2) : rand(1.5, 8.5),
+      thrill: kid ? rand(0.8, 3.2) : teen ? rand(4.5, 9.5) : rand(1.5, 8.5),
       stomach: rand(0, 1),
       nausea: 0,
       qDist: 0,
@@ -591,10 +657,7 @@ export class Simulation {
       visited: [],
       spent: 0,
     };
-    if (g.money <= fee) return; // can't afford the entry
-    this.guests.push(g);
-    this.byId.set(g.id, g);
-    this.totalVisitors++;
+    return g;
   }
 
   // ---------- rides ----------
@@ -711,7 +774,8 @@ export class Simulation {
         // to it rather than get bored.
         if (n === 'rest' && g.state === 'sitting') continue;
         if (n === 'fun' && g.state === 'queuing' && this.queuingForRide(g)) continue;
-        g.needs[n] = Math.min(100, g.needs[n] + NEED_RATE[n] * dt);
+        const rate = n === 'thirst' ? NEED_RATE[n] * SEASON_THIRST[this.world.season] : NEED_RATE[n];
+        g.needs[n] = Math.min(100, g.needs[n] + rate * dt);
         if (g.needs[n] >= 90) g.happiness -= NEED_URGENT_ANNOYANCE * dt;
       }
     }
@@ -748,7 +812,14 @@ export class Simulation {
     const broke = g.money < 1 && !this.headingFor(g, 'cash');
     // Time to go home (a little later for a guest on the way to buy a souvenir).
     const homeTime = g.age > MAX_STAY + (this.headingFor(g, 'souvenir') ? SOUVENIR_GRACE : 0);
-    if (g.state !== 'leaving' && (g.happiness <= 15 || broke || homeTime)) {
+    // Families go home in the evening: the kids' bedtime.
+    const bedtime = g.group === g.id && this.hasKids(g) && darkness(this.world.time) >= DARK && Math.random() < dt / FAMILY_BEDTIME;
+    if (g.state !== 'leaving' && (g.happiness <= 15 || broke || homeTime || bedtime)) {
+      // One of a group wants to go: the whole group goes (the others follow the leader out).
+      if (g.group && g.group !== g.id) {
+        const leader = this.byId.get(g.group);
+        if (leader && (leader.state === 'idle' || leader.state === 'walking' || leader.state === 'sitting' || leader.state === 'dancing')) this.leave(leader);
+      }
       // Out of cash: an ATM first, if there is one.
       if (g.happiness > 15 && !homeTime && this.goToAtm(g)) return;
       // A good day is over: a souvenir on the way out, if there is a stall.
@@ -1049,7 +1120,7 @@ export class Simulation {
         const e = this.world.entrance;
         this.workers.push({
           id: this.nextWorkerId++, kind, cell: e, next: e, progress: 0, prevCell: e, route: [], task: -1, job: -1, work: 0, think: 0, partner: -1,
-          speed: rand(1.3, 1.6), offX: rand(-0.15, 0.15), offY: rand(-0.15, 0.15),
+          speed: rand(...STAFF_SPEED), offX: rand(-0.15, 0.15), offY: rand(-0.15, 0.15),
         });
       }
       for (let n = mine.length; n > this.world.hired[kind]; n--) {
@@ -1404,7 +1475,7 @@ export class Simulation {
       b.slots[slot] = g.id;
       g.slot = slot;
       g.state = 'entering';
-      g.timer = ENTER_TIME;
+      g.timer = walkInTime(b.def);
       return;
     }
     g.timer += dt;
@@ -1481,13 +1552,13 @@ export class Simulation {
     g.lastVisited = b.id;
     g.cooldown = 0;
     g.state = 'exiting';
-    g.timer = EXIT_TIME;
+    g.timer = walkInTime(b.def);
   }
 
   /** Walking out; rides let guests out at their exit, onto the path there. */
   private exiting(g: Guest, b: Building, dt: number): void {
     // On a Ferris wheel a rider gets off only when their place is at the bottom.
-    if (b.def.stepLoad && g.timer >= EXIT_TIME && this.bottomSlot(b) !== g.slot) return;
+    if (b.def.stepLoad && g.timer >= walkInTime(b.def) && this.bottomSlot(b) !== g.slot) return;
     g.timer -= dt;
     if (g.timer > 0) return;
     const ex = this.world.exitAt(b.def, b.x, b.y, b.rot);
@@ -1535,6 +1606,7 @@ export class Simulation {
   }
 
   private decide(g: Guest): void {
+    if (this.followLeader(g)) return;
     // Lost: wander about, unless an info kiosk is in sight.
     if (g.lost > 0) {
       if (!g.map && this.shopForItem(g)) return;
@@ -1556,13 +1628,63 @@ export class Simulation {
     this.wander(g);
   }
 
+  /**
+   * A group member goes where the leader goes: to the same ride or shop if they can (a kid skips the coaster and
+   * waits by it), otherwise they walk back to the leader and wait next to them. Only a pressing need of their own
+   * (the toilet) takes them away for a moment. Returns false when the guest decides for themselves.
+   */
+  private followLeader(g: Guest): boolean {
+    if (!g.group || g.group === g.id) return false;
+    const leader = this.byId.get(g.group);
+    if (!leader || leader.state === 'leaving' || leader.state === 'departing' || leader.state === 'gone') {
+      this.leave(g);
+      return true;
+    }
+    if (g.needs.bladder >= 85) return false;
+    if (g.cooldown > 0) return true;
+    const busy = leader.state === 'walking' || leader.state === 'queuing' || leader.state === 'entering' || leader.state === 'inside';
+    const b = busy && leader.target !== null && leader.bench < 0 ? this.world.buildings.get(leader.target) : undefined;
+    if (b && b.id !== g.lastVisited && g.money >= b.price && (b.def.category !== 'ride' || this.suits(g, b)) && this.goToAny(g, [b])) return true;
+    this.position(leader, this.gpos);
+    const lx = this.gpos.x;
+    const ly = this.gpos.y;
+    this.position(g, this.gpos);
+    if ((lx - this.gpos.x) ** 2 + (ly - this.gpos.y) ** 2 > GROUP_GAP * GROUP_GAP) {
+      const goal = leader.next;
+      const route = findPath(this.world, g.next, (c) => c === goal);
+      if (route && route.length) {
+        g.route = route;
+        g.target = null;
+        g.state = 'walking';
+        g.cooldown = 1;
+        return true;
+      }
+    }
+    // Close enough: wait by the leader.
+    g.cooldown = 1;
+    return true;
+  }
+
+  private hasKids(leader: Guest): boolean {
+    return this.guests.some((o) => o.group === leader.id && o.kid);
+  }
+
   private urgentNeed(g: Guest): Need | null {
+    // A group's leader decides for everyone: the most pressing hunger, thirst or tiredness in the group counts.
+    let needs = g.needs;
+    if (g.group === g.id) {
+      needs = { ...g.needs };
+      for (const o of this.guests) {
+        if (o.group !== g.id || o === g) continue;
+        for (const n of ['fun', 'hunger', 'thirst', 'rest'] as const) needs[n] = Math.max(needs[n], o.needs[n]);
+      }
+    }
     let best: Need | null = null;
     let score = 0;
     for (const n of NEEDS) {
       const t = NEED_THRESHOLD[n];
-      if (g.needs[n] < t) continue;
-      const s = ((g.needs[n] - t) / (100 - t) + 0.01) * NEED_PRIORITY[n];
+      if (needs[n] < t) continue;
+      const s = ((needs[n] - t) / (100 - t) + 0.01) * NEED_PRIORITY[n];
       if (s > score) {
         score = s;
         best = n;
@@ -1576,7 +1698,10 @@ export class Simulation {
     let all = [...this.world.buildings.values()].filter((b) => (b.def.satisfies[need] ?? 0) > 0);
     if (need === 'fun') {
       const rides = all;
-      all = all.filter((b) => this.suits(g, b));
+      // A parent picks rides the kids like (and rides along, even if it's a bit tame for them).
+      const kids = g.group === g.id ? this.guests.filter((o) => o.group === g.id && o.kid) : [];
+      const forKids = kids.length ? all.filter((b) => kids.every((k) => this.suits(k, b))) : [];
+      all = forKids.length ? forKids : all.filter((b) => this.suits(g, b));
       if (rides.length && !all.length) {
         this.lastNoRideForMe = this.time;
         this.emote(g, 'picky');

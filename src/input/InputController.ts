@@ -6,6 +6,9 @@ import { t } from '../i18n';
 import type { Ghost, ParkView } from '../render/ParkView';
 import type { Ui } from '../ui/Ui';
 
+/** Over a building, a tap opens a guest only if one is this close to the finger (px); elsewhere the usual slack. */
+const GUEST_OVER_BUILDING = 9;
+
 type Mode = 'none' | 'pan' | 'paint' | 'line' | 'tap' | 'pinch' | 'drag' | 'cellDrag' | 'look';
 
 /** A lifted path tile, or a bin / lamp / bench lifted off one: where it came from and where it is drawn now. */
@@ -228,7 +231,8 @@ export class InputController {
       }, LONG_PRESS);
       return;
     }
-    const b = cell && this.ui.tool === 'pan' ? this.world.buildingAt(cell.x, cell.y) : undefined;
+    // Hold on a building to lift it — on its model (roof, sign) as well as on its cells.
+    const b = cell && this.ui.tool === 'pan' ? (this.view.pickBuilding(e.clientX, e.clientY) ?? this.world.buildingAt(cell.x, cell.y)) : undefined;
     if (b && cell) {
       const { clientX: x, clientY: y } = e;
       this.ringTimer = window.setTimeout(() => this.ui.showHoldRing(x, y, LONG_PRESS - RING_DELAY), RING_DELAY);
@@ -516,7 +520,11 @@ export class InputController {
 
   private tap(x: number, y: number) {
     const cell = this.view.pickCell(x, y);
-    if (!cell) return;
+    // Off the map (water, sky): like any tap outside a window, it closes the open window.
+    if (!cell) {
+      if (!this.moving && !this.cellMoving) this.ui.closeWindows();
+      return;
+    }
     if (this.moving || this.cellMoving) {
       // Tap anywhere else finishes moving, like in Hay Day.
       this.endMove();
@@ -527,10 +535,15 @@ export class InputController {
     // A quick tap on a bin / lamp / bench does nothing: like buildings, they are selected by holding (the ring).
     const item = this.downItem;
     this.downItem = null;
-    if (!def && item) return;
+    if (!def && item) {
+      this.ui.closeWindows();
+      return;
+    }
     if (!def) {
-      // Looking around: a guest under the finger opens the guest window, otherwise the building there.
-      const g = this.ui.tool === 'pan' ? this.view.pickGuest(x, y) : null;
+      // Looking around: the building whose model is under the finger (its roof or sign too, not only its cells);
+      // a guest opens instead when one is right there — close to the finger if it's over a building.
+      const hitBuilding = this.ui.tool === 'pan' ? this.view.pickBuilding(x, y) : null;
+      const g = this.ui.tool === 'pan' ? this.view.pickGuest(x, y, hitBuilding ? GUEST_OVER_BUILDING : undefined) : null;
       if (g) {
         this.ui.hidePanel();
         this.ui.showGuest(g);
@@ -542,9 +555,10 @@ export class InputController {
         this.ui.openFinance();
         return;
       }
-      const b = this.world.buildingAt(cell.x, cell.y);
+      // A building opens its window; a tap anywhere else on the map closes whatever window is open.
+      const b = hitBuilding ?? this.world.buildingAt(cell.x, cell.y);
       if (b) this.ui.showBuilding(b);
-      else this.ui.hidePanel();
+      else this.ui.closeWindows();
       return;
     }
     const rot = this.placementRot(def, cell);

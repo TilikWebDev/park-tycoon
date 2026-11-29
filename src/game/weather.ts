@@ -28,13 +28,18 @@ export function newWeather(): WeatherState {
   return { kind: 'sunny', days: 20 };
 }
 
-/** One game day passes; returns true when the weather changed. */
-export function advanceWeather(w: WeatherState, roll = Math.random, len = Math.random): boolean {
+/**
+ * One game day passes; returns true when the weather changed. `rainFactor` makes a rainy spell likelier (autumn) or
+ * rarer (summer) than the base chances.
+ */
+export function advanceWeather(w: WeatherState, rainFactor = 1, roll = Math.random, len = Math.random): boolean {
   w.days--;
   if (w.days > 0) return false;
-  let r = roll();
+  const options = NEXT[w.kind].map(([kind, p]) => [kind, kind === 'rain' ? p * rainFactor : p] as const);
+  const total = options.reduce((s, [, p]) => s + p, 0);
+  let r = roll() * total;
   let next: Weather = w.kind;
-  for (const [kind, p] of NEXT[w.kind]) {
+  for (const [kind, p] of options) {
     if ((r -= p) <= 0) {
       next = kind;
       break;

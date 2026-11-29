@@ -1,3 +1,4 @@
+import { SEASON_RAIN, seasonOf, type Season } from './seasons';
 import { advanceWeather, newWeather, type Weather, type WeatherState } from './weather';
 import { advance, allResearched, isUnlocked, monthlyCost, newResearch, RESEARCH, restoreResearch, type ResearchState } from './research';
 import { BUILDING_BY_ID, footprint, rotateCell, type BuildingDef, type Rotation } from './buildings';
@@ -254,6 +255,11 @@ export class World {
     return Math.floor(this.time / MONTH_SECONDS);
   }
 
+  /** Season now (seasons.ts), from the calendar month. */
+  get season(): Season {
+    return seasonOf(this.month);
+  }
+
   get dayOfMonth(): number {
     return Math.floor((this.time % MONTH_SECONDS) / DAY_SECONDS) + 1;
   }
@@ -306,7 +312,7 @@ export class World {
       const cost = monthlyCost(this.research);
       if (cost) this.spend('research', Math.round(cost / DAYS_PER_MONTH));
       this.researched.push(...advance(this.research, 1 / DAYS_PER_MONTH));
-      advanceWeather(this.weather);
+      advanceWeather(this.weather, SEASON_RAIN[this.season]);
     }
   }
 

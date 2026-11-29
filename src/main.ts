@@ -37,7 +37,7 @@ const view = new ParkView(document.getElementById('game')!, world, sim);
 // After "Reset all" nothing may save again, or the reload would bring the old park back.
 let resetting = false;
 const save = () => (resetting ? Promise.resolve() : platform.save(JSON.stringify(world.serialize())));
-const ui = new Ui(document.getElementById('ui')!, world, sim, view.rig, (b) => view.buildingAnchor(b), async () => {
+const ui = new Ui(document.getElementById('ui')!, world, sim, view.rig, async () => {
   resetting = true;
   await platform.save('');
   location.reload();
