@@ -391,6 +391,8 @@ const RIDE_FUN_PER_EXCITEMENT = 3;
 const RIDE_PASS_FUN = 8;
 const RIDE_PASS_CHANCE = 0.55;
 const RIDE_PASS_LINE = 0.7;
+/** Choosing a ride: the most exciting first; if no way there, the next ones (at most this many tries). */
+const RIDE_TRIES = 3;
 /**
  * Rain: guests out on the paths without an umbrella lose RAIN_ANNOYANCE happiness a second. They buy an umbrella at
  * a stall they can see within UMBRELLA_SIGHT cells (UMBRELLA_WANT chance per look-around in the rain, a little on
@@ -584,6 +586,13 @@ export class Simulation {
   lastNoRideForMe = -1e9;
   lastSick = -1e9;
   lastQueueFull = -1e9;
+  /**
+   * RCT's "queue full" flag: rides a guest walked up to and found the line full. Guests choosing a ride skip them until
+   * someone gets into the line again. Not saved (it settles within seconds).
+   */
+  private readonly queueFull = new Set<number>();
+  /** Guests turned away by a full ride line lately: [time, ride id], oldest first (the player's notice counts them). */
+  private readonly turnedAway: [number, number][] = [];
   /** Last time a guest was put off by a dirty path / by an unlit path at night. */
   lastDirty = -1e9;
   lastDark = -1e9;
@@ -2379,14 +2388,22 @@ export class Simulation {
     if (g.target !== null) {
       const b = this.world.buildings.get(g.target);
       if (b && this.world.accessCells(b).includes(g.cell)) {
-        // Join the end of the line if there is room; a full line sends the guest elsewhere.
+        // Join the end of the line if there is room; a full line sends the guest elsewhere. As in RCT
+        // (GuestTriedToEnterFullQueue) that is no thought and no lost mood — the guest just picks something else, and
+        // the ride is marked full so others don't head there. v0.54.3: the guest thought "the line is full", and it was
+        // the top complaint of sad guests (56 %) though it cost no mood; most of it came from the info kiosk.
         if (b.queue.length >= this.queuePlaces(b)) {
-          this.lastQueueFull = this.time;
-          this.emote(g, 'lineFull', false, b);
+          this.queueFull.add(b.id);
+          if (b.def.category === 'ride') {
+            this.lastQueueFull = this.time;
+            this.turnedAway.push([this.time, b.id]);
+            if (this.turnedAway.length > 500) this.turnedAway.shift();
+          }
           g.cooldown = 4;
           g.lastVisited = b.id;
           return this.toIdle(g);
         }
+        this.queueFull.delete(b.id);
         b.queue.push(g.id);
         g.state = 'queuing';
         g.timer = 0;
@@ -2861,14 +2878,18 @@ export class Simulation {
       }
     }
     if (!all.length) return 'none';
-    // Guests see how long a line is: a full one only if every other choice is full too.
-    const roomy = all.filter((b) => b.queue.length < this.queuePlaces(b));
+    // Guests see how long a line is: a full one (or one marked full, RCT flag) only if every other choice is full too.
+    const roomy = all.filter((b) => b.queue.length < this.queuePlaces(b) && !this.queueFull.has(b.id));
     if (roomy.length) all = roomy;
     const attempts = [all];
-    // For fun, guests pick a ride they haven't just been on, more exciting ones more often.
     if (need === 'fun') {
+      // RCT (GuestFindBestRideToGoOn): "pick the most exciting ride" the guest would go on and hasn't been on yet
+      // (here: not just now, and not in the last few visits if there is any other). v0.54.3: was a random pick
+      // weighted by excitement — the coaster got 1.7 % of the rides and took 19 months to pay back.
       const fresh = all.filter((b) => b.id !== g.lastVisited);
-      if (fresh.length) attempts.unshift([this.pickByExcitement(fresh)]);
+      const unridden = fresh.filter((b) => !g.visited.includes(b.id));
+      const byThrill = (unridden.length ? unridden : fresh).sort((a, b) => this.excitement(b) - this.excitement(a));
+      attempts.unshift(...byThrill.slice(0, RIDE_TRIES).map((b) => [b]));
     }
     for (const candidates of attempts) if (this.goToAny(g, candidates, true)) return 'ok';
     return 'none';
@@ -2911,11 +2932,21 @@ export class Simulation {
     return true;
   }
 
-  private pickByExcitement(rides: Building[]): Building {
-    const weights = rides.map((b) => 1 + (rideRatings(this.world, b)?.excitement ?? 0));
-    let roll = Math.random() * weights.reduce((a, w) => a + w, 0);
-    for (let i = 0; i < rides.length; i++) if ((roll -= weights[i]) <= 0) return rides[i];
-    return rides[rides.length - 1];
+  private excitement(b: Building): number {
+    return rideRatings(this.world, b)?.excitement ?? 0;
+  }
+
+  /** Guests turned away by full ride lines in the last `seconds`, and the ride that turned away the most. */
+  turnedAwayCount(seconds: number): { count: number; ride: Building | undefined } {
+    const by = new Map<number, number>();
+    let count = 0;
+    for (const [t, id] of this.turnedAway) {
+      if (this.time - t > seconds) continue;
+      count++;
+      by.set(id, (by.get(id) ?? 0) + 1);
+    }
+    const top = [...by].sort((a, b) => b[1] - a[1])[0];
+    return { count, ride: top ? this.world.buildings.get(top[0]) : undefined };
   }
 
   private wander(g: Guest): void {

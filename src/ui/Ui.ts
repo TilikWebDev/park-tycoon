@@ -1790,6 +1790,9 @@ export class Ui {
       if (id === 'price' && pricey && this.world.buildings.has(pricey.id)) text = `${t('warn.price')}: ${t(`b.${pricey.def.id}`)}`;
       complaints.push([n, [id, icon, `${text} · 👥 ${n}`]]);
     }
+    // Full ride lines: counted by the guests they turned away (RCT: walking up to a full line is no thought).
+    const away = this.sim.turnedAwayCount(COMPLAINT_WINDOW).count;
+    if (away >= enough) complaints.push([away, ['queueFull', NOTICE_ICONS.queueFull!, `${t('warn.queueFull')} · 👥 ${away}`]]);
     complaints.sort((a, b) => b[0] - a[0]);
     const notes: Notice[] = complaints.map((c) => c[1]);
     if (recent(this.sim.lastFeeTooHigh)) notes.push(['fee', '🎟️', t('warn.fee')]);
@@ -1907,7 +1910,7 @@ export class Ui {
       case 'dirty':
         return [staff, bin];
       case 'queueFull':
-        return [...show(rides.find((b) => b.queue.length >= this.sim.queuePlaces(b))), queue];
+        return [...show(this.sim.turnedAwayCount(COMPLAINT_WINDOW).ride ?? rides.find((b) => b.queue.length >= this.sim.queuePlaces(b))), queue];
       case 'fee':
         return [{ icon: '💼', label: t('finance'), run: () => this.toggleFinance() }];
       case 'broken':
@@ -2088,7 +2091,7 @@ const EMOTE_ICONS: Record<Emote, string> = {
  */
 const COMPLAINTS: [NoticeId, Emote][] = [
   ['fun', 'nothingToDo'], ['hunger', 'hungry'], ['thirst', 'thirsty'], ['bladder', 'toilet'], ['rest', 'tired'],
-  ['price', 'expensive'], ['noRideForMe', 'picky'], ['sick', 'sick'], ['queueFull', 'lineFull'], ['dirty', 'dirty'],
+  ['price', 'expensive'], ['noRideForMe', 'picky'], ['sick', 'sick'], ['dirty', 'dirty'],
   ['brokenQueue', 'broken'], ['dark', 'dark'], ['lost', 'lost'], ['noCash', 'noCash'], ['wet', 'wet'],
 ];
 const COMPLAINT_WINDOW = 30;
