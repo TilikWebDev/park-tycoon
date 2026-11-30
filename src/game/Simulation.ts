@@ -1,5 +1,6 @@
 import { footprint, NEEDS, type BuildingDef, type Item, type Need } from './buildings';
 import { DAY_SECONDS, feeTolerance, willPay } from './economy';
+import { awardVisitors, monthlyAwards, type AwardKind, type ParkStats } from './awards';
 import { campaignRate, campaignVoucher, type Voucher } from './marketing';
 import { fairPrice, rideRatings } from './ratings';
 import { GRID_SIZE } from './config';
@@ -129,6 +130,11 @@ export interface Guest {
   ad?: boolean;
   /** What the guest paid for at the counter, given when served (a kiosk sells two things). */
   buy?: Item | null;
+  /**
+   * Finding the way by eye: the step after `next`, picked one step early so the walk can round the corner there
+   * (walkPose); taken at `next` if it still fits. -1 / missing: none yet.
+   */
+  ahead?: number;
   /** Seconds left wandering lost (without a map, a far-away goal can't be found); 0 = not lost. */
   lost: number;
   /** Times the guest took cash from an ATM (at most ATM_VISITS). */
@@ -404,6 +410,8 @@ const RIDE_PASS_LINE = 0.7;
 const RIDE_TRIES = 3;
 /** Campaign visitors still come while the park has fewer guests than its usual limit times this. */
 const CAMPAIGN_CROWD = 1.25;
+/** Awards look at what guests thought in the last this many seconds (RCT2: their fresh thoughts). */
+const AWARD_THOUGHTS = 60;
 /** Rides a visit is worth: guests ride ~5 times (scripts/visit.mjs 4.6; ride money ≈ 34 a visitor at ~7 a ride). */
 const VISIT_RIDES = 5.5;
 /**
@@ -601,6 +609,10 @@ export class Simulation {
   lastQueueFull = -1e9;
   /** Visitors brought by marketing campaigns (for the balance audit). */
   campaignVisitors = 0;
+  /** Month the awards were last judged in (-1: not yet — the first month change only starts counting). */
+  private awardMonth = -1;
+  /** Awards the park just got; the UI drains them to announce. */
+  readonly awardEvents: AwardKind[] = [];
   /**
    * RCT's "queue full" flag: rides a guest walked up to and found the line full. Guests choosing a ride skip them until
    * someone gets into the line again. Not saved (it settles within seconds).
@@ -759,6 +771,11 @@ export class Simulation {
     dt = Math.min(dt, 0.1);
     this.time += dt;
     this.world.advanceTime(dt);
+    // A new month: the park's awards are judged (RCT2: once a month).
+    if (this.world.month !== this.awardMonth) {
+      if (this.awardMonth >= 0) this.judgeAwards();
+      this.awardMonth = this.world.month;
+    }
     this.spawn(dt);
     for (const b of this.world.buildings.values()) if (b.def.category === 'ride') this.updateRide(b, dt);
     for (const g of this.guests) this.updateGuest(g, dt);
@@ -901,7 +918,7 @@ export class Simulation {
 
   /** A guest's drawn position and heading on the path (walkPose), lane offset included. */
   guestWalkPose(g: Guest, out: { x: number; y: number; dx: number; dy: number }): void {
-    const after = g.route.length ? g.route[g.route.length - 1] : -1;
+    const after = g.route.length ? g.route[g.route.length - 1] : (g.ahead ?? -1);
     this.walkPose(g.prevCell, g.cell, g.next, after, g.progress, out);
     out.x += g.offX;
     out.y += g.offY;
@@ -971,7 +988,7 @@ export class Simulation {
     const usual = this.guests.length - this.adGuests();
     if (usual >= this.guestCap(seats, others)) return;
     // A poor park rating keeps visitors away (tycoon style); the first ratings come a moment after opening.
-    if (Math.random() > this.visitChance()) {
+    if (Math.random() > this.visitChance() * awardVisitors(this.world.awards)) {
       this.lastLowRating = this.time;
       return;
     }
@@ -1033,6 +1050,38 @@ export class Simulation {
       this.totalVisitors++;
       this.campaignVisitors++;
       g.ad = true;
+    }
+  }
+
+  /** What the park looks like this month for the awards (awards.ts), then the monthly award draw. */
+  private judgeAwards(): void {
+    const w = this.world;
+    const { counts, guests } = this.thoughtCounts(AWARD_THOUGHTS);
+    const food = [...w.buildings.values()].filter((b) => b.def.category === 'shop' && (b.def.satisfies.hunger || b.def.satisfies.thirst));
+    const rides = [...w.buildings.values()].filter((b) => b.def.category === 'ride' && b.tested);
+    const d = w.dirtStats();
+    const stats: ParkStats = {
+      guests,
+      thoughts: (e) => counts.get(e as Emote) ?? 0,
+      dirt: d.litter + d.vomit,
+      payEntry: w.payEntry,
+      fee: w.payEntry ? w.entranceFee : 0,
+      worth: this.valueForMoney(),
+      staff: { janitor: w.staffCount('janitor'), mechanic: w.staffCount('mechanic'), guard: w.staffCount('guard'), entertainer: w.staffCount('entertainer') },
+      foodShops: food.length,
+      foodKinds: new Set(food.map((b) => b.def.id)).size,
+      toilets: [...w.buildings.values()].filter((b) => b.def.satisfies.bladder).length,
+      rating: w.parkRating,
+      rides: rides.length,
+      coasters: rides.filter((b) => b.def.sub === 'coaster').length,
+      gentle: rides.filter((b) => b.def.sub === 'gentle').length,
+      broken: rides.filter((b) => b.phase === 'broken').length,
+      empty: rides.filter((b) => !b.queue.length && !b.slots.some(Boolean)).length,
+    };
+    const k = monthlyAwards(w.awards, stats);
+    if (k) {
+      this.awardEvents.push(k);
+      if (this.awardEvents.length > 8) this.awardEvents.shift();
     }
   }
 
@@ -1382,6 +1431,8 @@ export class Simulation {
         if (g.state !== 'walking' && g.state !== 'leaving') break;
         const r = this.move(g, dt);
         if (g.cell !== from) this.stepped(g);
+        // By eye: pick the step after the next one now, so the turn there is drawn as a curve.
+        if (g.steer >= 0 && !g.route.length && g.next !== g.cell && (g.ahead ?? -1) < 0) g.ahead = this.steerChoice(g, g.next, g.cell);
         // Stepped onto a new cell: maybe a shop door is right here (buying on the way).
         if (g.state === 'walking' && g.cell !== from && this.tryVandalism(g)) break;
         if (g.state === 'walking' && g.cell !== from && g.bench < 0 && this.passBy(g)) break;
@@ -2770,6 +2821,7 @@ export class Simulation {
   }
 
   private toIdle(g: Guest): void {
+    g.ahead = -1;
     const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
     if (b) {
       if (g.slot >= 0 && b.slots[g.slot] === g.id) b.slots[g.slot] = 0;
@@ -2852,15 +2904,31 @@ export class Simulation {
       this.toIdle(g);
       return this.wander(g);
     }
-    const opts = world.neighbors(g.cell).filter((n) => world.cells[n] === PATH);
-    if (!opts.length) return this.toIdle(g);
-    const forward = opts.filter((o) => o !== g.prevCell);
+    // The step picked a step early (if it's still a path next to here), else a fresh pick.
+    const ahead = g.ahead ?? -1;
+    g.ahead = -1;
+    const ok = ahead >= 0 && world.cells[ahead] === PATH && world.neighbors(g.cell).includes(ahead);
+    const step = ok ? ahead : this.steerChoice(g, g.cell, g.prevCell);
+    if (step < 0) return this.toIdle(g);
+    g.route = [step];
+  }
+
+  /**
+   * The way by eye from `from` (having come from `prev`): mostly the neighbour that points at the target, now and
+   * then another one; a way just walked counts as worse. -1 if there is no path on.
+   */
+  private steerChoice(g: Guest, from: number, prev: number): number {
+    const world = this.world;
+    const b = g.target !== null ? world.buildings.get(g.target) : undefined;
+    if (!b) return -1;
+    const opts = world.neighbors(from).filter((n) => world.cells[n] === PATH);
+    if (!opts.length) return -1;
+    const forward = opts.filter((o) => o !== prev);
     const pool = forward.length ? forward : opts;
     const c = this.center(b);
     const d = (n: number) => ((n % GRID_SIZE) + 0.5 - c.x) ** 2 + (Math.floor(n / GRID_SIZE) + 0.5 - c.y) ** 2;
-    // Mostly the way that points at it; now and then another one, and a way just walked counts as worse.
     const score = (n: number) => d(n) * (g.trail.includes(n) ? 1.6 : 1);
-    g.route = [Math.random() < STEER_RANDOM ? pick(pool) : pool.reduce((a, n) => (score(n) < score(a) ? n : a))];
+    return Math.random() < STEER_RANDOM ? pick(pool) : pool.reduce((a, n) => (score(n) < score(a) ? n : a));
   }
 
   private decide(g: Guest): void {
@@ -3058,6 +3126,7 @@ export class Simulation {
     const route = findPath(this.world, g.next, (c) => goals.has(c));
     if (!route) return false;
     g.target = goals.get(route.length ? route[0] : g.next)!;
+    g.ahead = -1;
     g.state = 'walking';
     if (byEye && !g.map && route.length > SEE_WAY) {
       g.route = [];

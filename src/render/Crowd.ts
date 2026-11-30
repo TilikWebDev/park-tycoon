@@ -707,8 +707,9 @@ export class Crowd {
         route.push(seat);
       } else if (model.approach?.length) {
         // To the clear point level with the seat first, then in (bumper cars parked in rows).
+        // (At its own height: the floor of an arena, the top of a station platform.)
         const near = model.approach[g.slot % model.approach.length].getWorldPosition(this.near);
-        near.y = PATH_TOP;
+        near.y = Math.max(near.y, PATH_TOP);
         route.push(walkEnd, near, seat);
       } else route.push(walkEnd, seat);
     } else if (model.walk?.length) {

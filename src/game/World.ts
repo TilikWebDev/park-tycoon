@@ -37,6 +37,7 @@ import {
   type IncomeKind,
   type MonthReport,
 } from './economy';
+import { AWARD_KINDS, type Award } from './awards';
 import { CAMPAIGN_KINDS, CAMPAIGN_WEEK_COST, campaignAllowed, DAYS_PER_WEEK, MAX_WEEKS, type Campaign, type CampaignKind } from './marketing';
 
 export const EMPTY = 0;
@@ -157,6 +158,8 @@ export interface SaveData {
   pe?: 0 | 1;
   /** v12: running marketing campaigns. */
   mk?: Campaign[];
+  /** v12: park awards held (missing: none). */
+  aw?: Award[];
   reports?: MonthReport[];
   /** Park rating and its history (one value per game day). */
   pr?: number;
@@ -261,6 +264,8 @@ export class World {
   entranceFee = 0;
   /** Running marketing campaigns (marketing.ts). */
   campaigns: Campaign[] = [];
+  /** Park awards held (awards.ts), judged by the simulation once a month. */
+  awards: Award[] = [];
   /** Game time since the park opened, seconds. */
   time = 0;
   /** Monthly reports, oldest first; the last one is the current month. */
@@ -1227,6 +1232,7 @@ export class World {
       fee: this.entranceFee,
       pe: this.payEntry ? 1 : 0,
       mk: this.campaigns,
+      aw: this.awards,
       reports: this.reports,
       pr: this.parkRating,
       rh: this.ratingHistory,
@@ -1260,6 +1266,7 @@ export class World {
     this.payEntry = data.pe !== undefined ? data.pe === 1 : this.entranceFee > 0;
     if (!this.payEntry) this.entranceFee = 0;
     this.campaigns = (data.mk ?? []).filter((c) => CAMPAIGN_KINDS.includes(c.k) && c.days > 0 && campaignAllowed(c.k, this.payEntry));
+    this.awards = (data.aw ?? []).filter((a) => AWARD_KINDS.includes(a.k) && a.months > 0);
     this.time = data.t ?? 0;
     this.reports = data.reports?.length ? data.reports : [emptyReport(this.month)];
     this.parkRating = data.pr ?? 0;

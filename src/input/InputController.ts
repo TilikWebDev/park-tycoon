@@ -6,6 +6,9 @@ import { t } from '../i18n';
 import type { Ghost, ParkView } from '../render/ParkView';
 import { PATH_TOOLS, type Ui } from '../ui/Ui';
 
+/** A second press on the same building within this long (ms) demolishes it (the first one asks). */
+const DEMOLISH_CONFIRM_MS = 3000;
+
 /** Over a building, a tap opens a guest only if one is this close to the finger (px); elsewhere the usual slack. */
 const GUEST_OVER_BUILDING = 9;
 
@@ -569,9 +572,35 @@ export class InputController {
           this.noMoneyShown = true;
           this.ui.toast(t('err.noMoney'));
         }
-      } else this.world.bulldoze(cx, cy);
+      } else {
+        // RCT: paths and what stands on them go at once; a ride or a shop only on purpose — pressed (not swept over
+        // by a drag) and confirmed with a second press (v0.54.6: a drag across the park took buildings with it).
+        const b = this.world.buildingAt(cx, cy);
+        if (b) {
+          if (this.lastPaint === null) this.confirmDemolish(b);
+          continue;
+        }
+        this.world.bulldoze(cx, cy);
+      }
     }
     this.lastPaint = cell;
+  }
+
+  /** Building the demolish tool was pressed on once, and until when a second press demolishes it. */
+  private demolishArmed: { id: number; until: number } | null = null;
+
+  /** First press on a building: asks (with the refund); a second press on it within DEMOLISH_CONFIRM_MS demolishes. */
+  private confirmDemolish(b: Building) {
+    const now = performance.now();
+    if (this.demolishArmed?.id === b.id && now < this.demolishArmed.until) {
+      this.demolishArmed = null;
+      this.world.bulldoze(b.x, b.y);
+      this.ui.toast(`🧨 ${t('demolish.done').replace('{b}', t(`b.${b.def.id}`))}`);
+      return;
+    }
+    this.demolishArmed = { id: b.id, until: now + DEMOLISH_CONFIRM_MS };
+    const refund = Math.floor(b.def.cost * REFUND_RATE);
+    this.ui.toast(`🧨 ${t('demolish.confirm').replace('{b}', t(`b.${b.def.id}`)).replace('{c}', this.ui.price(refund))}`);
   }
 
   private tap(x: number, y: number) {

@@ -36,6 +36,7 @@ import type { Fullscreen } from '../platform/Platform';
 import { BUBBLE_MODES, needsQueue, STAFF_KINDS, ZONE_COLORS, type Building, type PathSurface, type StaffKind, type World } from '../game/World';
 import { language, t } from '../i18n';
 import { INSPECT_INTERVALS, needsInspection } from '../game/maintenance';
+import { AWARD_GOOD, AWARD_ICON, AWARD_MONTHS } from '../game/awards';
 import { CAMPAIGN_KINDS, CAMPAIGN_WEEK_COST, campaignAllowed, campaignTarget, DAYS_PER_WEEK, MAX_WEEKS, type CampaignKind } from '../game/marketing';
 import { RATING_MAX, RATING_PART_MIN, RATING_PARTS } from '../game/parkRating';
 import { VALUE_PARTS } from '../game/parkValue';
@@ -1174,7 +1175,10 @@ export class Ui {
       row.append(el('span', '', t(`value.${k}`)), v);
       wparts.append(row);
     }
-    f.append(head, big, graph, parts, visit, worth, wgraph, wparts);
+    // Awards held (RCT2): each good one draws a quarter more visitors, each bad one a quarter fewer.
+    const awards = el('div', 'fin-block park-awards');
+    this.parkCells.set('awards', awards);
+    f.append(head, big, graph, parts, visit, awards, worth, wgraph, wparts);
     wrapBody(f);
     return f;
   }
@@ -1198,6 +1202,21 @@ export class Ui {
       bar.className = ok < 0.4 ? 'lvl-extreme' : ok < 0.75 ? 'lvl-high' : 'lvl-low';
     }
     this.parkCells.get('visit')!.textContent = `${Math.round(this.sim.visitChance() * 100)}%`;
+    const aw = this.parkCells.get('awards')!;
+    const key = JSON.stringify(this.world.awards);
+    if (aw.dataset.key !== key) {
+      aw.dataset.key = key;
+      aw.innerHTML = '';
+      aw.append(el('div', 'fin-sub', `🏆 ${t('awards.title')}`));
+      if (!this.world.awards.length) aw.append(el('div', 'fin-hint', t('awards.none').replace('{n}', String(AWARD_MONTHS))));
+      for (const a of this.world.awards) {
+        const row = el('div', `fin-row award ${AWARD_GOOD[a.k] ? 'good' : 'bad'}`);
+        const name = el('span', '');
+        name.append(el('span', '', `${AWARD_ICON[a.k]} ${t(`award.${a.k}`)}`), el('small', '', t(AWARD_GOOD[a.k] ? 'awards.more' : 'awards.fewer')));
+        row.append(name, el('b', '', t('awards.left').replace('{n}', String(a.months))));
+        aw.append(row);
+      }
+    }
     const vp = this.sim.valueParts;
     this.parkCells.get('worth')!.textContent = vp ? this.price(vp.total) : '—';
     this.parkCells.get('worthGraph')!.innerHTML = valueGraph(this.world.valueHistory);
@@ -1827,7 +1846,7 @@ export class Ui {
     this.selected.append(text, turn, ok, cancel);
   }
 
-  private price(n: number): string {
+  price(n: number): string {
     return `${this.fmt.format(n)} $`;
   }
 
@@ -1882,6 +1901,10 @@ export class Ui {
     this.guests.textContent = this.fmt.format(this.sim.guests.length);
     this.mood.textContent = this.sim.guests.length ? `${Math.round(this.sim.averageHappiness())}%` : '—';
     this.refreshAffordability();
+    // A new award: announced (good ones with a trophy, bad ones as a warning).
+    for (let k = this.sim.awardEvents.shift(); k; k = this.sim.awardEvents.shift()) {
+      this.toast(`${AWARD_GOOD[k] ? '🏆' : '⚠️'} ${t(AWARD_GOOD[k] ? 'awards.got' : 'awards.gotBad').replace('{a}', t(`award.${k}`))}`);
+    }
 
     const hasRide = [...this.world.buildings.values()].some((b) => b.def.category === 'ride');
     // Notifications: a list at the bottom right, one card per problem. Guest complaints are reported the tycoon way —

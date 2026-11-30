@@ -2480,3 +2480,10 @@ body {
   color: var(--green-dark, var(--text));
   white-space: nowrap;
 }
+
+/* Park awards in the park window (v0.54.6): good ones in green, bad ones in red. */
+.park-awards .award.good b { color: var(--green-dark); }
+.park-awards .award.bad b { color: var(--red-dark, #b6443a); }
+.park-awards .award > span { display: flex; flex-direction: column; gap: 1px; }
+.park-awards .award small { font-size: 11px; font-weight: 650; color: var(--muted); }
+.park-awards .award b { white-space: nowrap; }
