@@ -428,17 +428,23 @@ const builders: Record<string, Builder> = {
     const seats: THREE.Object3D[] = [];
     const horseColors = [WHITE, 0xc98a5a, 0xf2c6d8, 0xd9a05b, WHITE, 0xb9d6f2];
     const manes = [0xffc93c, 0x7a4a2a, 0xd2456a, 0x7a4a2a, 0x4aa8e8, 0xffffff];
-    for (let i = 0; i < 6; i++) {
-      const a = (i / 6) * Math.PI * 2;
+    // def.capacity horses: the first half on the outer ring, the rest on an inner one, between them.
+    const outer = Math.ceil(def.capacity / 2);
+    for (let i = 0; i < def.capacity; i++) {
+      const inner = i >= outer;
+      const k = inner ? i - outer : i;
+      const n = inner ? def.capacity - outer : outer;
+      const a = ((k + (inner ? 0.5 : 0)) / n) * Math.PI * 2;
+      const r = inner ? 0.37 : 0.67;
       const h = new THREE.Group();
-      h.position.set(Math.cos(a) * 0.62, 0.09, Math.sin(a) * 0.62);
+      h.position.set(Math.cos(a) * r, 0.09, Math.sin(a) * r);
       h.rotation.y = -a; // +z along the direction of travel
       spin.add(h);
       capsule(h, 0.022, 1.18, GOLD, 0, 0, 0);
       const body = new THREE.Group();
       body.position.y = 0.3;
       h.add(body);
-      const c = horseColors[i];
+      const c = horseColors[i % horseColors.length];
       // Chubby toy horse: capsule body, rounded head on a short neck, little legs, mane, tail and a red saddle.
       const torso = capsule(body, 0.065, 0.27, c, 0, -0.065, 0);
       torso.rotation.x = Math.PI / 2;
@@ -448,8 +454,8 @@ const builders: Record<string, Builder> = {
       head.rotation.x = 0.35;
       ball(body, 0.012, 0x3a2a22, 0.035, 0.155, 0.19);
       ball(body, 0.012, 0x3a2a22, -0.035, 0.155, 0.19);
-      rbox(body, 0.035, 0.1, 0.06, manes[i], 0, 0.1, 0.08, 0.015);
-      ball(body, 0.04, manes[i], 0, 0.02, -0.15);
+      rbox(body, 0.035, 0.1, 0.06, manes[i % manes.length], 0, 0.1, 0.08, 0.015);
+      ball(body, 0.04, manes[i % manes.length], 0, 0.02, -0.15);
       rbox(body, 0.11, 0.035, 0.11, 0xd94040, 0, 0.05, -0.01, 0.015);
       for (const [lx, lz] of [[0.035, 0.08], [-0.035, 0.08], [0.035, -0.08], [-0.035, -0.08]]) capsule(body, 0.018, 0.13, c, lx, -0.16, lz);
       horses.push(body);
@@ -638,16 +644,19 @@ const builders: Record<string, Builder> = {
     }
     const cars: THREE.Group[] = [];
     const seats: THREE.Object3D[] = [];
-    for (let i = 0; i < def.capacity; i++) {
+    // Cars of def.cabinSeats riders side by side (two: a wider car).
+    const per = def.cabinSeats;
+    const carW = per > 1 ? 0.27 : 0.21;
+    for (let i = 0; i < Math.ceil(def.capacity / per); i++) {
       const car = new THREE.Group();
       const c = i === 0 ? GOLD : PALETTE[(i + 1) % PALETTE.length];
-      rbox(car, 0.21, 0.08, 0.25, c, 0, -0.01, 0, 0.035);
-      rbox(car, 0.21, 0.11, 0.05, c, 0, 0.04, 0.1, 0.022);
-      rbox(car, 0.19, 0.12, 0.04, 0x4a3a5a, 0, 0.04, -0.105, 0.018);
+      rbox(car, carW, 0.08, 0.25, c, 0, -0.01, 0, 0.035);
+      rbox(car, carW, 0.11, 0.05, c, 0, 0.04, 0.1, 0.022);
+      rbox(car, carW - 0.02, 0.12, 0.04, 0x4a3a5a, 0, 0.04, -0.105, 0.018);
       if (i === 0) ball(car, 0.03, glow(0xfff2b0), 0, 0.06, 0.13);
       g.add(car);
       cars.push(car);
-      seats.push(anchor(car, 0, 0.09, 0));
+      for (let s = 0; s < per; s++) seats.push(anchor(car, per > 1 ? (s ? 0.062 : -0.062) : 0, 0.09, 0));
     }
     const p = new THREE.Vector3();
     const place = (along: number) => {
@@ -722,20 +731,23 @@ const builders: Record<string, Builder> = {
     const cars: THREE.Group[] = [];
     const seats: THREE.Object3D[] = [];
     const parking: THREE.Vector3[] = [];
-    for (let i = 0; i < 6; i++) {
+    const perSide = Math.ceil(def.capacity / 2);
+    for (let i = 0; i < def.capacity; i++) {
       const car = new THREE.Group();
       const rubber = add(car, new THREE.Mesh(new THREE.TorusGeometry(0.15, 0.04, 10, 24), mat(0x2b2f3a)));
       rubber.rotation.x = Math.PI / 2;
       rubber.position.y = 0.05;
-      rbox(car, 0.2, 0.1, 0.27, PALETTE[i], 0, 0.02, 0, 0.045);
+      rbox(car, 0.2, 0.1, 0.27, PALETTE[i % PALETTE.length], 0, 0.02, 0, 0.045);
       rbox(car, 0.18, 0.09, 0.045, 0x3a3a4a, 0, 0.11, -0.095, 0.02);
       capsule(car, 0.01, 0.95, 0x9aa0aa, 0, 0.11, -0.12);
       ball(car, 0.025, glow(0xffe680), 0, 1.06, -0.12);
       g.add(car);
       cars.push(car);
       seats.push(anchor(car, 0, 0.11, 0.01));
-      const side = i < 3 ? 0.42 : W - 0.42;
-      parking.push(v(side, 0.07, H * (0.3 + (i % 3) * 0.2)));
+      // Parked in two rows along the side walls between sessions.
+      const side = i < perSide ? 0.42 : W - 0.42;
+      const k = i % perSide;
+      parking.push(v(side, 0.07, H * (0.2 + (perSide > 1 ? (k / (perSide - 1)) * 0.6 : 0.3))));
     }
     const prev = cars.map(() => new THREE.Vector3());
     const place = (p: number | null) => {
@@ -1834,6 +1846,7 @@ const teacups: Builder = (g, def) => {
   const seats: THREE.Object3D[] = [];
   const doors: { door: THREE.Group; sign: number; open: number }[] = [];
   let lastT = 0;
+  const perCup = Math.max(1, Math.round(def.capacity / 4));
   for (let i = 0; i < 4; i++) {
     const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
     // Saucer on the platform, the cup spins on it.
@@ -1896,8 +1909,11 @@ const teacups: Builder = (g, def) => {
     ear.rotation.z = -Math.PI * 0.65;
     // A little table in the middle of the cup, riders on both sides facing it.
     capsule(cup, 0.03, 0.14, GOLD, 0, 0.05, 0);
-    seats.push(anchor(cup, 0, 0.09, -0.11, 0));
-    seats.push(anchor(cup, 0, 0.09, 0.11, Math.PI));
+    // def.capacity / 4 riders round the table, facing it.
+    for (let k = 0; k < perCup; k++) {
+      const th = Math.PI + (k / perCup) * Math.PI * 2;
+      seats.push(anchor(cup, Math.sin(th) * 0.115, 0.09, Math.cos(th) * 0.115, th + Math.PI));
+    }
     cups.push(cup);
   }
   return {
@@ -1912,7 +1928,7 @@ const teacups: Builder = (g, def) => {
       const dt = Math.min(0.1, Math.max(0, t - lastT));
       lastT = t;
       doors.forEach((d, i) => {
-        const want = p === null && (boarding.has(i * 2) || boarding.has(i * 2 + 1));
+        const want = p === null && Array.from({ length: perCup }, (_, k) => i * perCup + k).some((s) => boarding.has(s));
         d.open = want ? Math.min(1, d.open + dt * DOOR_SPEED) : Math.max(0, d.open - dt * DOOR_SPEED);
         d.door.rotation.y = d.sign * DOOR_OPEN * d.open * d.open * (3 - 2 * d.open);
       });
@@ -2316,8 +2332,8 @@ const dropTower: Builder = (g, def) => {
     ball(ringG, 0.022, glow(i % 2 ? 0xffe680 : 0x7ff0d8, (i % 2) as 0 | 1), Math.cos(a) * 0.255, 0.1, Math.sin(a) * 0.255);
   }
   const seats: THREE.Object3D[] = [];
-  for (let i = 0; i < DROP.seats; i++) {
-    const a = (i / DROP.seats) * Math.PI * 2;
+  for (let i = 0; i < def.capacity; i++) {
+    const a = (i / def.capacity) * Math.PI * 2;
     const s = new THREE.Object3D();
     s.position.set(Math.cos(a) * DROP.seatR, 0, Math.sin(a) * DROP.seatR);
     s.rotation.y = Math.atan2(Math.cos(a), Math.sin(a)); // local +z points out, away from the mast

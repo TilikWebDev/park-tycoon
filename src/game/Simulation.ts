@@ -259,11 +259,13 @@ export function walkInTime(def: BuildingDef): number {
  * like in tycoon games, instead of rushing to the next ride every half minute.
  */
 // Slowed down with the walking pace (×0.75 when guests started to stroll instead of run, 2026-11-29).
-const NEED_RATE: Record<Need, number> = { fun: 0.42, hunger: 0.34, thirst: 0.38, bladder: 0.38, rest: 0.34 };
+// v0.54: hunger, thirst and the toilet ×0.6 — they came back every ~2.5 minutes, so a guest spent the visit in stall
+// and toilet lines (38 % of the time queuing) and rode 1.1 times; RCT guests eat and drink a couple of times a visit.
+const NEED_RATE: Record<Need, number> = { fun: 0.42, hunger: 0.2, thirst: 0.23, bladder: 0.23, rest: 0.34 };
 /** Happiness lost per second for each need at 90 or more. */
 const NEED_URGENT_ANNOYANCE = 0.7;
 /** From this value a guest goes looking for a building that satisfies the need. */
-const NEED_THRESHOLD: Record<Need, number> = { fun: 35, hunger: 55, thirst: 55, bladder: 65, rest: 60 };
+const NEED_THRESHOLD: Record<Need, number> = { fun: 25, hunger: 55, thirst: 55, bladder: 65, rest: 60 };
 /** Where a bench stands in its path cell (x offset from the cell center) and its seat top height; for drawing. */
 export const BENCH_OFFSET = -0.36;
 export const BENCH_SEAT_Y = 0.19;
@@ -289,7 +291,8 @@ const MAX_STAY = 500;
 const GUESTS_BASE = 35;
 // 2.5 (was 3): with 3 more guests came than the rides could take, lines were full and boredom turned guests sad
 // (balance audit: "line full" was the most common complaint of the sad leavers).
-const GUESTS_PER_SEAT = 2.5;
+// v0.54: 2.5 → 1.8 — rides got bigger (carousel 12, coaster 16…), the park would draw far more guests on that alone.
+const GUESTS_PER_SEAT = 1.8;
 const GUESTS_PER_SHOP = 4;
 const SPAWN_PER_RIDE = 4;
 const SPAWN_MIN = 0.4;
@@ -378,6 +381,16 @@ const MAP_PASS_CHANCE = 0.35;
  * of the level that would send them looking for it (a hungry guest doesn't walk past a burger stall).
  */
 const PASS_EARLY = 20;
+/** How much a ride satisfies "fun": RIDE_FUN_BASE + RIDE_FUN_PER_EXCITEMENT × excitement (carousel ≈ 17, coaster ≈ 36). */
+const RIDE_FUN_BASE = 8;
+const RIDE_FUN_PER_EXCITEMENT = 3;
+/**
+ * Walking past a ride's line (RCT): a guest who would like it (to their taste, not just ridden, can pay, fun at
+ * least RIDE_PASS_FUN) joins with RIDE_PASS_CHANCE if the line isn't more than RIDE_PASS_LINE full.
+ */
+const RIDE_PASS_FUN = 8;
+const RIDE_PASS_CHANCE = 0.55;
+const RIDE_PASS_LINE = 0.7;
 /**
  * Rain: guests out on the paths without an umbrella lose RAIN_ANNOYANCE happiness a second. They buy an umbrella at
  * a stall they can see within UMBRELLA_SIGHT cells (UMBRELLA_WANT chance per look-around in the rain, a little on
@@ -394,8 +407,14 @@ const SOUVENIR_HOME = 0.6;
 const SOUVENIR_GRACE = 60;
 const SOUVENIR_IMPULSE_MOOD = 50;
 const RAIN_ANNOYANCE = 0.2;
-const UMBRELLA_SIGHT = 10;
+const UMBRELLA_SIGHT = 14;
 const UMBRELLA_WANT = 0.6;
+/** A wet guest walking somewhere thinks of an umbrella stall about every RAIN_RETHINK seconds. */
+const RAIN_RETHINK = 3;
+/** Chance that a wet guest who sees no umbrella stall says so, per RAIN_RETHINK look-around. */
+const WET_SAY = 0.25;
+/** A guest with less cash than this doesn't think of buying an umbrella (and doesn't complain about it). */
+const UMBRELLA_MIN_CASH = 6;
 const UMBRELLA_CLOUDY = 0.02;
 const UMBRELLA_COLORS = [0x4a7fd6, 0xe84a5f, 0xffc93c, 0x6cc860, 0xa77bd6, 0x2b2b2b];
 /** ATM: guests with less cash than LOW_CASH go to withdraw (at most ATM_VISITS times a visit), getting CASH coins. */
@@ -406,6 +425,12 @@ const CASH: [number, number] = [20, 45];
 const DARK_ANNOYANCE = 0.2;
 /** Happiness lost per second per point of dirt around a guest (litter, vomit). */
 const DIRT_ANNOYANCE = 0.12;
+/**
+ * Dirt around a guest (own cell + half of the neighbours', World.dirtAt) from which they mind it. v0.54.2: was 2 and a
+ * full bin counted as 2 — a guest passing any full bin complained "dirty" with bins all around (full bins were 2/3 of
+ * what guests saw as dirt). RCT: 3 pieces of litter or vomit over the last tiles walked.
+ */
+const DIRT_MIN = 3;
 
 /** A worker the player hired; walks the paths on their own. */
 /** The people in the park as saved (inside SaveData `sim`). */
@@ -1558,10 +1583,20 @@ export class Simulation {
 
   /** Things the guest carries: a balloon cheers up and may slip away; being lost spoils the mood. */
   private carry(g: Guest, dt: number): void {
-    if (this.world.raining && !g.umbrella && g.state !== 'sitting') {
+    // Inside a ride or a shop the guest is under a roof (and busy having fun); on a bench they don't mind.
+    if (this.world.raining && !g.umbrella && g.state !== 'sitting' && g.state !== 'inside') {
       g.happiness -= RAIN_ANNOYANCE * dt;
       this.lastWet = this.time;
-      if (Math.random() < 0.06 * dt) this.emote(g, 'wet');
+      // On the way somewhere when it starts to rain: turn off to an umbrella stall in sight (now and then, not every
+      // tick — finding a way costs). Without this only guests who happened to be choosing what to do looked for one.
+      const stall = g.target === null ? undefined : this.world.buildings.get(g.target);
+      const free = g.state === 'walking' || g.state === 'idle';
+      if (free && stall?.def.item !== 'umbrella' && Math.random() < dt / RAIN_RETHINK && !this.goForUmbrella(g)) {
+        // "I'm soaking wet!" only from a guest out on the path who wants an umbrella and can't get one: no stall in
+        // sight, or every one in sight has a full line. v0.54.2: every wet guest said it — in lines, on rides, on the
+        // way to a stall — so the notice stayed up through the whole rain however many stalls the park had.
+        if (g.money >= UMBRELLA_MIN_CASH && Math.random() < WET_SAY) this.emote(g, 'wet');
+      }
     }
     if (g.lost > 0) {
       g.lost = Math.max(0, g.lost - dt);
@@ -1645,6 +1680,28 @@ export class Simulation {
     return false;
   }
 
+  /**
+   * Wet in the rain: the nearest umbrella stall the guest can see (within UMBRELLA_SIGHT; with a map, any), even
+   * with something else in mind — the rain spoils everything else (v0.54.1: the stall was looked for only when the
+   * guest wanted nothing else, and with rides wanted all the time 87 % of guests stayed wet).
+   */
+  private goForUmbrella(g: Guest): boolean {
+    const stalls = this.umbrellaStallsInSight(g).filter((b) => g.money >= b.price + 1 && b.queue.length < this.queuePlaces(b));
+    return stalls.length > 0 && this.goToAny(g, stalls, true);
+  }
+
+  /** Umbrella stalls the guest can see (within UMBRELLA_SIGHT; with a map, all of them). */
+  private umbrellaStallsInSight(g: Guest): Building[] {
+    this.position(g, this.gpos);
+    return [...this.world.buildings.values()].filter((b) => {
+      if (b.def.item !== 'umbrella') return false;
+      if (g.map) return true;
+      const c = this.center(b);
+      return (c.x - this.gpos.x) ** 2 + (c.y - this.gpos.y) ** 2 <= UMBRELLA_SIGHT * UMBRELLA_SIGHT;
+    });
+  }
+
+
   /** A guest without a map sees an info kiosk and goes to buy one (see MAP_NEW_AGE …); false if not now. */
   private wantMap(g: Guest): boolean {
     const fresh = g.age < MAP_NEW_AGE;
@@ -1659,7 +1716,7 @@ export class Simulation {
     return kiosks.length > 0 && this.goToAny(g, kiosks);
   }
 
-  /** Path cell → shops whose way in is on it (for buying on the way); rebuilt when the park changes. */
+  /** Path cell → shops and rides whose way in is on it (for buying / riding on the way); rebuilt when the park changes. */
   private readonly doors = new Map<number, Building[]>();
   private doorsVersion = -1;
 
@@ -1668,7 +1725,7 @@ export class Simulation {
       this.doorsVersion = this.world.version;
       this.doors.clear();
       for (const b of this.world.buildings.values()) {
-        if (b.def.category !== 'shop' && b.def.category !== 'facility') continue;
+        if (b.def.category === 'decor') continue;
         for (const c of this.world.accessCells(b)) {
           const list = this.doors.get(c);
           if (list) list.push(b);
@@ -1690,8 +1747,21 @@ export class Simulation {
     for (const b of shops) {
       if (b.id === g.target || b.id === g.lastVisited || g.money < b.price + 1) continue;
       if (b.queue.length >= this.queuePlaces(b)) continue;
+      if (b.def.category === 'ride') {
+        // A ride on the way: in if it suits the guest (and the kids in their group) and the line isn't long.
+        const kids = g.group === g.id ? this.guests.filter((o) => o.group === g.id && o.kid) : [];
+        const suits = this.suits(g, b) && kids.every((k) => this.suits(k, b));
+        // Not when something else is pressing (the toilet, food): that comes first.
+        const need = this.urgentNeed(g);
+        if (!suits || (need && need !== 'fun') || g.needs.fun < RIDE_PASS_FUN || b.queue.length > this.queuePlaces(b) * RIDE_PASS_LINE || Math.random() >= RIDE_PASS_CHANCE) continue;
+        this.toIdle(g);
+        if (this.goToAny(g, [b])) return true;
+        continue;
+      }
       const wants =
         (b.def.item === 'map' && !g.map && Math.random() < MAP_PASS_CHANCE) ||
+        // Passing an umbrella stall in the rain without one: always.
+        (b.def.item === 'umbrella' && !g.umbrella && this.world.raining) ||
         NEEDS.some((n) => (b.def.satisfies[n] ?? 0) > 0 && g.needs[n] >= NEED_THRESHOLD[n] - PASS_EARLY);
       if (!wants) continue;
       this.toIdle(g);
@@ -1716,10 +1786,14 @@ export class Simulation {
   /** Trash in hand goes into a nearby bin or onto the path; dirt around the guest spoils the mood. */
   private trashAndDirt(g: Guest, dt: number): void {
     const w = this.world;
-    if (!Number.isNaN(g.trash) && g.next === g.cell) {
-      g.trash -= dt;
-      if (g.trash <= 0) {
-        const bin = w.binNear(g.cell);
+    if (!Number.isNaN(g.trash)) {
+      // Eaten on the way (walking or standing). The wrapper is then carried to a bin for up to BIN_SEARCH seconds —
+      // except in a line, where there is no bin: it is held until the guest is out (v0.54.1: the clock used to run
+      // only while standing, i.e. mostly in lines, and the wrappers ended up there — "dirty" with bins all around).
+      const inLine = g.state === 'queuing' || g.state === 'unqueuing';
+      g.trash = inLine ? Math.max(0, g.trash - dt) : g.trash - dt;
+      if (g.trash <= 0 && !inLine) {
+        const bin = w.binNear(g.next === g.cell ? g.cell : g.progress < 0.5 ? g.cell : g.next);
         if (bin >= 0) {
           w.throwInBin(bin);
           g.trash = NaN;
@@ -1741,9 +1815,10 @@ export class Simulation {
       this.lastVandalized = this.time;
       if (Math.random() < 0.05 * dt) this.emote(g, 'vandalism');
     }
+    // RCT: a guest is put off by 3+ pieces of litter (or vomit) on the last few tiles walked, not by one wrapper.
     let dirt = w.dirtAt(g.cell);
     for (const n of w.neighbors(g.cell)) dirt += w.dirtAt(n) / 2;
-    if (dirt >= 2) {
+    if (dirt >= DIRT_MIN) {
       g.happiness -= DIRT_ANNOYANCE * dirt * dt;
       this.lastDirty = this.time;
       if (Math.random() < 0.08 * dt) this.emote(g, 'dirty');
@@ -2448,7 +2523,9 @@ export class Simulation {
     const r = rideRatings(this.world, b);
     if (r) {
       // The more exciting the ride, the more fun; intense rides above taste scare, nausea builds up.
-      g.needs.fun = Math.max(0, g.needs.fun - Math.min(95, 25 + r.excitement * 10));
+      // A ride is fun for a while, not for the whole visit: guests go on another soon (RCT guests spend their visit
+      // riding). v0.54: was 25 + 10 × excitement — a guest rode 1.1 times a visit and the rides stood half empty.
+      g.needs.fun = Math.max(0, g.needs.fun - Math.min(95, RIDE_FUN_BASE + r.excitement * RIDE_FUN_PER_EXCITEMENT));
       let joy = RIDE_JOY_BASE + r.excitement * RIDE_JOY_PER_EXCITEMENT;
       if (r.intensity > g.thrill + 1) joy -= 6;
       g.happiness = Math.min(100, g.happiness + joy);
@@ -2633,6 +2710,8 @@ export class Simulation {
     }
     if (g.cooldown <= 0) {
       if (g.money < LOW_CASH && this.goToAtm(g)) return;
+      // Wet in the rain: an umbrella before anything else, if there is a stall they can see (or know of, with a map).
+      if (this.world.raining && !g.umbrella && this.goForUmbrella(g)) return;
       // A map first (RCT: guests pick one up at a kiosk by the gate), before heading off anywhere.
       if (!g.map && this.wantMap(g)) return;
       // Feeling sick: to first aid before anything else (if the guest knows one).

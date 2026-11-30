@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "typecheck": "tsc",
     "balance": "node scripts/balance.mjs",
-    "audit": "node scripts/audit.mjs"
+    "audit": "node scripts/audit.mjs",
+    "visit": "node scripts/visit.mjs"
   },
   "devDependencies": {
     "@types/three": "^0.187.0",

@@ -509,9 +509,12 @@ export class World {
     this.dirtVersion++;
   }
 
-  /** Dirt on a cell: litter pieces + vomit (counts as 3) + an overflowing bin (counts as 2). */
+  /**
+   * Dirt guests see on a cell: litter pieces + vomit (counts as 2). A full bin is not dirt by itself (as in RCT): it
+   * just takes no more wrappers, so guests carry them on and drop them on the path if no other bin turns up.
+   */
   dirtAt(i: number): number {
-    return this.litter[i] + this.vomit[i] * 3 + (this.bins[i] && this.binFill[i] >= BIN_CAPACITY ? 2 : 0);
+    return this.litter[i] + this.vomit[i] * 2;
   }
 
   /** Something for a cleaner here: litter, vomit, or a bin more than half full. */
