@@ -37,6 +37,7 @@ import {
   type IncomeKind,
   type MonthReport,
 } from './economy';
+import { CAMPAIGN_KINDS, CAMPAIGN_WEEK_COST, campaignAllowed, DAYS_PER_WEEK, MAX_WEEKS, type Campaign, type CampaignKind } from './marketing';
 
 export const EMPTY = 0;
 export const PATH = 1;
@@ -150,6 +151,10 @@ export interface SaveData {
   t?: number;
   loan?: number;
   fee?: number;
+  /** v12: the park charges for entry (1) or for rides (0, or missing in older saves: decided by `fee`). */
+  pe?: 0 | 1;
+  /** v12: running marketing campaigns. */
+  mk?: Campaign[];
   reports?: MonthReport[];
   /** Park rating and its history (one value per game day). */
   pr?: number;
@@ -245,8 +250,15 @@ export class World {
   money = START_MONEY;
   /** Bank loan; interest is charged monthly. */
   loan = START_LOAN;
-  /** Park entrance fee per guest. */
+  /**
+   * What the park charges for (RCT2: one or the other): false — rides (and stalls), entry is free; true — entry,
+   * rides are free (stalls still charge). Use `ticket` for what a guest pays at a building.
+   */
+  payEntry = false;
+  /** Park entrance fee per guest; only charged when `payEntry` (kept at 0 otherwise). */
   entranceFee = 0;
+  /** Running marketing campaigns (marketing.ts). */
+  campaigns: Campaign[] = [];
   /** Game time since the park opened, seconds. */
   time = 0;
   /** Monthly reports, oldest first; the last one is the current month. */
@@ -418,6 +430,30 @@ export class World {
     this.report.expense[kind] = (this.report.expense[kind] ?? 0) + amount;
   }
 
+  /** What a guest pays at this building now: rides are free when the park charges for entry. */
+  ticket(b: Building): number {
+    return this.payEntry && b.def.category === 'ride' ? 0 : b.price;
+  }
+
+  /** Switches what the park charges for (RCT2: entry or rides, not both). */
+  setPayEntry(on: boolean): void {
+    this.payEntry = on;
+    if (!on) this.entranceFee = 0;
+    // Vouchers that no longer apply stop (their weeks are not refunded, as in RCT when a campaign is cancelled).
+    this.campaigns = this.campaigns.filter((c) => campaignAllowed(c.k, on));
+  }
+
+  /** Starts a campaign, paying all its weeks up front; false if it can't run now or there's no money. */
+  startCampaign(k: CampaignKind, weeks: number, target?: { b?: number; d?: string }): boolean {
+    weeks = Math.max(1, Math.min(MAX_WEEKS, Math.round(weeks)));
+    if (!campaignAllowed(k, this.payEntry) || this.campaigns.some((c) => c.k === k)) return false;
+    const cost = CAMPAIGN_WEEK_COST[k] * weeks;
+    if (this.money < cost) return false;
+    this.spend('marketing', cost);
+    this.campaigns.push({ k, days: weeks * DAYS_PER_WEEK, ...(target?.b !== undefined ? { b: target.b } : {}), ...(target?.d ? { d: target.d } : {}) });
+    return true;
+  }
+
   /** Ticket or sale money from a building. */
   earn(amount: number, building: Building): void {
     building.revenue += amount;
@@ -451,6 +487,9 @@ export class World {
       if (cost) this.spend('research', Math.round(cost / DAYS_PER_MONTH));
       this.researched.push(...advance(this.research, 1 / DAYS_PER_MONTH));
       advanceWeather(this.weather, SEASON_RAIN[this.season]);
+      // Campaigns run out day by day; a ride or stall that is gone ends its campaign.
+      for (const c of this.campaigns) c.days--;
+      this.campaigns = this.campaigns.filter((c) => c.days > 0 && (c.b === undefined || this.buildings.has(c.b)));
     }
   }
 
@@ -1178,6 +1217,8 @@ export class World {
       hired: this.hired,
       loan: this.loan,
       fee: this.entranceFee,
+      pe: this.payEntry ? 1 : 0,
+      mk: this.campaigns,
       reports: this.reports,
       pr: this.parkRating,
       rh: this.ratingHistory,
@@ -1207,6 +1248,10 @@ export class World {
     // Old saves had no loan: don't put an unexpected debt on them.
     this.loan = data.loan ?? 0;
     this.entranceFee = data.fee ?? 0;
+    // v1–11 charged for both: a park that had an entrance fee becomes a pay-for-entry park (its rides turn free).
+    this.payEntry = data.pe !== undefined ? data.pe === 1 : this.entranceFee > 0;
+    if (!this.payEntry) this.entranceFee = 0;
+    this.campaigns = (data.mk ?? []).filter((c) => CAMPAIGN_KINDS.includes(c.k) && c.days > 0 && campaignAllowed(c.k, this.payEntry));
     this.time = data.t ?? 0;
     this.reports = data.reports?.length ? data.reports : [emptyReport(this.month)];
     this.parkRating = data.pr ?? 0;

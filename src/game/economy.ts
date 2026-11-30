@@ -1,12 +1,13 @@
 /**
  * Park economy, tycoon style: a calendar, monthly reports of income and expenses, running costs, wages,
- * a bank loan with monthly interest and a park entrance fee. All amounts are whole coins.
+ * a bank loan with monthly interest, and the park charges either for entry or for rides (RCT2). All amounts are whole
+ * coins.
  */
 
 export type IncomeKind = 'entry' | 'rides' | 'food';
-export type ExpenseKind = 'construction' | 'upkeep' | 'wages' | 'goods' | 'interest' | 'research';
+export type ExpenseKind = 'construction' | 'upkeep' | 'wages' | 'goods' | 'interest' | 'research' | 'marketing';
 export const INCOME_KINDS: IncomeKind[] = ['entry', 'rides', 'food'];
-export const EXPENSE_KINDS: ExpenseKind[] = ['construction', 'upkeep', 'wages', 'goods', 'research', 'interest'];
+export const EXPENSE_KINDS: ExpenseKind[] = ['construction', 'upkeep', 'wages', 'goods', 'research', 'marketing', 'interest'];
 
 /** Real seconds in one game month; running costs are charged every game day. */
 export const MONTH_SECONDS = 120;
@@ -27,14 +28,6 @@ export const INTEREST_RATE = 0.01;
 
 export const MAX_ENTRANCE_FEE = 50;
 export const MAX_PRICE = 50;
-/**
- * When the park charges for entry, guests expect rides and shops to be cheaper — the more so the higher the fee
- * (3 % per coin, at most 40 %): an entrance fee is a choice between ticket money at the gate and inside, not a free
- * extra (it was a flat 15 %, and the balance audit showed a fee of 10 doubling the profit).
- */
-export function feePriceExpectation(fee: number): number {
-  return fee > 0 ? Math.max(0.6, 1 - 0.03 * fee) : 1;
-}
 
 export interface MonthReport {
   /** Months since the park opened (0 = first month). */
@@ -47,7 +40,7 @@ export function emptyReport(month: number): MonthReport {
   return {
     month,
     income: { entry: 0, rides: 0, food: 0 },
-    expense: { construction: 0, upkeep: 0, wages: 0, goods: 0, interest: 0, research: 0 },
+    expense: { construction: 0, upkeep: 0, wages: 0, goods: 0, interest: 0, research: 0, marketing: 0 },
   };
 }
 
@@ -76,15 +69,11 @@ export function willPay(price: number, fair: number, roll: number): boolean {
 }
 
 /**
- * Visitors who come with this entrance fee, 0..1, for a park whose rides are worth `rideValue` (sum of their default
- * ticket prices): up to `comfortableFee` everyone, then fewer and fewer.
+ * Visitors who still come with this entrance fee, 0..1 (RCT2 `calculateGuestGenerationProbability`): a fee above
+ * what the rides are worth to guests (`valueForMoney`, Simulation.valueForMoney) — a quarter; above twice that — a
+ * sixteenth. Up to it, everyone (those who can afford it).
  */
-export function feeTolerance(fee: number, rideValue: number): number {
-  if (fee <= 0) return 1;
-  return Math.max(0, Math.min(1, 1.4 - fee / (5 + rideValue * 0.6)));
-}
-
-/** The highest entrance fee that keeps every visitor (the finance window tells the player). */
-export function comfortableFee(rideValue: number): number {
-  return Math.floor(0.4 * (5 + rideValue * 0.6));
+export function feeTolerance(fee: number, valueForMoney: number): number {
+  if (fee <= 0 || fee <= valueForMoney) return 1;
+  return fee / 2 > valueForMoney ? 1 / 16 : 1 / 4;
 }

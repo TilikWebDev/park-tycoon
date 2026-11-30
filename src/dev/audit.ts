@@ -95,7 +95,8 @@ export interface Scenario {
 
 export const SCENARIOS: Scenario[] = [
   { id: 'base', title: 'Обычный игрок', runs: 3, opts: {} },
-  { id: 'fee', title: 'Плата за вход 10', runs: 1, opts: { fee: 10 } },
+  { id: 'fee', title: 'Платный вход (аттракционы бесплатно)', runs: 2, opts: { payEntry: true } },
+  { id: 'ads', title: 'Без рекламы', runs: 1, opts: { ads: false } },
   { id: 'pricey', title: 'Цены ×1,5', runs: 1, opts: { priceFactor: 1.5 } },
   { id: 'cheap', title: 'Цены ×0,7', runs: 1, opts: { priceFactor: 0.7 } },
   { id: 'nostaff', title: 'Без персонала', runs: 1, opts: { noStaff: true } },
@@ -252,7 +253,11 @@ export function judge(sums: Summary[]): Verdict[] {
   if (lowLevel !== 'ok') v(lowLevel, 'Деньги', `Поздняя игра впритык: прибыль ${lp}/мес в последней трети`);
   else if (highLevel !== 'ok') v(highLevel, 'Деньги', `В поздней игре денег слишком много: +${lp}/мес, к концу ${round(base.endMoney)} — тратить не на что`);
   else v('ok', 'Деньги', `Поздняя игра: +${lp}/мес — есть на что копить, но не в избытке`);
-  if (base.endLoan > 0) v('warn', 'Деньги', `К концу (${base.months} мес.) не погашен кредит ${round(base.endLoan)}`);
+  // A loan taken late for a big ride is fine (RCT: the player's choice); not paying it back with money lying idle isn't.
+  // (The player pays back at the start of a month; the money is read at its end, with that month's profit in it.)
+  if (base.endLoan > 0 && base.endMoney > base.endLoan + 1500 + Math.max(0, base.lateProfit)) {
+    v('warn', 'Деньги', `К концу (${base.months} мес.) не погашен кредит ${round(base.endLoan)}, хотя на счету ${round(base.endMoney)}`);
+  } else if (base.endLoan > 0) v('ok', 'Деньги', `Кредит гасится: к концу осталось ${round(base.endLoan)} (на счету ${round(base.endMoney)})`);
 
   // ---- pace ----
   const cm = base.coasterMonth;
@@ -304,6 +309,14 @@ export function judge(sums: Summary[]): Verdict[] {
       if (gain > 15 && fewer < 10) v('warn', 'Плата за вход', `Почти без минусов: ${vs(s)} — гости слишком легко её платят`);
       else if (gain < -20) v('warn', 'Плата за вход', `Невыгодна: ${vs(s)}`);
       else v('ok', 'Плата за вход', `Компромисс: ${vs(s)}`);
+    } else if (id === 'ads') {
+      // The base player advertises once everything is built; this one doesn't.
+      const gain = pct(s.lateProfit, base.lateProfit);
+      const fewer = -pct(s.visitorsPm, base.visitorsPm);
+      if (fewer < 5) v('warn', 'Маркетинг', `Реклама почти не приводит гостей — без неё ${vs(s)}`);
+      else if (gain > 30) v('warn', 'Маркетинг', `Реклама разоряет — без неё ${vs(s)}`);
+      else if (gain < -30) v('warn', 'Маркетинг', `Реклама слишком выгодна — без неё ${vs(s)}`);
+      else v('ok', 'Маркетинг', `Реклама — трата с отдачей: без неё ${vs(s)}`);
     } else if (id === 'pricey') {
       if (s.lateProfit >= base.lateProfit) v('warn', 'Цены', `Завышенные (×1,5) выгоднее честных: ${vs(s)} — гости слишком терпимы к ценам`);
       else v('ok', 'Цены', `Завышать невыгодно (×1,5): ${vs(s)}, отказы ${round(s.refusalShare)} %`);

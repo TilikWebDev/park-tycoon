@@ -12,27 +12,33 @@ export interface WeatherState {
   days: number;
 }
 
-/** What comes after a spell: chances of each kind, and how many game days the next spell lasts. */
+/**
+ * RCT2 (OpenRCT2 `Weather.cpp`): the weather is rolled again every 1920 ticks (48 s) from the climate's table, and
+ * may stay the same. Here one period is WEATHER_PERIOD game days (12 days = 48 s), so a rain lasts 48 s, 96 s… — long
+ * enough to walk to an umbrella stall (v0.54.4; spells used to be 5–12 days, 20–48 s, and most guests were still on
+ * their way when it stopped). The table keeps rain at about a fifth of the time, sun about half.
+ */
+export const WEATHER_PERIOD = 12;
+/** What comes after a period: chances of each kind. */
 const NEXT: Record<Weather, [Weather, number][]> = {
-  sunny: [['sunny', 0.35], ['cloudy', 0.45], ['rain', 0.2]],
-  cloudy: [['sunny', 0.45], ['cloudy', 0.15], ['rain', 0.4]],
-  rain: [['sunny', 0.3], ['cloudy', 0.7]],
+  sunny: [['sunny', 0.6], ['cloudy', 0.3], ['rain', 0.1]],
+  cloudy: [['sunny', 0.5], ['cloudy', 0.2], ['rain', 0.3]],
+  rain: [['sunny', 0.3], ['cloudy', 0.5], ['rain', 0.2]],
 };
-const DAYS: Record<Weather, [number, number]> = { sunny: [12, 30], cloudy: [5, 12], rain: [5, 12] };
 
 /** Share of would-be visitors who still come in the rain. */
 export const RAIN_VISITORS = 0.55;
 
 export function newWeather(): WeatherState {
   // A new park opens on a sunny day.
-  return { kind: 'sunny', days: 20 };
+  return { kind: 'sunny', days: 2 * WEATHER_PERIOD };
 }
 
 /**
  * One game day passes; returns true when the weather changed. `rainFactor` makes a rainy spell likelier (autumn) or
  * rarer (summer) than the base chances.
  */
-export function advanceWeather(w: WeatherState, rainFactor = 1, roll = Math.random, len = Math.random): boolean {
+export function advanceWeather(w: WeatherState, rainFactor = 1, roll = Math.random): boolean {
   w.days--;
   if (w.days > 0) return false;
   const options = NEXT[w.kind].map(([kind, p]) => [kind, kind === 'rain' ? p * rainFactor : p] as const);
@@ -45,9 +51,8 @@ export function advanceWeather(w: WeatherState, rainFactor = 1, roll = Math.rand
       break;
     }
   }
-  const [a, b] = DAYS[next];
   const changed = next !== w.kind;
   w.kind = next;
-  w.days = Math.round(a + len() * (b - a));
+  w.days = WEATHER_PERIOD;
   return changed;
 }

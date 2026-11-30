@@ -2454,3 +2454,29 @@ body {
   font-weight: 900;
   line-height: 1;
 }
+
+/* Marketing block in the finance window (v0.54.4): a small heading, then campaign rows like the other options. */
+.fin-sub {
+  padding: 10px 10px 2px;
+  font-size: 13px;
+  font-weight: 850;
+  color: var(--muted);
+}
+
+.mk-pick {
+  max-width: 150px;
+  padding: 5px 6px;
+  border-radius: var(--r-sm);
+  border: 2px solid var(--line);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 750;
+}
+
+.mk-on {
+  font-size: 12.5px;
+  color: var(--green-dark, var(--text));
+  white-space: nowrap;
+}

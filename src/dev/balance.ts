@@ -6,7 +6,8 @@
 import { BUILDING_BY_ID, type BuildingDef, type Rotation } from '../game/buildings';
 import { totalExpense, totalIncome, type MonthReport } from '../game/economy';
 import { MONTH_SECONDS } from '../game/economy';
-import { comfortableFee, feePriceExpectation, LOAN_STEP } from '../game/economy';
+import { LOAN_STEP, MAX_ENTRANCE_FEE } from '../game/economy';
+import { CAMPAIGN_WEEK_COST } from '../game/marketing';
 import { fairPrice } from '../game/ratings';
 import { isUnlocked, RESEARCH, type Funding } from '../game/research';
 import { Simulation } from '../game/Simulation';
@@ -42,8 +43,17 @@ export const DEFAULT_PLAN = [
 ];
 
 export interface BalanceOptions {
-  /** Entrance fee the player aims for; charged only as high as visitors accept for the park so far. */
+  /**
+   * The park charges for entry (rides free, RCT2). The player sets the fee to what the rides are worth to visitors
+   * (Simulation.valueForMoney — above it fewer come), at most `fee` if given.
+   */
+  payEntry?: boolean;
   fee?: number;
+  /**
+   * Park advertising (marketing) kept running, 4 weeks at a time, once everything planned is built — what a player
+   * does with spare money late in the game. On by default; false to see what it's worth.
+   */
+  ads?: boolean;
   /** Coins the player keeps aside before building. */
   reserve?: number;
   /** Research funding level 0–3; by default the player adjusts it to the money at hand each month. */
@@ -87,12 +97,14 @@ export function runBalance(months = 12, plan = DEFAULT_PLAN, opts: BalanceOption
   for (let m = 0; m < months; m++) {
     const built: string[] = [];
     // Ticket prices follow what guests think is fair (rides lose value with age).
-    // An entrance fee (`fee` = the most the player wants) only as high as visitors accept for the park so far; with a
-    // fee, guests expect cheaper rides and food, so the player lowers prices (feePriceExpectation).
-    world.entranceFee = Math.min(opts.fee ?? 0, comfortableFee(sim.rideValue()));
-    const expect = feePriceExpectation(world.entranceFee);
-    for (const b of world.buildings.values()) if (b.def.category === 'ride' && b.tested) b.price = Math.max(1, Math.round(fairPrice(world, b) * expect));
-    if (expect !== 1) for (const b of world.buildings.values()) if (b.def.category !== 'ride' && b.def.price > 0) b.price = Math.max(1, Math.round(b.def.price * expect));
+    for (const b of world.buildings.values()) if (b.def.category === 'ride' && b.tested) b.price = Math.max(1, Math.round(fairPrice(world, b)));
+    // Pay for entry: the fee follows what the rides are worth to visitors (RCT2 players' rule of thumb).
+    if (opts.payEntry) {
+      world.setPayEntry(true);
+      // Somewhat below it (85 %): a broken-down ride lowers the worth for a while, and a fee above it loses 3 in 4
+      // visitors.
+      world.entranceFee = Math.min(opts.fee ?? MAX_ENTRANCE_FEE, MAX_ENTRANCE_FEE, Math.floor(sim.valueForMoney() * 0.85));
+    }
     if (opts.priceFactor && opts.priceFactor !== 1) {
       for (const b of world.buildings.values()) if (b.price > 0) b.price = Math.max(1, Math.round((b.def.category === 'ride' && b.tested ? b.price : b.def.price) * opts.priceFactor));
     }
@@ -107,7 +119,12 @@ export function runBalance(months = 12, plan = DEFAULT_PLAN, opts: BalanceOption
       if (place(world, def)) built.push(def.id);
       todo.splice(i--, 1);
     }
-    while (world.loan > 0 && world.money > 4000 + LOAN_STEP) world.repay();
+    // Pays the loan back whenever there's money to spare, keeping a small reserve: interest costs 1 % a month and the
+    // bank lends again at no cost when the next building needs it (above).
+    while (world.loan > 0 && world.money > 1500 + LOAN_STEP) world.repay();
+    if (opts.ads !== false && !todo.length && !world.campaigns.some((c) => c.k === 'park') && world.money > CAMPAIGN_WEEK_COST.park * 4 + reserve) {
+      world.startCampaign('park', 4);
+    }
     // Research: more when there's money to spare, less when it's tight.
     world.research.funding = opts.funding ?? (world.money > 3000 ? 3 : world.money > 1200 ? 2 : world.money > 300 ? 1 : 0);
     // Staff like a sensible player: a janitor per ~40 guests, a mechanic per 3 rides.

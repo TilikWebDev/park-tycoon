@@ -1,5 +1,6 @@
 import { footprint, NEEDS, type BuildingDef, type Item, type Need } from './buildings';
-import { DAY_SECONDS, feePriceExpectation, feeTolerance, willPay } from './economy';
+import { DAY_SECONDS, feeTolerance, willPay } from './economy';
+import { campaignRate, campaignVoucher, type Voucher } from './marketing';
 import { fairPrice, rideRatings } from './ratings';
 import { GRID_SIZE } from './config';
 import { ARRIVE_TOTAL, ARRIVE_WALK, BOOTH_X, BOOTH_Z, boothSide, DEPART_TIME, LANE_X } from './gate';
@@ -120,6 +121,12 @@ export interface Guest {
   souvenir: boolean;
   /** Already thought about a souvenir on the way home (asks once). */
   souvenirAsked: boolean;
+  /** A marketing voucher (free / half-price entry, a free ride or snack), used once; missing in older saves. */
+  voucher?: Voucher | null;
+  /** Ride a marketing campaign sent the guest to: they head there first (RCT2 `guestHeadingToRideId`). */
+  headTo?: number | null;
+  /** Came because of a marketing campaign (counted on top of the park's usual crowd). */
+  ad?: boolean;
   /** Seconds left wandering lost (without a map, a far-away goal can't be found); 0 = not lost. */
   lost: number;
   /** Times the guest took cash from an ATM (at most ATM_VISITS). */
@@ -393,6 +400,10 @@ const RIDE_PASS_CHANCE = 0.55;
 const RIDE_PASS_LINE = 0.7;
 /** Choosing a ride: the most exciting first; if no way there, the next ones (at most this many tries). */
 const RIDE_TRIES = 3;
+/** Campaign visitors still come while the park has fewer guests than its usual limit times this. */
+const CAMPAIGN_CROWD = 1.25;
+/** Rides a visit is worth: guests ride ~5 times (scripts/visit.mjs 4.6; ride money ≈ 34 a visitor at ~7 a ride). */
+const VISIT_RIDES = 5.5;
 /**
  * Rain: guests out on the paths without an umbrella lose RAIN_ANNOYANCE happiness a second. They buy an umbrella at
  * a stall they can see within UMBRELLA_SIGHT cells (UMBRELLA_WANT chance per look-around in the rain, a little on
@@ -586,6 +597,8 @@ export class Simulation {
   lastNoRideForMe = -1e9;
   lastSick = -1e9;
   lastQueueFull = -1e9;
+  /** Visitors brought by marketing campaigns (for the balance audit). */
+  campaignVisitors = 0;
   /**
    * RCT's "queue full" flag: rides a guest walked up to and found the line full. Guests choosing a ride skip them until
    * someone gets into the line again. Not saved (it settles within seconds).
@@ -866,29 +879,47 @@ export class Simulation {
   }
 
   /** What the park's rides are worth to visitors (sum of their default tickets): sets the entrance fee they accept. */
-  rideValue(): number {
-    let v = 0;
-    for (const b of this.world.buildings.values()) if (b.def.category === 'ride') v += b.def.price;
-    return v;
+  /**
+   * What the park's rides are worth to a visitor, after RCT2 `calculateTotalRideValueForMoney`: each working ride's
+   * fair price (its "value"), less its ticket when rides are paid for. RCT adds them all up (× 2) — its guests ride
+   * a dozen and more rides a visit; here a visit is about VISIT_RIDES rides, so the worth is that many rides at the
+   * average value. An entrance fee above it keeps visitors away (economy.feeTolerance).
+   * v0.54.4: with RCT's plain sum (~94 for the audit park) a fee of 50 lost nobody and earned +78 % over paid rides;
+   * capped by that sum, a young park (one ride: worth 10) could only ask a third of what its guests paid for rides.
+   */
+  valueForMoney(): number {
+    let sum = 0;
+    let n = 0;
+    for (const b of this.world.buildings.values()) {
+      if (b.def.category !== 'ride' || !b.tested) continue;
+      // A broken-down ride is worth nothing until it's fixed (RCT2), but still counts among the rides: one breakdown
+      // takes its share off, it doesn't swing the average.
+      n++;
+      if (b.phase === 'broken') continue;
+      const value = fairPrice(this.world, b) - this.world.ticket(b);
+      if (value > 0) sum += value;
+    }
+    return n ? Math.round((sum / n) * VISIT_RIDES) : 0;
   }
 
   private spawn(dt: number): void {
     let rides = 0;
     let seats = 0;
     let others = 0;
-    let rideValue = 0;
     for (const b of this.world.buildings.values()) {
       if (b.def.category === 'ride') {
         rides++;
         seats += b.def.capacity;
-        rideValue += b.def.price;
       } else if (b.def.category !== 'decor') others++;
     }
     if (!rides) return;
+    this.spawnCampaigns(dt, Math.round(this.guestCap(seats, others) * CAMPAIGN_CROWD));
     this.spawnTimer -= dt;
     if (this.spawnTimer > 0) return;
     this.spawnTimer = Math.max(SPAWN_MIN, SPAWN_PER_RIDE / rides) * rand(0.6, 1.4);
-    if (this.guests.length >= this.guestCap(seats, others)) return;
+    // Campaign visitors come on top of the usual crowd (RCT2): they don't take its places.
+    const usual = this.guests.length - this.adGuests();
+    if (usual >= this.guestCap(seats, others)) return;
     // A poor park rating keeps visitors away (tycoon style); the first ratings come a moment after opening.
     if (Math.random() > this.visitChance()) {
       this.lastLowRating = this.time;
@@ -896,9 +927,9 @@ export class Simulation {
     }
     // Rain keeps part of the visitors at home.
     if (this.world.raining && Math.random() > RAIN_VISITORS) return;
-    // An entrance fee above what the park is worth (its rides) scares visitors away.
-    const fee = this.world.entranceFee;
-    if (fee > 0 && Math.random() > feeTolerance(fee, rideValue)) {
+    // An entrance fee above what the park's rides are worth to visitors keeps most of them away (RCT2).
+    const fee = this.world.payEntry ? this.world.entranceFee : 0;
+    if (fee > 0 && Math.random() > feeTolerance(fee, this.valueForMoney())) {
       this.lastFeeTooHigh = this.time;
       return;
     }
@@ -918,16 +949,47 @@ export class Simulation {
     } else if (Math.random() < (night ? TEEN_SHARE_NIGHT : TEEN_SHARE_DAY) * (thrill ? 1 : TEEN_NO_THRILL)) {
       kinds = Math.random() < TEEN_GROUP ? Array<GuestKind>(Math.random() < 0.5 ? 2 : 3).fill('teen') : ['teen'];
     } else kinds = ['adult'];
-    if (this.guests.length + kinds.length > this.guestCap(seats, others)) return;
+    if (usual + kinds.length > this.guestCap(seats, others)) return;
     const group = kinds.map((k) => this.newGuest(k));
     // Everyone pays the entry; a group that can't all afford it doesn't come.
-    if (group.some((g) => g.money <= fee)) return;
+    // Grown-ups pay the children's entry: the group comes if its money covers everyone's fee with some to spare.
+    if (group.reduce((s, g) => s + g.money, 0) <= fee * group.length * 1.5 || group.some((g) => !g.kid && g.money <= fee)) return;
     if (group.length > 1) for (const g of group) g.group = group[0].id;
     for (const g of group) {
       this.guests.push(g);
       this.byId.set(g.id, g);
       this.totalVisitors++;
     }
+  }
+
+  /**
+   * Marketing (RCT2 `generateGuestFromCampaign`): each running campaign brings its own visitors on top of the usual
+   * flow, whatever the rating or the season — one at a time, with the campaign's voucher; ride campaigns send them to
+   * the ride. Only up to `cap` guests in the park (the usual limit with some room on top).
+   */
+  private spawnCampaigns(dt: number, cap: number): void {
+    const w = this.world;
+    for (const c of w.campaigns) {
+      const ride = c.b !== undefined ? w.buildings.get(c.b) : undefined;
+      if (Math.random() >= campaignRate(c, w.payEntry ? w.entranceFee : 0, ride, ride ? w.ticket(ride) : 0) * dt) continue;
+      if (this.guests.length >= cap) return;
+      const g = this.newGuest('adult');
+      const fee = w.payEntry ? w.entranceFee : 0;
+      g.voucher = campaignVoucher(c);
+      if (g.money <= (g.voucher?.k === 'entry' ? 0 : g.voucher?.k === 'half' ? fee / 2 : fee)) continue;
+      if (ride) g.headTo = ride.id;
+      this.guests.push(g);
+      this.byId.set(g.id, g);
+      this.totalVisitors++;
+      this.campaignVisitors++;
+      g.ad = true;
+    }
+  }
+
+  private adGuests(): number {
+    let n = 0;
+    for (const g of this.guests) if (g.ad) n++;
+    return n;
   }
 
   private newGuest(kind: GuestKind): Guest {
@@ -1641,7 +1703,7 @@ export class Simulation {
     if (g.souvenir || g.souvenirAsked || g.happiness < SOUVENIR_MOOD) return false;
     g.souvenirAsked = true;
     if (Math.random() >= SOUVENIR_HOME) return false;
-    const stalls = this.buildingsWith('souvenir').filter((b) => g.money >= b.price && this.knows(g, b));
+    const stalls = this.buildingsWith('souvenir').filter((b) => g.money >= this.world.ticket(b) && this.knows(g, b));
     if (!stalls.length) return false;
     // Drop whatever the guest was heading for (as `leave` does), then off to the stall.
     this.toIdle(g);
@@ -1669,7 +1731,7 @@ export class Simulation {
       if (item !== 'balloon' && item !== 'map' && item !== 'umbrella' && item !== 'souvenir') continue;
       if (item === 'balloon' ? g.balloon !== 0 : item === 'map' ? g.map : item === 'umbrella' ? g.umbrella !== 0 : g.souvenir) continue;
       if (item === 'souvenir' && g.happiness < SOUVENIR_IMPULSE_MOOD) continue;
-      if (b.id === g.lastVisited || g.money < b.price + 2) continue;
+      if (b.id === g.lastVisited || g.money < this.world.ticket(b) + 2) continue;
       const lostForMap = item === 'map' && g.lost > 0;
       const sight = lostForMap ? LOST_KIOSK_SIGHT : item === 'umbrella' ? UMBRELLA_SIGHT : ITEM_SIGHT;
       const c = this.center(b);
@@ -1695,7 +1757,7 @@ export class Simulation {
    * guest wanted nothing else, and with rides wanted all the time 87 % of guests stayed wet).
    */
   private goForUmbrella(g: Guest): boolean {
-    const stalls = this.umbrellaStallsInSight(g).filter((b) => g.money >= b.price + 1 && b.queue.length < this.queuePlaces(b));
+    const stalls = this.umbrellaStallsInSight(g).filter((b) => g.money >= this.world.ticket(b) + 1 && b.queue.length < this.queuePlaces(b));
     return stalls.length > 0 && this.goToAny(g, stalls, true);
   }
 
@@ -1718,7 +1780,7 @@ export class Simulation {
     if (Math.random() >= (fresh ? MAP_NEW_CHANCE : MAP_LATER_CHANCE)) return false;
     this.position(g, this.gpos);
     const kiosks = [...this.world.buildings.values()].filter((b) => {
-      if (b.def.item !== 'map' || g.money < b.price + 2) return false;
+      if (b.def.item !== 'map' || g.money < this.world.ticket(b) + 2) return false;
       const c = this.center(b);
       return (c.x - this.gpos.x) ** 2 + (c.y - this.gpos.y) ** 2 <= sight * sight;
     });
@@ -1754,7 +1816,7 @@ export class Simulation {
     const shops = this.shopsAt(g.cell);
     if (!shops) return false;
     for (const b of shops) {
-      if (b.id === g.target || b.id === g.lastVisited || g.money < b.price + 1) continue;
+      if (b.id === g.target || b.id === g.lastVisited || g.money < this.world.ticket(b) + 1) continue;
       if (b.queue.length >= this.queuePlaces(b)) continue;
       if (b.def.category === 'ride') {
         // A ride on the way: in if it suits the guest (and the kids in their group) and the line isn't long.
@@ -2329,10 +2391,19 @@ export class Simulation {
     g.timer += dt;
     if (!g.paid && g.timer >= ARRIVE_WALK) {
       g.paid = true;
-      const fee = this.world.entranceFee;
+      let fee = this.world.payEntry ? this.world.entranceFee : 0;
+      // Entry vouchers (marketing): free or half price.
+      if (g.voucher?.k === 'entry' || g.voucher?.k === 'half') {
+        if (g.voucher.k === 'entry') fee = 0;
+        else fee = Math.floor(fee / 2);
+        g.voucher = null;
+      }
       if (fee > 0) {
-        g.money -= fee;
-        g.spent += fee;
+        // A child's entry is paid by the grown-up leading the family (if they can).
+        const leader = g.kid && g.group ? this.byId.get(g.group) : undefined;
+        const payer = leader && leader.money >= fee ? leader : g;
+        payer.money -= fee;
+        payer.spent += fee;
         this.world.income('entry', fee);
         this.income.push({ x: LANE_X + boothSide(g.id) * BOOTH_X, y: BOOTH_Z, amount: fee });
       }
@@ -2472,9 +2543,12 @@ export class Simulation {
     const slot = b.def.stepLoad ? (bottom >= 0 && !closed ? (this.seatsOf(b, bottom).find((s) => b.slots[s] === 0) ?? -1) : -1) : b.slots.indexOf(0);
     // A ride waiting to be refurbished takes nobody more on (the line waits).
     if (place === 0 && g.qDist <= 0.01 && slot >= 0 && (!isRide || (b.phase === 'loading' && !b.refurbish))) {
-      const price = b.price;
-      // Guests who paid to enter the park expect cheaper rides and food.
-      const fair = fairPrice(this.world, b) * feePriceExpectation(this.world.entranceFee);
+      // A voucher for this ride or this kind of stall makes it free once (marketing).
+      const v = g.voucher;
+      const free = !!v && ((v.k === 'ride' && v.b === b.id) || (v.k === 'food' && v.d === b.def.id));
+      if (free) g.voucher = null;
+      const price = free ? 0 : this.world.ticket(b);
+      const fair = fairPrice(this.world, b);
       if (g.money < price || !willPay(price, fair, Math.random())) {
         if (g.money >= price) {
           b.refusals++;
@@ -2726,6 +2800,12 @@ export class Simulation {
       return this.wander(g);
     }
     if (g.cooldown <= 0) {
+      // Came because of a ride's advertising / a free-ride voucher: to that ride first (RCT2 guestHeadingToRideId).
+      if (g.headTo != null) {
+        const ad = this.world.buildings.get(g.headTo);
+        g.headTo = null;
+        if (ad && this.goToAny(g, [ad])) return;
+      }
       if (g.money < LOW_CASH && this.goToAtm(g)) return;
       // Wet in the rain: an umbrella before anything else, if there is a stall they can see (or know of, with a map).
       if (this.world.raining && !g.umbrella && this.goForUmbrella(g)) return;
@@ -2772,7 +2852,7 @@ export class Simulation {
     if (leader.state === 'sitting' && this.sitNearLeader(g)) return true;
     const busy = leader.state === 'walking' || leader.state === 'queuing' || leader.state === 'entering' || leader.state === 'inside';
     const b = busy && leader.target !== null && leader.bench < 0 ? this.world.buildings.get(leader.target) : undefined;
-    if (b && b.id !== g.lastVisited && g.money >= b.price && (b.def.category !== 'ride' || this.suits(g, b)) && this.goToAny(g, [b])) return true;
+    if (b && b.id !== g.lastVisited && g.money >= this.world.ticket(b) && (b.def.category !== 'ride' || this.suits(g, b)) && this.goToAny(g, [b])) return true;
     this.position(leader, this.gpos);
     const lx = this.gpos.x;
     const ly = this.gpos.y;

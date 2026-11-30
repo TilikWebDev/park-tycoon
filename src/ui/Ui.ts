@@ -19,7 +19,6 @@ import { BENCH_COST, BIN_COST, LAMP_COST, PATH_COSTS, QUEUE_COST } from '../game
 import { DARK, darkness, dayPart } from '../game/daynight';
 import {
   DAY_SECONDS,
-  comfortableFee,
   EXPENSE_KINDS,
   FIRST_MONTH,
   INCOME_KINDS,
@@ -37,6 +36,7 @@ import type { Fullscreen } from '../platform/Platform';
 import { BUBBLE_MODES, needsQueue, STAFF_KINDS, ZONE_COLORS, type Building, type PathSurface, type StaffKind, type World } from '../game/World';
 import { language, t } from '../i18n';
 import { INSPECT_INTERVALS, needsInspection } from '../game/maintenance';
+import { CAMPAIGN_KINDS, CAMPAIGN_WEEK_COST, campaignAllowed, campaignTarget, DAYS_PER_WEEK, MAX_WEEKS, type CampaignKind } from '../game/marketing';
 import { RATING_MAX, RATING_PART_MIN, RATING_PARTS } from '../game/parkRating';
 import { VALUE_PARTS } from '../game/parkValue';
 import { ageMonths, fairPrice, ratingLevel, rideRatings } from '../game/ratings';
@@ -170,6 +170,12 @@ export class Ui {
   private readonly date: HTMLElement;
   private readonly finance: HTMLElement;
   private readonly finCells = new Map<string, HTMLElement>();
+  /** Marketing block in the finance window: rebuilt only when what it shows changes (see renderMarketing). */
+  private mkBox!: HTMLElement;
+  private mkKey = '';
+  private mkWeeks = 4;
+  /** The ride / stall kind picked for each campaign that needs one (kept across rebuilds). */
+  private readonly mkTarget = new Map<CampaignKind, string>();
   private readonly staffPanel: HTMLElement;
   private readonly researchPanel: HTMLElement;
   private readonly resCells = new Map<string, HTMLElement>();
@@ -1317,10 +1323,28 @@ export class Ui {
     loanCtrl.append(loanValue, loanBtns);
     opts.append(optRow(t('fin.loan'), t('fin.loanHint'), loanCtrl));
 
+    // What the park charges for — entry or rides, not both (RCT2).
+    const pay = el('div', 'brush-mode');
+    for (const entry of [false, true]) {
+      const b = el('button', '', entry ? `🎟️ ${t('fin.payEntry')}` : `🎠 ${t('fin.payRides')}`);
+      b.addEventListener('click', () => {
+        this.world.setPayEntry(entry);
+        // Switching to entry: start from what the rides are worth to visitors.
+        if (entry && !this.world.entranceFee) this.world.entranceFee = Math.max(1, Math.min(MAX_ENTRANCE_FEE, this.sim.valueForMoney()));
+        this.panelKey = '';
+        this.refreshFinance();
+      });
+      this.finCells.set(`pay.${entry}`, b);
+      pay.append(b);
+    }
+    opts.append(optRow(t('fin.payFor'), t('fin.payForHint'), pay));
+
     const feeValue = el('b');
     this.finCells.set('fee', feeValue);
     const minus = el('button', 'step minus', '−');
     const plus = el('button', 'step plus', '+');
+    this.finCells.set('feeMinus', minus);
+    this.finCells.set('feePlus', plus);
     const setFee = (v: number) => {
       this.world.entranceFee = Math.max(0, Math.min(MAX_ENTRANCE_FEE, v));
       this.refreshFinance();
@@ -1335,8 +1359,83 @@ export class Ui {
     opts.append(feeRow);
 
     f.append(opts);
+    // Marketing (RCT2: a tab of the finance window).
+    this.mkBox = el('div', 'opts marketing');
+    f.append(this.mkBox);
     wrapBody(f);
     return f;
+  }
+
+  /**
+   * Marketing block: weeks to run, one row per campaign kind the park can run now (with a ride / stall picker where
+   * needed) and a start button with the total price; running campaigns show the weeks left instead.
+   */
+  private renderMarketing(): void {
+    const w = this.world;
+    const rides = [...w.buildings.values()].filter((b) => b.def.category === 'ride');
+    const stalls = [...new Set([...w.buildings.values()].filter((b) => b.def.category === 'shop' && (b.def.satisfies.hunger || b.def.satisfies.thirst)).map((b) => b.def.id))];
+    const key = JSON.stringify([w.payEntry, this.mkWeeks, w.campaigns.map((c) => [c.k, Math.ceil(c.days / DAYS_PER_WEEK)]), rides.map((b) => b.id), stalls, Math.floor(w.money / 50)]);
+    if (key === this.mkKey) return;
+    this.mkKey = key;
+    const box = this.mkBox;
+    box.innerHTML = '';
+    box.append(el('div', 'fin-sub', `📣 ${t('mk.title')}`));
+    const weeks = el('b', '', t('mk.weeks').replace('{n}', String(this.mkWeeks)));
+    const minus = el('button', 'step minus', '−');
+    const plus = el('button', 'step plus', '+');
+    minus.disabled = this.mkWeeks <= 1;
+    plus.disabled = this.mkWeeks >= MAX_WEEKS;
+    const setWeeks = (n: number) => {
+      this.mkWeeks = Math.max(1, Math.min(MAX_WEEKS, n));
+      this.renderMarketing();
+    };
+    minus.addEventListener('click', () => setWeeks(this.mkWeeks - 1));
+    plus.addEventListener('click', () => setWeeks(this.mkWeeks + 1));
+    const stepper = el('span', 'stepper');
+    stepper.append(minus, weeks, plus);
+    box.append(optRow(t('mk.duration'), t('mk.durationHint'), stepper));
+    for (const k of CAMPAIGN_KINDS) {
+      if (!campaignAllowed(k, w.payEntry)) continue;
+      const running = w.campaigns.find((c) => c.k === k);
+      const ctrl = el('span', 'opt-stack');
+      const target = campaignTarget(k);
+      let pick: HTMLSelectElement | null = null;
+      if (target && !running) {
+        pick = el('select', 'mk-pick') as HTMLSelectElement;
+        const options = target === 'ride'
+          ? rides.map((b) => [String(b.id), `${b.def.icon} ${t(`b.${b.def.id}`)}`])
+          : stalls.map((id) => [id, `${BUILDING_BY_ID.get(id)!.icon} ${t(`b.${id}`)}`]);
+        for (const [v, label] of options) {
+          const o = el('option', '', label) as HTMLOptionElement;
+          o.value = v;
+          pick.append(o);
+        }
+        const kept = this.mkTarget.get(k);
+        if (kept && options.some(([v]) => v === kept)) pick.value = kept;
+        const sel = pick;
+        sel.addEventListener('change', () => this.mkTarget.set(k, sel.value));
+        if (options.length) ctrl.append(sel);
+      }
+      const cost = CAMPAIGN_WEEK_COST[k] * this.mkWeeks;
+      if (running) {
+        const on = running.b !== undefined ? w.buildings.get(running.b) : undefined;
+        const what = on ? `${on.def.icon} ${t(`b.${on.def.id}`)} · ` : running.d ? `${BUILDING_BY_ID.get(running.d)?.icon ?? ''} ${t(`b.${running.d}`)} · ` : '';
+        ctrl.append(el('b', 'mk-on', `${what}${t('mk.left').replace('{n}', String(Math.ceil(running.days / DAYS_PER_WEEK)))}`));
+      } else {
+        const start = el('button', 'chip-btn act green', `▶ ${this.price(cost)}`) as HTMLButtonElement;
+        start.disabled = w.money < cost || (!!target && !pick?.options.length);
+        start.addEventListener('click', () => {
+          const v = pick?.value;
+          if (target && !v) return;
+          const ok = w.startCampaign(k, this.mkWeeks, target === 'ride' ? { b: Number(v) } : target === 'stall' ? { d: v } : undefined);
+          if (ok) this.toast(`📣 ${t(`mk.${k}`)}`);
+          this.mkKey = '';
+          this.refreshFinance();
+        });
+        ctrl.append(start);
+      }
+      box.append(optRow(t(`mk.${k}`), `${t(`mk.${k}.hint`)} · ${this.price(CAMPAIGN_WEEK_COST[k])}${t('perWeek')}`, ctrl));
+    }
   }
 
   // ---------- research window ----------
@@ -1441,8 +1540,15 @@ export class Ui {
     this.finCells.get('loan')!.textContent = `${this.fmt.format(this.world.loan)} / ${this.fmt.format(MAX_LOAN)}`;
     (this.finCells.get('repay') as HTMLButtonElement).disabled = this.world.loan < LOAN_STEP || this.world.money < LOAN_STEP;
     (this.finCells.get('borrow') as HTMLButtonElement).disabled = this.world.loan + LOAN_STEP > MAX_LOAN;
-    this.finCells.get('fee')!.textContent = this.world.entranceFee ? this.price(this.world.entranceFee) : t('free');
-    this.finCells.get('feeHint')!.textContent = `${t('fin.feeComfort').replace('{c}', this.price(comfortableFee(this.sim.rideValue())))} · ${t('fin.feeHint')}`;
+    const entry = this.world.payEntry;
+    for (const v of [false, true]) this.finCells.get(`pay.${v}`)!.classList.toggle('on', v === entry);
+    this.finCells.get('fee')!.textContent = entry && this.world.entranceFee ? this.price(this.world.entranceFee) : t('free');
+    (this.finCells.get('feeMinus') as HTMLButtonElement).disabled = !entry || this.world.entranceFee <= 0;
+    (this.finCells.get('feePlus') as HTMLButtonElement).disabled = !entry || this.world.entranceFee >= MAX_ENTRANCE_FEE;
+    this.finCells.get('feeHint')!.textContent = entry
+      ? t('fin.feeComfort').replace('{c}', this.price(this.sim.valueForMoney()))
+      : t('fin.feeOff');
+    this.renderMarketing();
   }
 
   private refreshResearch(): void {
@@ -2017,7 +2123,12 @@ export class Ui {
           this.panel.append(ratings);
         }
       }
-      if (d.price || d.category !== 'facility') this.panel.append(this.priceRow(b, r && b.tested ? fairPrice(this.world, b) : null));
+      if (r && this.world.payEntry) {
+        // The park charges for entry: rides are free (RCT2), their price can't be set.
+        const free = el('div', 'panel-row price-row');
+        free.append(el('span', '', t('panel.price')), el('b', '', t('panel.freeRide')));
+        this.panel.append(free);
+      } else if (d.price || d.category !== 'facility') this.panel.append(this.priceRow(b, r && b.tested ? fairPrice(this.world, b) : null));
       else {
         // Free (toilets, ATM): the price line in the same place as on paid buildings, outside the table.
         const free = el('div', 'panel-row price-row');
