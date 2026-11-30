@@ -1,7 +1,7 @@
 import { SEASON_RAIN, seasonOf, type Season } from './seasons';
 import { advanceWeather, newWeather, type Weather, type WeatherState } from './weather';
 import { advance, allResearched, isUnlocked, monthlyCost, newResearch, RESEARCH, restoreResearch, type ResearchState } from './research';
-import { BUILDING_BY_ID, footprint, rotateCell, type BuildingDef, type Rotation } from './buildings';
+import { BUILDING_BY_ID, footprint, rotateCell, type BuildingDef, type Rotation, type Item } from './buildings';
 import { INSPECT_DEFAULT, INSPECT_INTERVALS, NEW_RELIABILITY } from './maintenance';
 import {
   RIDE_LIGHT_REACH,
@@ -61,6 +61,8 @@ export interface Building {
   rot: Rotation;
   /** Ticket / item price set by the player, coins. Starts at def.price. */
   price: number;
+  /** Price of the second item (def.item2), if the building sells one. */
+  price2: number;
   /** Guests who turned around because the price was too high (since the price was last changed). */
   refusals: number;
   /** Game time (s) when it was built: rides lose value with age. */
@@ -134,7 +136,7 @@ export interface SaveData {
   v: number;
   money: number;
   paths: number[];
-  buildings: { d: string; x: number; y: number; r?: number; n: number; m: number; p?: number; bt?: number; rl?: number; ins?: number; bd?: number; brk?: 1; i?: number; st?: BuildingLive }[];
+  buildings: { d: string; x: number; y: number; r?: number; n: number; m: number; p?: number; p2?: number; bt?: number; rl?: number; ins?: number; bd?: number; brk?: 1; i?: number; st?: BuildingLive }[];
   /** Queue path cells (v3+). */
   q?: number[];
   /** Dirt and bins: [cell, amount] pairs; hired staff counts. */
@@ -428,6 +430,11 @@ export class World {
     this.money -= amount;
     // Reports from older saves may lack newer kinds (research).
     this.report.expense[kind] = (this.report.expense[kind] ?? 0) + amount;
+  }
+
+  /** Does this building sell this item (as its main or its second one)? */
+  sells(b: Building, item: Item): boolean {
+    return b.def.item === item || b.def.item2?.item === item;
   }
 
   /** What a guest pays at this building now: rides are free when the park charges for entry. */
@@ -918,6 +925,7 @@ export class World {
       y,
       rot,
       price: def.price,
+      price2: def.item2?.price ?? 0,
       queue: [],
       refusals: 0,
       slots: new Array<number>(def.capacity).fill(0),
@@ -1196,7 +1204,7 @@ export class World {
       money: this.money,
       paths,
       q,
-      buildings: [...this.buildings.values()].map((b) => ({ d: b.def.id, x: b.x, y: b.y, r: b.rot, n: b.visits, m: b.revenue, p: b.price, bt: b.built,
+      buildings: [...this.buildings.values()].map((b) => ({ d: b.def.id, x: b.x, y: b.y, r: b.rot, n: b.visits, m: b.revenue, p: b.price, ...(b.def.item2 ? { p2: b.price2 } : {}), bt: b.built,
         ...(b.def.category === 'ride' ? { rl: Math.round(b.reliability * 10) / 10, ins: b.inspected, bd: b.breakdowns, ...(b.phase === 'broken' ? { brk: 1 as const } : {}) } : {}),
         i: b.id,
         st: { ph: b.phase, pt: b.phaseTime, q: b.queue, s: b.slots, pd: b.pending, rf: b.refusals, tn: b.turn, tg: b.turnGoal, dt: b.downtime, ok: b.tested, iv: b.inspectEvery, bk: b.breakdown, sa: b.stopAt, ...(b.refurbish ? { rb: 1 as const } : {}) },
@@ -1310,6 +1318,7 @@ export class World {
       // v1 stored revenue as `r` (now the rotation).
       b.revenue = data.v === 1 ? (s.r ?? 0) : (s.m ?? 0);
       if (s.p !== undefined) b.price = s.p;
+      if (s.p2 !== undefined && b.def.item2) b.price2 = s.p2;
       // Saved rides were tested already; old saves have no build time.
       b.built = s.bt ?? this.time;
       b.tested = true;

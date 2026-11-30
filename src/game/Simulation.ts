@@ -127,6 +127,8 @@ export interface Guest {
   headTo?: number | null;
   /** Came because of a marketing campaign (counted on top of the park's usual crowd). */
   ad?: boolean;
+  /** What the guest paid for at the counter, given when served (a kiosk sells two things). */
+  buy?: Item | null;
   /** Seconds left wandering lost (without a map, a far-away goal can't be found); 0 = not lost. */
   lost: number;
   /** Times the guest took cash from an ATM (at most ATM_VISITS). */
@@ -863,6 +865,54 @@ export class Simulation {
     out.x = ax + (bx - ax) * g.progress + 0.5 + g.offX;
     out.y = ay + (by - ay) * g.progress + 0.5 + g.offY;
     return out;
+  }
+
+  /**
+   * Where a walker is drawn and which way they face, rounding the corners (RCT guests cut the corner of a turn instead
+   * of walking to the middle of the tile and turning on the spot). Around each tile the walker follows a curve from
+   * the middle of the edge they came in by, past the tile's centre, to the middle of the edge they leave by
+   * (quadratic Bézier; on a straight it is the plain line at the same speed). The second half of a step is the start
+   * of the next tile's curve, so the two meet without a jump. Logic keeps using `position` (tile centres).
+   * `after` = the tile after `next` (the route's next step), or -1 if unknown — then the way goes straight on.
+   */
+  walkPose(prev: number, cell: number, next: number, after: number, t: number, out: { x: number; y: number; dx: number; dy: number }): void {
+    const xy = (c: number) => [c % GRID_SIZE, (c / GRID_SIZE) | 0];
+    const [cx, cy] = xy(cell);
+    const [nx, ny] = xy(next);
+    // The tile before / after when there is no real neighbour (start of a walk, end of a route, a jump): straight on.
+    const adj = (a: number, b: number) => a >= 0 && Math.abs((a % GRID_SIZE) - (b % GRID_SIZE)) + Math.abs(((a / GRID_SIZE) | 0) - ((b / GRID_SIZE) | 0)) === 1;
+    const [px, py] = adj(prev, cell) && prev !== next ? xy(prev) : [2 * cx - nx, 2 * cy - ny];
+    const [ax, ay] = adj(after, next) && after !== cell ? xy(after) : [2 * nx - cx, 2 * ny - cy];
+    // Curve around `cell` (first half of the step) or around `next` (second half).
+    let p0x: number, p0y: number, p1x: number, p1y: number, p2x: number, p2y: number, u: number;
+    if (t < 0.5) {
+      [p0x, p0y, p1x, p1y, p2x, p2y, u] = [(px + cx) / 2, (py + cy) / 2, cx, cy, (cx + nx) / 2, (cy + ny) / 2, t + 0.5];
+    } else {
+      [p0x, p0y, p1x, p1y, p2x, p2y, u] = [(cx + nx) / 2, (cy + ny) / 2, nx, ny, (nx + ax) / 2, (ny + ay) / 2, t - 0.5];
+    }
+    const a = (1 - u) * (1 - u);
+    const b = 2 * (1 - u) * u;
+    const c = u * u;
+    out.x = a * p0x + b * p1x + c * p2x + 0.5;
+    out.y = a * p0y + b * p1y + c * p2y + 0.5;
+    out.dx = 2 * (1 - u) * (p1x - p0x) + 2 * u * (p2x - p1x);
+    out.dy = 2 * (1 - u) * (p1y - p0y) + 2 * u * (p2y - p1y);
+  }
+
+  /** A guest's drawn position and heading on the path (walkPose), lane offset included. */
+  guestWalkPose(g: Guest, out: { x: number; y: number; dx: number; dy: number }): void {
+    const after = g.route.length ? g.route[g.route.length - 1] : -1;
+    this.walkPose(g.prevCell, g.cell, g.next, after, g.progress, out);
+    out.x += g.offX;
+    out.y += g.offY;
+  }
+
+  /** The same for a worker. */
+  workerWalkPose(w: Worker, out: { x: number; y: number; dx: number; dy: number }): void {
+    const after = w.route.length ? w.route[w.route.length - 1] : -1;
+    this.walkPose(w.prevCell, w.cell, w.next, after, w.progress, out);
+    out.x += w.offX;
+    out.y += w.offY;
   }
 
   private center(b: Building): { x: number; y: number } {
@@ -1662,7 +1712,8 @@ export class Simulation {
       // tick — finding a way costs). Without this only guests who happened to be choosing what to do looked for one.
       const stall = g.target === null ? undefined : this.world.buildings.get(g.target);
       const free = g.state === 'walking' || g.state === 'idle';
-      if (free && stall?.def.item !== 'umbrella' && Math.random() < dt / RAIN_RETHINK && !this.goForUmbrella(g)) {
+      const toUmbrellas = !!stall && this.world.sells(stall, 'umbrella');
+      if (free && !toUmbrellas && Math.random() < dt / RAIN_RETHINK && !this.goForUmbrella(g)) {
         // "I'm soaking wet!" only from a guest out on the path who wants an umbrella and can't get one: no stall in
         // sight, or every one in sight has a full line. v0.54.2: every wet guest said it — in lines, on rides, on the
         // way to a stall — so the notice stayed up through the whole rain however many stalls the park had.
@@ -1757,15 +1808,32 @@ export class Simulation {
    * guest wanted nothing else, and with rides wanted all the time 87 % of guests stayed wet).
    */
   private goForUmbrella(g: Guest): boolean {
-    const stalls = this.umbrellaStallsInSight(g).filter((b) => g.money >= this.world.ticket(b) + 1 && b.queue.length < this.queuePlaces(b));
+    const stalls = this.umbrellaStallsInSight(g).filter((b) => g.money >= this.umbrellaPrice(b) + 1 && b.queue.length < this.queuePlaces(b));
     return stalls.length > 0 && this.goToAny(g, stalls, true);
   }
 
-  /** Umbrella stalls the guest can see (within UMBRELLA_SIGHT; with a map, all of them). */
+  /** What an umbrella costs here (an umbrella stall, or a kiosk's second item). */
+  private umbrellaPrice(b: Building): number {
+    return b.def.item2?.item === 'umbrella' ? b.price2 : this.world.ticket(b);
+  }
+
+  /**
+   * What the guest buys at this counter: the second item if it's the one they need now (RCT2: the information kiosk
+   * sells maps and umbrellas — an umbrella in the rain, a map otherwise), else the main one. Price, goods cost and the
+   * price the guest thinks fair.
+   */
+  private purchase(g: Guest, b: Building): { item: Item | null; price: number; goods: number; fair: number } {
+    const two = b.def.item2;
+    const wantsTwo = !!two && (two.item === 'umbrella' ? this.world.raining && !g.umbrella : two.item === 'map' && !g.map);
+    if (two && wantsTwo) return { item: two.item, price: b.price2, goods: two.goods, fair: two.price };
+    return { item: b.def.item, price: this.world.ticket(b), goods: b.def.goods, fair: fairPrice(this.world, b) };
+  }
+
+  /** Umbrella stalls and kiosks the guest can see (within UMBRELLA_SIGHT; with a map, all of them). */
   private umbrellaStallsInSight(g: Guest): Building[] {
     this.position(g, this.gpos);
     return [...this.world.buildings.values()].filter((b) => {
-      if (b.def.item !== 'umbrella') return false;
+      if (!this.world.sells(b, 'umbrella')) return false;
       if (g.map) return true;
       const c = this.center(b);
       return (c.x - this.gpos.x) ** 2 + (c.y - this.gpos.y) ** 2 <= UMBRELLA_SIGHT * UMBRELLA_SIGHT;
@@ -1832,7 +1900,7 @@ export class Simulation {
       const wants =
         (b.def.item === 'map' && !g.map && Math.random() < MAP_PASS_CHANCE) ||
         // Passing an umbrella stall in the rain without one: always.
-        (b.def.item === 'umbrella' && !g.umbrella && this.world.raining) ||
+        (this.world.sells(b, 'umbrella') && !g.umbrella && this.world.raining) ||
         NEEDS.some((n) => (b.def.satisfies[n] ?? 0) > 0 && g.needs[n] >= NEED_THRESHOLD[n] - PASS_EARLY);
       if (!wants) continue;
       this.toIdle(g);
@@ -2547,8 +2615,10 @@ export class Simulation {
       const v = g.voucher;
       const free = !!v && ((v.k === 'ride' && v.b === b.id) || (v.k === 'food' && v.d === b.def.id));
       if (free) g.voucher = null;
-      const price = free ? 0 : this.world.ticket(b);
-      const fair = fairPrice(this.world, b);
+      const buy = this.purchase(g, b);
+      g.buy = buy.item;
+      const price = free ? 0 : buy.price;
+      const fair = buy.fair;
       if (g.money < price || !willPay(price, fair, Math.random())) {
         if (g.money >= price) {
           b.refusals++;
@@ -2570,7 +2640,7 @@ export class Simulation {
           this.world.earn(price, b);
           this.income.push({ ...this.center(b), amount: price });
         }
-        if (b.def.goods) this.world.spend('goods', b.def.goods);
+        if (buy.goods) this.world.spend('goods', buy.goods);
       }
       b.queue.shift();
       b.slots[slot] = g.id;
@@ -2635,7 +2705,9 @@ export class Simulation {
       if (b.def.salty) g.needs.thirst = Math.min(100, g.needs.thirst + b.def.salty);
       if (b.def.heals) g.nausea = 0;
       g.happiness = Math.min(100, g.happiness + b.def.joy);
-      const item = b.def.item;
+      // What was bought at the counter (a kiosk sells maps or umbrellas); the main item if nothing was noted.
+      const item = g.buy ?? b.def.item;
+      g.buy = null;
       if (item === 'balloon') g.balloon = pick(BALLOON_COLORS);
       else if (item === 'map') {
         g.map = true;

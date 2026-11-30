@@ -75,6 +75,11 @@ export interface BuildingDef {
    * longer gets lost) or cash from an ATM. Null for everything else.
    */
   item: Item | null;
+  /**
+   * A second thing sold here, with its own price and goods cost (RCT2: the information kiosk sells maps and
+   * umbrellas). The guest buys the one they need (Simulation.purchase).
+   */
+  item2?: { item: Item; price: number; goods: number };
   /** First aid: a visit takes the guest's nausea away (queasy guests go there by themselves, see Simulation). */
   heals: boolean;
   color: number;
@@ -156,11 +161,11 @@ const DEFS: Def[] = [
   // ATM: guests short of cash withdraw more instead of going home (no fee: the park earns from what they spend).
   { id: 'atm', item: 'cash', upkeep: 20, entrance: [0, 1], category: 'facility', menu: 'facilities', sub: 'facilities', w: 1, h: 1, cost: 400, price: 0, capacity: 1, duration: 3, color: 0x3a8f6a, icon: '🏧' },
   // Items: bought on impulse when the stall is in sight; the info kiosk is also where lost guests go for a map.
-  { id: 'balloons', item: 'balloon', upkeep: 8, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'facilities', sub: 'items', w: 1, h: 1, cost: 250, price: 3, capacity: 2, duration: 2, joy: 6, color: 0xe84a5f, icon: '🎈' },
+  { id: 'balloons', item: 'balloon', upkeep: 4, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'facilities', sub: 'items', w: 1, h: 1, cost: 250, price: 3, capacity: 2, duration: 2, joy: 6, color: 0xe84a5f, icon: '🎈' },
   // Souvenir stall: a park cap the guest wears; bought mostly on the way home (see Simulation, SOUVENIR_*).
   { id: 'souvenirs', item: 'souvenir', upkeep: 10, goods: 3, staff: 1, entrance: [0, 1], category: 'shop', menu: 'facilities', sub: 'items', w: 1, h: 1, cost: 350, price: 8, capacity: 2, duration: 3, joy: 8, color: 0x8a4fc4, icon: '🧢' },
   { id: 'umbrellas', item: 'umbrella', upkeep: 8, goods: 2, staff: 1, entrance: [0, 1], category: 'shop', menu: 'facilities', sub: 'items', w: 1, h: 1, cost: 250, price: 5, capacity: 2, duration: 2, joy: 2, color: 0x4a7fd6, icon: '☂️' },
-  { id: 'info', item: 'map', upkeep: 10, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'facilities', sub: 'items', w: 1, h: 1, cost: 300, price: 2, capacity: 2, duration: 2, joy: 1, color: 0x2f6fb5, icon: 'ℹ️' },
+  { id: 'info', item: 'map', item2: { item: 'umbrella', price: 5, goods: 2 }, upkeep: 10, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'facilities', sub: 'items', w: 1, h: 1, cost: 300, price: 2, capacity: 2, duration: 2, joy: 1, color: 0x2f6fb5, icon: 'ℹ️' },
   decor({ id: 'tree', sub: 'plants', w: 1, h: 1, cost: 20, color: 0x3f8f3a, icon: '🌳' }),
   decor({ id: 'pine', sub: 'plants', w: 1, h: 1, cost: 25, color: 0x2f7040, icon: '🌲' }),
   decor({ id: 'bush', sub: 'plants', w: 1, h: 1, cost: 10, color: 0x4ea844, icon: '🌿' }),

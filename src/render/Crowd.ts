@@ -242,6 +242,8 @@ export class Crowd {
   private readonly q = new THREE.Quaternion();
   private readonly fwd = new THREE.Vector3();
   private readonly pos = { x: 0, y: 0 };
+  /** Scratch: a walker's drawn position and heading (Simulation.walkPose). */
+  private readonly walk = { x: 0, y: 0, dx: 0, dy: 0 };
   private readonly pose: Pose = { x: 0, y: 0, z: 0, yaw: 0, limbs: { legL: 0, legR: 0, armL: 0, armR: 0 }, bob: 0, sway: 0, visible: true };
   private readonly route = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
   /** Ride operators and vendors: the park uniform — white shirt, red vest with a yellow band, red cap. */
@@ -491,16 +493,19 @@ export class Crowd {
     }
     if (this.outFrom.size) this.outFrom.delete(g.id);
 
-    this.sim.position(g, this.pos);
-    p.x = this.pos.x;
-    p.z = this.pos.y;
-    p.y = PATH_TOP;
+    // Walking: along a curve through the corners (Simulation.walkPose), facing where the curve goes.
     if (g.next !== g.cell) {
-      const dx = (g.next % GRID_SIZE) - (g.cell % GRID_SIZE);
-      const dz = Math.floor(g.next / GRID_SIZE) - Math.floor(g.cell / GRID_SIZE);
-      this.yaws.set(g.id, Math.atan2(dx, dz));
-      this.walking(p, g, time);
+      this.sim.guestWalkPose(g, this.walk);
+      p.x = this.walk.x;
+      p.z = this.walk.y;
+      this.yaws.set(g.id, Math.atan2(this.walk.dx, this.walk.dy));
+    } else {
+      this.sim.position(g, this.pos);
+      p.x = this.pos.x;
+      p.z = this.pos.y;
     }
+    p.y = PATH_TOP;
+    if (g.next !== g.cell) this.walking(p, g, time);
     p.yaw = this.yaws.get(g.id) ?? 0;
     if (g.state === 'dancing') this.dancing(g, p, time);
     if (g.state === 'vandalizing') this.vandalizing(g, p, time);
@@ -700,6 +705,11 @@ export class Crowd {
           route.push(this.rimPts[s].set(this.rimC.x + Math.cos(a) * r, y, this.rimC.z + Math.sin(a) * r));
         }
         route.push(seat);
+      } else if (model.approach?.length) {
+        // To the clear point level with the seat first, then in (bumper cars parked in rows).
+        const near = model.approach[g.slot % model.approach.length].getWorldPosition(this.near);
+        near.y = PATH_TOP;
+        route.push(walkEnd, near, seat);
       } else route.push(walkEnd, seat);
     } else if (model.walk?.length) {
       // Walk-through: in up to the start of the walk (out from its end, see viaExit / exitWalkEnd).
@@ -775,6 +785,7 @@ export class Crowd {
   private readonly walkPts: THREE.Vector3[] = [];
   private readonly rimPts: THREE.Vector3[] = [];
   private readonly rimC = new THREE.Vector3();
+  private readonly near = new THREE.Vector3();
   private readonly rimE = new THREE.Vector3();
 
   /**
@@ -905,14 +916,18 @@ export class Crowd {
     p.x = this.wPos.x;
     p.y = PATH_TOP;
     p.z = this.wPos.y;
+    // Walking: round the corners like the guests do.
+    if (w.next !== w.cell) {
+      this.sim.workerWalkPose(w, this.walk);
+      p.x = this.walk.x;
+      p.z = this.walk.y;
+    }
     p.visible = true;
     p.bob = 0;
     p.sway = 0;
     this.setLimbs(p, 0, 0, 0, -0.35);
     if (w.next !== w.cell) {
-      const dx = (w.next % GRID_SIZE) - (w.cell % GRID_SIZE);
-      const dz = Math.floor(w.next / GRID_SIZE) - Math.floor(w.cell / GRID_SIZE);
-      this.yaws.set(-w.id, Math.atan2(dx, dz));
+      this.yaws.set(-w.id, Math.atan2(this.walk.dx, this.walk.dy));
       const s = Math.sin(time * 11 * w.speed + w.id) * 0.6;
       this.setLimbs(p, s, -s, -s * 0.8, -0.35);
       p.bob = Math.abs(Math.sin(time * 11 * w.speed + w.id)) * 0.02;

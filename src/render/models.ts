@@ -48,6 +48,11 @@ export interface Model {
    * their seat — instead of straight across. `center` and a point on the `edge` give the circle.
    */
   rim?: { center: THREE.Object3D; edge: THREE.Object3D };
+  /**
+   * One point per seat to walk to first, in the clear, before stepping into the seat (bumper cars parked in a row:
+   * up the free middle of the floor to the point level with the car, then in from the side, not through the others).
+   */
+  approach?: THREE.Object3D[];
   gate?: THREE.Object3D;
   walkEnd?: THREE.Object3D;
   /** Ride exit: gate on the edge next to the exit cell and the inner end of its walkway. */
@@ -475,6 +480,9 @@ const builders: Record<string, Builder> = {
     return {
       seats,
       sitting: true,
+      // Riders walk round the cream base, outside the horses, to the point level with their horse, then straight in
+      // (inner horses sit between outer ones) — not through the poles and the other horses.
+      rim: { center: anchor(g, 1, 0.12, 1), edge: anchor(g, 1.95, 0.12, 1) },
       update(t, p) {
         // Negative turn: the horses (facing +z along the circle) ride forwards, not backwards.
         // Two calm turns a session (it spun four times, too fast); horses rise and fall slowly.
@@ -730,6 +738,7 @@ const builders: Record<string, Builder> = {
     // between sessions, so the walkways from the gates stay clear.
     const cars: THREE.Group[] = [];
     const seats: THREE.Object3D[] = [];
+    const approach: THREE.Object3D[] = [];
     const parking: THREE.Vector3[] = [];
     const perSide = Math.ceil(def.capacity / 2);
     for (let i = 0; i < def.capacity; i++) {
@@ -748,6 +757,8 @@ const builders: Record<string, Builder> = {
       const side = i < perSide ? 0.42 : W - 0.42;
       const k = i % perSide;
       parking.push(v(side, 0.07, H * (0.2 + (perSide > 1 ? (k / (perSide - 1)) * 0.6 : 0.3))));
+      // Level with the parked car, a third of the way into the free middle of the floor.
+      approach.push(anchor(g, i < perSide ? side + 0.34 : side - 0.34, 0.07, parking[i].z));
     }
     const prev = cars.map(() => new THREE.Vector3());
     const place = (p: number | null) => {
@@ -768,7 +779,7 @@ const builders: Record<string, Builder> = {
       });
     };
     place(null);
-    return { seats, sitting: true, update: (_t, p) => place(p) };
+    return { seats, approach, sitting: true, update: (_t, p) => place(p) };
   },
 
   ghost(g, def) {

@@ -585,22 +585,26 @@ export class Ui {
     return row;
   }
 
-  private priceRow(b: Building, fair: number | null = null): HTMLElement {
+  /** Price stepper of a building; `second` — the price of its second item (a kiosk's umbrellas). */
+  private priceRow(b: Building, fair: number | null = null, second = false): HTMLElement {
     const r = el('div', 'panel-row price-row');
     const minus = el('button', 'step minus', '−');
     const plus = el('button', 'step plus', '+');
-    const value = el('b', '', this.price(b.price));
+    const now = second ? b.price2 : b.price;
+    const value = el('b', '', this.price(now));
     const set = (p: number) => {
-      b.price = Math.max(0, Math.min(MAX_PRICE, p));
+      const v = Math.max(0, Math.min(MAX_PRICE, p));
+      if (second) b.price2 = v;
+      else b.price = v;
       // "Turned away" counts refusals at the current price.
       b.refusals = 0;
       this.renderPanel();
     };
-    minus.addEventListener('click', () => set(b.price - 1));
-    plus.addEventListener('click', () => set(b.price + 1));
+    minus.addEventListener('click', () => set(now - 1));
+    plus.addEventListener('click', () => set(now + 1));
     const ctrl = el('span', 'stepper');
     ctrl.append(minus, value, plus);
-    const label = el('span', 'price-label', t('panel.price'));
+    const label = el('span', 'price-label', second ? t('panel.price.umbrella') : b.def.item2 && b.def.item === 'map' ? t('panel.price.map') : t('panel.price'));
     if (fair !== null) label.append(el('small', 'price-fair', `${t('panel.fair')}: ${this.price(fair)}`));
     r.append(label, ctrl);
     return r;
@@ -2128,7 +2132,11 @@ export class Ui {
         const free = el('div', 'panel-row price-row');
         free.append(el('span', '', t('panel.price')), el('b', '', t('panel.freeRide')));
         this.panel.append(free);
-      } else if (d.price || d.category !== 'facility') this.panel.append(this.priceRow(b, r && b.tested ? fairPrice(this.world, b) : null));
+      } else if (d.price || d.category !== 'facility') {
+        this.panel.append(this.priceRow(b, r && b.tested ? fairPrice(this.world, b) : null));
+        // A second item (a kiosk's umbrellas) has its own price.
+        if (d.item2) this.panel.append(this.priceRow(b, null, true));
+      }
       else {
         // Free (toilets, ATM): the price line in the same place as on paid buildings, outside the table.
         const free = el('div', 'panel-row price-row');
