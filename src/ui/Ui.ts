@@ -224,7 +224,7 @@ export class Ui {
     private readonly rig: CameraRig,
     onReset: () => void,
     fullscreen: Fullscreen | null = null,
-    /** Development only: is this the admin map (one of every building), and the switch to the other park. */
+    /** Admin tools (development, or `?admin` on the site): is this the admin map, and the switch to the other park. */
     dev: { adminMap: boolean; switchMap: () => void } | null = null,
   ) {
     root.innerHTML = '';
@@ -295,7 +295,8 @@ export class Ui {
     });
     settings.append(bubbles);
     // The published site (production build) has no cheats and no reset: those are for local development only.
-    if (import.meta.env.DEV) settings.append(researchAll, addMoney, reset);
+    // Cheats and reset: admin tools only (development, or `?admin` on the site) — players never see them.
+    if (dev) settings.append(researchAll, addMoney, reset);
     if (dev) {
       // Between the player's own park and the admin map with every building (development only).
       const map = el('button', 'help-btn');

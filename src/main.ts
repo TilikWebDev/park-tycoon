@@ -4,7 +4,7 @@ import { Simulation } from './game/Simulation';
 import { World, type SaveData } from './game/World';
 import { setLanguage } from './i18n';
 import { InputController } from './input/InputController';
-import { LocalPlatform, SAVE_SLOT } from './platform/LocalPlatform';
+import { ADMIN_PARAM, LocalPlatform, SAVE_SLOT } from './platform/LocalPlatform';
 import { ParkView } from './render/ParkView';
 import { Ui } from './ui/Ui';
 
@@ -36,9 +36,12 @@ if (raw) {
     saved = null;
   }
 }
-// Development: the admin map (one of every building, ⚙️ → "Admin map") is built again when something is missing
-// from it — a fresh one, or a building added to the game since.
-const adminMap = import.meta.env.DEV && SAVE_SLOT === 'admin';
+// Admin tools — the admin map switch and the cheats in ⚙️: in development, and on the published site with `?admin`
+// in the address (`?admin` — the admin map, `?admin=game` — the player's park); players never see them.
+const adminTools = import.meta.env.DEV || ADMIN_PARAM;
+// The admin map (one of every building) is built again when something is missing from it — a fresh one, or a
+// building added to the game since.
+const adminMap = adminTools && SAVE_SLOT === 'admin';
 if (adminMap) {
   const showcase = await import('./dev/showcase');
   if (!showcase.showcaseComplete(world)) {
@@ -48,11 +51,11 @@ if (adminMap) {
     if (missing.length) console.warn('Admin map: no room for', missing.join(', '));
   }
 }
-/** Development: between the player's park and the admin map (the page reloads into the other save slot). */
+/** Between the player's park and the admin map (the page reloads into the other save slot, admin tools stay on). */
 const switchMap = () => {
   const url = new URL(location.href);
-  if (adminMap) url.searchParams.delete('save');
-  else url.searchParams.set('save', 'admin');
+  url.searchParams.delete('save');
+  url.searchParams.set('admin', adminMap ? 'game' : '');
   location.href = url.toString();
 };
 
@@ -80,7 +83,7 @@ const ui = new Ui(
     location.reload();
   },
   platform.fullscreen,
-  import.meta.env.DEV ? { adminMap, switchMap } : null,
+  adminTools ? { adminMap, switchMap } : null,
 );
 const input = new InputController(view, world, ui);
 ui.onGuestSelection((id, follow, firstPerson) => {

@@ -2,8 +2,13 @@ import type { Fullscreen, Platform } from './Platform';
 
 /**
  * `?save=name` in the address keeps a separate park under its own key (for testing without touching the main park).
+ * `?admin` opens the admin map (slot "admin", one of every building), `?admin=game` the player's own park with the
+ * admin tools — on the published site too (main.ts).
  */
-const SLOT = new URLSearchParams(location.search).get('save')?.replace(/[^\w-]/g, '');
+const PARAMS = new URLSearchParams(location.search);
+/** The address asks for the admin tools (`?admin…`). */
+export const ADMIN_PARAM = PARAMS.has('admin');
+const SLOT = (PARAMS.get('save') ?? (ADMIN_PARAM && PARAMS.get('admin') !== 'game' ? 'admin' : undefined))?.replace(/[^\w-]/g, '');
 export const SAVE_KEY = SLOT ? `park-tycoon-save-${SLOT}` : 'park-tycoon-save';
 /** The separate park in use (`?save=name`), or null for the player's own park. */
 export const SAVE_SLOT: string | null = SLOT || null;
