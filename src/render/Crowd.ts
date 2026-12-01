@@ -734,8 +734,11 @@ export class Crowd {
       const len = Math.hypot(nx, nz) || 1;
       nx /= len;
       nz /= len;
-      const lateral = (g.slot - (b.def.capacity - 1) / 2) * 0.22;
-      route[1].set(gate.x + nx * 0.16 - nz * lateral, PATH_TOP, gate.z + nz * 0.16 + nx * lateral);
+      // Three side by side at the counter, more customers in a row behind them.
+      const perRow = Math.min(3, b.def.capacity);
+      const lateral = ((g.slot % perRow) - (perRow - 1) / 2) * 0.24;
+      const back = 0.16 + Math.floor(g.slot / perRow) * 0.24;
+      route[1].set(gate.x + nx * back - nz * lateral, PATH_TOP, gate.z + nz * back + nx * lateral);
       seatYaw = Math.atan2(-nx, -nz);
     }
 

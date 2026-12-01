@@ -276,7 +276,8 @@ export function walkInTime(def: BuildingDef): number {
 // Slowed down with the walking pace (×0.75 when guests started to stroll instead of run, 2026-11-29).
 // v0.54: hunger, thirst and the toilet ×0.6 — they came back every ~2.5 minutes, so a guest spent the visit in stall
 // and toilet lines (38 % of the time queuing) and rode 1.1 times; RCT guests eat and drink a couple of times a visit.
-const NEED_RATE: Record<Need, number> = { fun: 0.42, hunger: 0.2, thirst: 0.23, bladder: 0.23, rest: 0.34 };
+// v0.54.8: ×0.85 with the slower walk (ways take longer; without it sad leavers went 13 % → 20 %).
+const NEED_RATE: Record<Need, number> = { fun: 0.357, hunger: 0.17, thirst: 0.196, bladder: 0.196, rest: 0.289 };
 /** Happiness lost per second for each need at 90 or more. */
 const NEED_URGENT_ANNOYANCE = 0.7;
 /** From this value a guest goes looking for a building that satisfies the need. */
@@ -550,6 +551,10 @@ const STEP_TURN_TIME = 0.5;
 /** A ride starts once at least half the seats are taken and MIN_LOAD passed, or MAX_LOAD after the first rider, or when full. */
 const MIN_LOAD = 4;
 const MAX_LOAD = 12;
+/** "Wait for a full load" (Building `loadMode` 2): departs anyway after this many seconds with whoever is on. */
+const FULL_LOAD_MAX = 30;
+/** Before a ride has done two sessions, a cycle is guessed: the ride time plus this (loading, getting off). */
+const CYCLE_GUESS_EXTRA = 12;
 
 const SHIRTS = [0xe74c3c, 0x3498db, 0xf1c40f, 0x9b59b6, 0x1abc9c, 0xe67e22, 0xff6fa8, 0x2ecc71, 0xffffff, 0x34495e];
 const PANTS = [0x2c3e50, 0x34495e, 0x1f4e79, 0x5d4037, 0x6d6d6d, 0x1b1b1b, 0x8d6e63];
@@ -582,10 +587,13 @@ const GROUP_GAP = 1.6;
  * Walking pace, cells per second: an unhurried stroll (it used to be 1.2–1.8, guests looked like they were running).
  * Staff walk a little faster than guests.
  */
-const ADULT_SPEED: [number, number] = [0.8, 1.15];
-const KID_SPEED: [number, number] = [0.7, 0.95];
-const ELDER_SPEED: [number, number] = [0.55, 0.75];
-const STAFF_SPEED: [number, number] = [0.9, 1.1];
+// A cell is about 3 m (a guest is ~0.57 of it tall): 0.6–0.8 cells/s ≈ 2 m/s, an easy walk. v0.54.8: it was
+// 0.8–1.15 (≈ 3 m/s, a jog) — the user: "people walk far too fast". A slower stroll (0.45–0.6) was tried on the
+// balance stand: every way takes longer, mood drains per second pile up — sad leavers 13 % → 23 %, profit −35 %.
+const ADULT_SPEED: [number, number] = [0.6, 0.8];
+const KID_SPEED: [number, number] = [0.52, 0.7];
+const ELDER_SPEED: [number, number] = [0.4, 0.52];
+const STAFF_SPEED: [number, number] = [0.65, 0.8];
 
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
 const pick = <T>(a: T[]) => a[(Math.random() * a.length) | 0];
@@ -615,7 +623,9 @@ export class Simulation {
   readonly awardEvents: AwardKind[] = [];
   /**
    * RCT's "queue full" flag: rides a guest walked up to and found the line full. Guests choosing a ride skip them until
-   * someone gets into the line again. Not saved (it settles within seconds).
+   * someone gets into the line again, or the line has room for a tile's worth again (`updateRide`). Not saved.
+   * v0.54.8: only joining cleared it — a ride off the main paths, which nobody passed by, stayed "full" with an empty
+   * line for good, and nobody went there (the user's spiral slide and haunted house).
    */
   private readonly queueFull = new Set<number>();
   /** Guests turned away by a full ride line lately: [time, ride id], oldest first (the player's notice counts them). */
@@ -704,6 +714,8 @@ export class Simulation {
       const g: Guest = { ...template, ...sg, needs: { ...template.needs, ...sg.needs } };
       if (g.trash === null || typeof g.trash !== 'number') g.trash = NaN;
       if (!Array.isArray(g.route)) g.route = [];
+      // Saved before v0.54.8 (guests jogged at up to 1.15 cells/s): down to the walking pace of now.
+      if (g.speed > ADULT_SPEED[1]) g.speed *= 0.7;
       if (!Array.isArray(g.thoughts)) g.thoughts = [];
       if (!Array.isArray(g.visited)) g.visited = [];
       if (!(g.cell >= 0 && g.cell < cells)) g.cell = world.entrance;
@@ -714,6 +726,7 @@ export class Simulation {
     for (const sw of Array.isArray(d.w) ? d.w : []) {
       if (!sw || typeof sw.id !== 'number' || !STAFF_KINDS.includes(sw.kind)) continue;
       // Saves before patrol zones (v0.50): the whole park.
+      if (sw.speed > STAFF_SPEED[1]) sw.speed *= 0.73; // saved before v0.54.8: faster staff
       const w: Worker = { ...sw, route: Array.isArray(sw.route) ? sw.route : [], zoneId: world.zones.some((z) => z.id === sw.zoneId) ? sw.zoneId : 0, jobs: +sw.jobs || 0, repairs: +sw.repairs || 0, xp: typeof sw.xp === 'number' ? sw.xp : (+sw.jobs || 0) + 2 * (+sw.repairs || 0) };
       if (!(w.cell >= 0 && w.cell < cells)) w.cell = w.next = w.prevCell = world.entrance;
       this.workers.push(w);
@@ -1227,12 +1240,31 @@ export class Simulation {
       // nobody else is about to get in (the first in line isn't at the front yet).
       const front = b.queue.length ? this.byId.get(b.queue[0]) : undefined;
       const coming = !!front && front.qDist <= QUEUE_SPACING;
-      if (b.phaseTime >= MAX_LOAD) return; // boarding is over: no more turning, the ride starts
+      if (b.phaseTime >= this.maxLoad(b)) return; // boarding is over: no more turning, the ride starts
       if (here.length && here.every((g) => g.state === 'inside') && (!free(bottom) || !coming)) this.turnTo(b, free);
     } else if ((b.phase === 'unloading' || b.phase === 'broken') && !here.length) this.turnTo(b, taken);
   }
 
+  /** Seconds a loading ride waits at most before it departs with whoever is on (longer when it waits for a full load). */
+  private maxLoad(b: Building): number {
+    return b.loadMode === 2 ? FULL_LOAD_MAX : MAX_LOAD;
+  }
+
+  /** Per ride: when it last departed and a running average of the time from one departure to the next. */
+  private readonly departures = new Map<number, { at: number; cycle: number }>();
+
+  /**
+   * Rides: about how many seconds the last guest in line waits (RCT shows the queue time in the ride window): the
+   * loads ahead of them times a cycle — measured, or guessed until the ride has gone round twice. Null for others.
+   */
+  waitTime(b: Building): number | null {
+    if (b.def.category !== 'ride') return null;
+    const cycle = this.departures.get(b.id)?.cycle || b.def.duration + CYCLE_GUESS_EXTRA;
+    return Math.round((b.queue.length / Math.max(1, b.def.capacity)) * cycle);
+  }
+
   private updateRide(b: Building, dt: number): void {
+    if (this.queueFull.has(b.id) && b.queue.length <= this.queuePlaces(b) - PER_TILE) this.queueFull.delete(b.id);
     // Stopped with riders on it: the session clock stands still until the repair.
     if (!(b.phase === 'broken' && b.breakdown === 'stop')) b.phaseTime += dt;
     // A place held by nobody (a guest who is gone, or who is somewhere else now) is free again: otherwise it stays
@@ -1279,10 +1311,19 @@ export class Simulation {
         const boarding = riders.length - seated;
         if (riders.length === 0) b.phaseTime = 0; // the load timer starts with the first rider
         const full = seated === b.def.capacity;
-        const enough = seated >= Math.ceil(b.def.capacity / 2) && b.phaseTime >= MIN_LOAD;
+        // The player's setting (RCT "wait for … load"): go with anyone / half full / full only.
+        const want = b.loadMode === 0 ? 1 : b.loadMode === 2 ? b.def.capacity : Math.ceil(b.def.capacity / 2);
+        const enough = seated >= want && b.phaseTime >= MIN_LOAD;
         // A step-loading wheel doesn't start while it is still turning to the next place.
         const still = !b.def.stepLoad || b.turn === b.turnGoal;
-        if (seated > 0 && boarding === 0 && still && (full || enough || b.phaseTime >= MAX_LOAD)) {
+        if (seated > 0 && boarding === 0 && still && (full || enough || b.phaseTime >= this.maxLoad(b))) {
+          // How long a whole cycle takes (departure to departure), for the wait shown in the ride window.
+          const last = this.departures.get(b.id);
+          if (last) {
+            const cycle = this.time - last.at;
+            last.cycle = last.cycle ? last.cycle * 0.6 + cycle * 0.4 : cycle;
+            last.at = this.time;
+          } else this.departures.set(b.id, { at: this.time, cycle: 0 });
           b.phase = 'running';
           b.phaseTime = 0;
           // A worn ride may stop with an emergency somewhere in this session.
@@ -2658,7 +2699,7 @@ export class Simulation {
     // A Ferris wheel takes guests only into the empty place at the bottom; other rides into any free place.
     const bottom = b.def.stepLoad ? this.bottomSlot(b) : -1;
     // A wheel loading for MAX_LOAD already takes nobody more: it goes with whoever is on (the line waits for the next).
-    const closed = b.def.stepLoad && b.phaseTime >= MAX_LOAD;
+    const closed = b.def.stepLoad && b.phaseTime >= this.maxLoad(b);
     const slot = b.def.stepLoad ? (bottom >= 0 && !closed ? (this.seatsOf(b, bottom).find((s) => b.slots[s] === 0) ?? -1) : -1) : b.slots.indexOf(0);
     // A ride waiting to be refurbished takes nobody more on (the line waits).
     if (place === 0 && g.qDist <= 0.01 && slot >= 0 && (!isRide || (b.phase === 'loading' && !b.refurbish))) {
@@ -2841,6 +2882,21 @@ export class Simulation {
   // ---------- what a guest knows of the park (RCT: without a map only what they have seen) ----------
 
   /** Does the guest know of this building (seen it, been there, or has a map)? */
+  /**
+   * Share (0..1) of the guests in the park who know of this building (have seen it or carry a map) — the ride window
+   * shows it: a ride few guests know of stands empty however good it is. Null with nobody in the park.
+   */
+  awareness(b: Building): number | null {
+    let all = 0;
+    let know = 0;
+    for (const g of this.guests) {
+      if (g.state === 'arriving' || g.state === 'departing' || g.state === 'gone') continue;
+      all++;
+      if (this.knows(g, b)) know++;
+    }
+    return all ? know / all : null;
+  }
+
   private knows(g: Guest, b: Building): boolean {
     return g.map || g.known.includes(b.id);
   }

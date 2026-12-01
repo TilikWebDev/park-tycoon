@@ -102,6 +102,11 @@ export interface Building {
   stopAt: number;
   /** Refurbishing is paid for: done as soon as nobody is on the ride (Simulation `updateRide`). */
   refurbish: boolean;
+  /**
+   * Rides: when a loaded ride departs (RCT's "wait for … load"): 0 — as soon as someone is on, 1 — half full (the
+   * default), 2 — full (but not longer than FULL_LOAD_MAX). See Simulation `updateRide`.
+   */
+  loadMode: number;
 }
 
 export type Breakdown = '' | 'stop' | 'worn';
@@ -208,6 +213,8 @@ export interface BuildingLive {
   sa?: number;
   /** v11: refurbishing paid for and waiting. */
   rb?: 1;
+  /** v13: when the ride departs (Building `loadMode`). */
+  lm?: number;
 }
 const RIDE_PHASES: RidePhase[] = ['testing', 'loading', 'running', 'unloading', 'broken'];
 
@@ -951,6 +958,7 @@ export class World {
       breakdown: '',
       stopAt: -1,
       refurbish: false,
+      loadMode: 1,
     };
     this.fill(b, BUILDING, b.id);
     this.buildings.set(b.id, b);
@@ -1212,7 +1220,7 @@ export class World {
       buildings: [...this.buildings.values()].map((b) => ({ d: b.def.id, x: b.x, y: b.y, r: b.rot, n: b.visits, m: b.revenue, p: b.price, ...(b.def.item2 ? { p2: b.price2 } : {}), bt: b.built,
         ...(b.def.category === 'ride' ? { rl: Math.round(b.reliability * 10) / 10, ins: b.inspected, bd: b.breakdowns, ...(b.phase === 'broken' ? { brk: 1 as const } : {}) } : {}),
         i: b.id,
-        st: { ph: b.phase, pt: b.phaseTime, q: b.queue, s: b.slots, pd: b.pending, rf: b.refusals, tn: b.turn, tg: b.turnGoal, dt: b.downtime, ok: b.tested, iv: b.inspectEvery, bk: b.breakdown, sa: b.stopAt, ...(b.refurbish ? { rb: 1 as const } : {}) },
+        st: { ph: b.phase, pt: b.phaseTime, q: b.queue, s: b.slots, pd: b.pending, rf: b.refusals, tn: b.turn, tg: b.turnGoal, dt: b.downtime, ok: b.tested, iv: b.inspectEvery, bk: b.breakdown, sa: b.stopAt, ...(b.refurbish ? { rb: 1 as const } : {}), lm: b.loadMode },
       })),
       t: this.time,
       litter: this.sparse(this.litter),
@@ -1352,6 +1360,7 @@ export class World {
         else if (b.phase === 'broken') b.breakdown = 'worn';
         if (typeof st.sa === 'number' && b.phase === 'running') b.stopAt = st.sa;
         b.refurbish = st.rb === 1;
+        if (typeof st.lm === 'number' && st.lm >= 0 && st.lm <= 2) b.loadMode = st.lm | 0;
       } else if (b.phase === 'broken') b.breakdown = 'worn';
     }
     this.cells[this.entrance] = PATH;

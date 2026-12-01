@@ -1758,6 +1758,11 @@ body {
   gap: 5px;
 }
 
+/* Departure buttons: three in a row. */
+.load-btns {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .inspect-btn {
   padding: 6px 2px;
   font-size: 11.5px;

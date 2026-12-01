@@ -35,4 +35,4 @@ export const REFUND_RATE = 0.5;
  * v4: research saves the researched ids, current item and priorities (v3 — a count in fixed order).
  * v5: turns of bins / lamps / benches (`it`); older saves load with nothing turned.
  */
-export const SAVE_VERSION = 12;
+export const SAVE_VERSION = 13;

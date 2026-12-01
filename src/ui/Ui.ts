@@ -570,6 +570,23 @@ export class Ui {
 
   /** Price with − / + buttons; guests compare it with the fair price (shown next to it for rides). */
   /** Rides: how often mechanics inspect it (RCT's inspection interval), four buttons in a row. */
+  /** Rides: when a loaded ride departs (RCT "wait for … load"): at once / half full / full; three buttons in a row. */
+  private loadRow(b: Building): HTMLElement {
+    const row = el('div', 'panel-row inspect-row');
+    row.append(el('span', '', t('panel.depart')));
+    const btns = el('span', 'inspect-btns load-btns');
+    for (let k = 0; k < 3; k++) {
+      const btn = el('button', `chip-btn inspect-btn${b.loadMode === k ? ' on' : ''}`, t(`depart.${k}` as 'depart.0'));
+      btn.addEventListener('click', () => {
+        b.loadMode = k;
+        this.renderPanel();
+      });
+      btns.append(btn);
+    }
+    row.append(btns);
+    return row;
+  }
+
   private inspectRow(b: Building): HTMLElement {
     const row = el('div', 'panel-row inspect-row');
     row.append(el('span', '', t('panel.inspectEvery')));
@@ -2106,7 +2123,8 @@ export class Ui {
       b.id, b.phase, b.slots.filter(Boolean).length, b.visits, b.revenue, this.world.hasEntrance(b), b.price, b.refusals,
       b.tested, r?.excitement, fairPrice(this.world, b), Math.floor(ageMonths(this.world, b)), b.queue.length,
       this.world.hasExit(b), this.sim.queuePlaces(b), Math.round(b.reliability), b.breakdowns,
-      Math.floor((this.world.time - b.inspected) / DAY_SECONDS), b.inspectEvery, b.breakdown,
+      Math.floor((this.world.time - b.inspected) / DAY_SECONDS), b.inspectEvery, b.breakdown, b.loadMode,
+      Math.round((this.sim.waitTime(b) ?? 0) / 5), Math.round((this.sim.awareness(b) ?? 0) * 20),
       b.phase === 'broken' ? this.sim.repairStatus(b) : '', b.refurbish,
     ].join('|');
     if (key === this.panelKey && this.panel.childElementCount) return;
@@ -2130,6 +2148,12 @@ export class Ui {
       };
       chip('👥', t('panel.load'), `${occupied}/${d.capacity}`);
       chip('⏳', t('panel.queue'), `${b.queue.length}/${this.sim.queuePlaces(b)}`);
+      // Rides: about how long the last one in line waits (RCT shows the queue time), rounded to 5 s.
+      const wait = this.sim.waitTime(b);
+      if (wait !== null) chip('⏱', t('panel.wait'), `~${Math.round(wait / 5) * 5} ${t('unit.sec')}`);
+      // How many guests know of it (without a map, only what they have seen): explains an empty ride far off the way.
+      const aware = d.category === 'ride' ? this.sim.awareness(b) : null;
+      if (aware !== null) chip('👁', t('panel.aware'), `${Math.round(aware * 100)}%`);
       this.panel.append(status);
       // Ride ratings: three small labeled meters side by side.
       if (r) {
@@ -2183,7 +2207,7 @@ export class Ui {
         facts.push([t('panel.refusals'), this.fmt.format(b.refusals)]);
       }
       this.panel.append(this.facts(facts));
-      if (r) this.panel.append(this.inspectRow(b));
+      if (r) this.panel.append(this.loadRow(b), this.inspectRow(b));
     }
     if (d.entrance && !this.world.hasEntrance(b)) {
       this.panel.append(el('div', 'ctx-warn', `⚠️ ${t(needsQueue(d) ? 'warn.needQueue' : 'warn.noEntrance')}`));
