@@ -40,6 +40,9 @@ export type GuestState =
   | 'departing'
   | 'gone';
 
+/** Lost the ground on a ride that still stands there (moved by a cell): how far (cells) to look for free ground. */
+const LAND_SEARCH = 6;
+
 export interface Guest {
   id: number;
   /** Off the paths (the ground was lifted from under them): walking over the grass to a path (`strandStep`). */
@@ -1450,7 +1453,11 @@ export class Simulation {
           g.offX = (Math.random() - 0.5) * 0.5;
           g.offY = (Math.random() - 0.5) * 0.5;
         }
-        return this.toIdle(g);
+        this.toIdle(g);
+        // Off the paths now: falling from this very tick (a tick as an idle guest on the ride's old cells was drawn
+        // as a jump there before the fall).
+        if (this.world.cells[g.cell] !== PATH && this.strandStep(g, g.speed, 0)) g.state = 'walking';
+        return;
       }
       if (g.state === 'entering') this.entering(g, b, dt);
       else if (g.state === 'inside') this.inside(g, b, dt);
@@ -3288,6 +3295,12 @@ export class Simulation {
   private strandStep(p: Guest | Worker, speed: number, dt: number): boolean | null {
     const cells = this.world.cells;
     if (!p.strand) {
+      // Caught between two cells: they stay on the nearer one (snapping back to where the step began looked like a
+      // jump).
+      if (p.next !== p.cell && p.progress > 0.5) {
+        p.prevCell = p.cell;
+        p.cell = p.next;
+      }
       const route = strandRoute(this.world, p.cell);
       if (!route) return null;
       p.strand = true;
@@ -3320,6 +3333,47 @@ export class Simulation {
       }
     }
     return true;
+  }
+
+  /**
+   * The renderer saw exactly where a guest who just lost the ground was drawn (on a lifted ride's seat, mid-step on a
+   * lifted tile): they land right there — that cell, offset to the spot — and walk to a path from it.
+   */
+  landAt(g: Guest, x: number, z: number): void {
+    if (!g.strand) return;
+    const cx = Math.floor(x);
+    const cz = Math.floor(z);
+    if (cx < 0 || cz < 0 || cx >= GRID_SIZE || cz >= GRID_SIZE) return;
+    // Right under them, or (a ride moved by a cell still stands there) the nearest free cell: they drop off its edge.
+    let c = -1;
+    let best = Infinity;
+    for (let r = 0; r <= LAND_SEARCH && c < 0; r++) {
+      for (let dz = -r; dz <= r; dz++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+          const nx = cx + dx;
+          const nz = cz + dz;
+          if (nx < 0 || nz < 0 || nx >= GRID_SIZE || nz >= GRID_SIZE) continue;
+          const n = nz * GRID_SIZE + nx;
+          if (this.world.cells[n] === BUILDING) continue;
+          const d = Math.hypot(nx + 0.5 - x, nz + 0.5 - z);
+          if (d < best) {
+            best = d;
+            c = n;
+          }
+        }
+      }
+    }
+    if (c < 0) return;
+    const route = this.world.cells[c] === PATH ? [] : strandRoute(this.world, c);
+    if (!route) return;
+    const lx = c % GRID_SIZE;
+    const lz = (c / GRID_SIZE) | 0;
+    g.cell = g.next = g.prevCell = c;
+    g.progress = 0;
+    g.offX = Math.max(-0.45, Math.min(0.45, x - lx - 0.5));
+    g.offY = Math.max(-0.45, Math.min(0.45, z - lz - 0.5));
+    g.route = route;
   }
 
   /** A worker off the paths walks to one first (true while on the way); with no path left, back to the gate. */

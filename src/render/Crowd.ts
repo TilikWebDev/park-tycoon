@@ -27,8 +27,16 @@ const MAX = 3000;
 /** Adult body measures (world units, feet at 0). A sitting person's hips are at the seat anchor. */
 const HIP = 0.25;
 const SHOULDER = 0.43;
-const NECK = 0.445;
+const NECK = 0.47;
 const PATH_TOP = 0.05;
+/** A fall when the ground is taken away: how long (s) and how high the little hop at its start is. */
+const FALL_TIME = 0.5;
+const FALL_HOP = 0.16;
+/** A last drawn spot older than this (s) is stale (they were hidden since); unseen riders fall from this high. */
+const FALL_FRESH = 0.5;
+const FALL_UNSEEN = 0.5;
+/** A person's forward axis (local): the walking lean turns around it. */
+const FORWARD = new THREE.Vector3(0, 0, 1);
 /** Children: smaller body, relatively bigger head. */
 const KID_SCALE = 0.64;
 /** Walking round a ride's rim: one waypoint every this many radians. */
@@ -58,7 +66,7 @@ const EASED_STATES = new Set<GuestState>(['idle', 'walking', 'queuing', 'unqueui
 const EASE_TIME = 0.25;
 const EASE_MAX = 1.2;
 /** Head size of people (hair and caps with it) relative to the body: a little smaller than the old chibi heads. */
-const HEAD_SCALE = 0.72;
+const HEAD_SCALE = 0.55;
 
 /** Overall size of a person: children smaller, everyone scaled by PERSON_SCALE. */
 /** Teenagers: between kids and adults. */
@@ -139,15 +147,22 @@ const PARTS: PartDef[] = [
   { geo: sph(0.043, 0, -0.232, 0.018, 1, 0.6, 1.45), color: (l) => l.shoes, group: 'body', at: [-0.048, HIP, 0], limb: 'legL' },
   { geo: sph(0.043, 0, -0.232, 0.018, 1, 0.6, 1.45), color: (l) => l.shoes, group: 'body', at: [0.048, HIP, 0], limb: 'legR' },
   // Soft rounded torso with a waistband in the pants color.
-  { geo: rb(0.2, 0.2, 0.14, 0, 0.095, 0, 0.06), color: (l) => l.shirt, group: 'body', at: [0, HIP, 0] },
-  { geo: rb(0.206, 0.04, 0.146, 0, 0.02, 0, 0.018), color: (l) => l.pants, group: 'body', at: [0, HIP, 0] },
+  // Torso: wider at the shoulders, narrower at the waist (a tapered oval), round shoulders, a short neck.
+  { geo: new THREE.CylinderGeometry(0.1, 0.078, 0.19, 16).scale(1, 1, 0.62).translate(0, 0.095, 0), color: (l) => l.shirt, group: 'body', at: [0, HIP, 0] },
+  { geo: sph(0.042, -0.072, 0.18, 0, 1, 0.8, 1), color: (l) => l.shirt, group: 'body', at: [0, HIP, 0] },
+  { geo: sph(0.042, 0.072, 0.18, 0, 1, 0.8, 1), color: (l) => l.shirt, group: 'body', at: [0, HIP, 0] },
+  { geo: new THREE.CylinderGeometry(0.022, 0.026, 0.05, 10).translate(0, -0.012, 0), color: (l) => l.skin, group: 'body', at: [0, NECK, 0] },
+  { geo: new THREE.CylinderGeometry(0.08, 0.084, 0.045, 16).scale(1, 1, 0.66).translate(0, 0.015, 0), color: (l) => l.pants, group: 'body', at: [0, HIP, 0] },
   // Sleeves and round hands swing from the shoulder.
-  { geo: caps(0.03, 0.13, 0, -0.075, 0), color: (l) => l.shirt, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL' },
-  { geo: caps(0.03, 0.13, 0, -0.075, 0), color: (l) => l.shirt, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR' },
-  { geo: sph(0.028, 0, -0.18, 0), color: (l) => l.skin, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL' },
-  { geo: sph(0.028, 0, -0.18, 0), color: (l) => l.skin, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR' },
+  { geo: caps(0.027, 0.13, 0, -0.075, 0), color: (l) => l.shirt, group: 'body', at: [-0.118, SHOULDER, 0], limb: 'armL' },
+  { geo: caps(0.027, 0.13, 0, -0.075, 0), color: (l) => l.shirt, group: 'body', at: [0.118, SHOULDER, 0], limb: 'armR' },
+  { geo: sph(0.027, 0, -0.18, 0), color: (l) => l.skin, group: 'body', at: [-0.118, SHOULDER, 0], limb: 'armL' },
+  { geo: sph(0.027, 0, -0.18, 0), color: (l) => l.skin, group: 'body', at: [0.118, SHOULDER, 0], limb: 'armR' },
   // Round head with a simple friendly face: oval eyes, pink cheeks, a small smile. Scaled around the neck.
-  { geo: sph(0.105, 0, 0.1, 0), color: (l) => l.skin, group: 'head', at: [0, NECK, 0] },
+  { geo: sph(0.105, 0, 0.1, 0, 0.94, 1.06, 0.98), color: (l) => l.skin, group: 'head', at: [0, NECK, 0] },
+  // Small ears on the sides.
+  { geo: sph(0.024, -0.098, 0.095, -0.005, 0.55, 1, 0.85), color: (l) => l.skin, group: 'head', at: [0, NECK, 0] },
+  { geo: sph(0.024, 0.098, 0.095, -0.005, 0.55, 1, 0.85), color: (l) => l.skin, group: 'head', at: [0, NECK, 0] },
   { geo: sph(0.016, -0.038, 0.115, 0.098, 1, 1.35, 0.6), color: () => EYES, group: 'head', at: [0, NECK, 0] },
   { geo: sph(0.016, 0.038, 0.115, 0.098, 1, 1.35, 0.6), color: () => EYES, group: 'head', at: [0, NECK, 0] },
   { geo: sph(0.017, -0.062, 0.078, 0.082, 1, 0.75, 0.5), color: () => CHEEKS, group: 'head', at: [0, NECK, 0] },
@@ -158,9 +173,26 @@ const PARTS: PartDef[] = [
     group: 'head',
     at: [0, NECK, 0],
   },
-  // Hair: a cap over the top and back (short), plus a long fall for long hair; baseball cap with a brim.
-  { geo: hairCap(0.112, 0.52, 0, 0.1, -0.01).rotateX(-0.35), color: (l) => l.hair, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle < 2 },
-  { geo: rb(0.2, 0.22, 0.07, 0, 0.07, -0.065, 0.035), color: (l) => l.hair, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle === 1 },
+  // Hair (all of it above the eyes and behind the ears, never over the face): a cap over the top and back, tilted so
+  // it sits higher at the forehead; a small tuft on top at the front. Long hair: the same, plus a soft fall at the
+  // back down to the neck, no wider than the head. Balding elders: a band of hair round the back only.
+  // The cap is tilted round the head's own centre (tilted round the neck it slid back off the forehead).
+  {
+    geo: new THREE.SphereGeometry(0.114, 20, 10, 0, Math.PI * 2, 0, Math.PI * 0.45).scale(0.96, 1.02, 1).rotateX(-0.3).translate(0, 0.1, 0),
+    color: (l) => l.hair,
+    group: 'head',
+    at: [0, NECK, 0],
+    show: (l) => l.hairStyle < 2,
+  },
+  { geo: sph(0.042, 0.025, 0.202, 0.035, 1.35, 0.55, 1.1), color: (l) => l.hair, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle < 2 },
+  { geo: sph(0.09, 0, 0.075, -0.058, 1.0, 1.3, 0.62), color: (l) => l.hair, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle === 1 },
+  {
+    geo: new THREE.SphereGeometry(0.108, 18, 6, Math.PI * 1.12, Math.PI * 0.76, Math.PI * 0.4, Math.PI * 0.2).translate(0, 0.1, 0),
+    color: (l) => l.hair,
+    group: 'head',
+    at: [0, NECK, 0],
+    show: (l) => l.hairStyle === 2 && !l.costume,
+  },
   { geo: hairCap(0.114, 0.47, 0, 0.11, 0), color: (l) => l.cap, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle === 3 },
   { geo: sph(0.09, 0, 0.16, 0.1, 1, 0.16, 0.85), color: (l) => l.cap, group: 'head', at: [0, NECK, 0], show: (l) => l.hairStyle === 3 },
   // Staff vest over the torso, with a reflective band across it.
@@ -202,6 +234,8 @@ interface Pose {
   limbs: Record<Limb, number>;
   bob: number;
   sway: number;
+  /** Side-to-side lean of the whole person while walking (radians); reset to 0 after each draw. */
+  roll?: number;
   visible: boolean;
 }
 
@@ -247,6 +281,11 @@ export class Crowd {
   private readonly pos = { x: 0, y: 0 };
   /** Scratch: a walker's drawn position and heading (Simulation.walkPose). */
   private readonly walk = { x: 0, y: 0, dx: 0, dy: 0 };
+  private readonly qRoll = new THREE.Quaternion();
+  /** Where each guest was last drawn (a falling guest starts from there), who is falling, and who already fell. */
+  private readonly lastAt = new Map<number, [number, number, number, number]>();
+  private readonly falls = new Map<number, { x: number; y: number; z: number; t0: number }>();
+  private readonly fell = new Set<number>();
   private readonly pose: Pose = { x: 0, y: 0, z: 0, yaw: 0, limbs: { legL: 0, legR: 0, armL: 0, armR: 0 }, bob: 0, sway: 0, visible: true };
   private readonly route = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
   /** Ride operators and vendors: the park uniform — white shirt, red vest with a yellow band, red cap. */
@@ -343,6 +382,8 @@ export class Crowd {
     // Mascot costumes keep their big heads (headScale); people get HEAD_SCALE.
     const head = (look.kid ? KID_HEAD : look.teen ? TEEN_HEAD : 1) * (look.headScale ?? HEAD_SCALE);
     this.q.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, p.yaw);
+    if (p.roll) this.q.multiply(this.qRoll.setFromAxisAngle(FORWARD, p.roll));
+    p.roll = 0;
     this.base.compose(this.v.set(p.x, p.y, p.z), this.q, this.s.set(scale, scale, scale));
     // People are a bit slimmer than they are tall (body, arms, legs and what they hold — not the head); mascot
     // costumes stay round.
@@ -371,13 +412,19 @@ export class Crowd {
     p.limbs.armR = armR;
   }
 
+  /**
+   * Walking: legs swing from the hip, the arms swing less and against the legs, the body rises softly at each step
+   * (twice a stride) and leans a little over the foot it stands on. The elderly take shorter, slower steps.
+   */
   private walking(p: Pose, g: Guest, time: number): void {
-    const phase = time * (g.kid ? 14 : 11) * g.speed + g.id;
-    // The elderly take shorter steps.
-    const s = Math.sin(phase) * (g.elder ? 0.38 : 0.6);
+    const phase = time * (g.kid ? 13 : g.elder ? 8.5 : 10) * g.speed + g.id;
+    const sin = Math.sin(phase);
+    const leg = sin * (g.elder ? 0.32 : g.kid ? 0.55 : 0.5);
+    const arm = sin * (g.elder ? 0.2 : 0.38);
     // A balloon holder keeps the right arm up.
-    this.setLimbs(p, s, -s, -s * 0.8, g.balloon ? -0.5 : s * 0.8);
-    p.bob = Math.abs(Math.sin(phase)) * 0.02;
+    this.setLimbs(p, leg, -leg, -arm, g.balloon ? -0.5 : arm);
+    p.bob = (1 - Math.cos(phase * 2)) * 0.5 * (g.elder ? 0.008 : 0.016);
+    p.roll = sin * (g.elder ? 0.03 : 0.045);
   }
 
   // ---------- guests ----------
@@ -415,7 +462,55 @@ export class Crowd {
   private readonly ease = new Map<number, { state: GuestState; x: number; z: number; time: number; ox: number; oz: number; t0: number }>();
 
   /** The guest's pose, with the jump of a state change on the paths eased out (see EASED_STATES). */
+  /** The guest's pose as drawn: eased between states, and falling for a moment when the ground was taken away. */
   private guestPose(g: Guest, time: number): Pose {
+    return this.falling(g, this.easedPose(g, time), time);
+  }
+
+  /**
+   * Lost the ground (a path tile or a ride lifted from under them — `Guest.strand`): from exactly where they were
+   * drawn (a seat up on the ride, mid-step), a short fall with a little hop and the arms thrown up, onto the grass
+   * right below; the simulation lands them there (`landAt`) and they walk on to a path. No physics: a fixed arc.
+   */
+  private falling(g: Guest, p: Pose, time: number): Pose {
+    let f = this.falls.get(g.id);
+    if (g.strand && !f && !this.fell.has(g.id)) {
+      this.fell.add(g.id);
+      // Drawn a moment ago: from there. Not drawn while riding (inside a closed car): from above where they land.
+      const at = this.lastAt.get(g.id);
+      if (at && time - at[3] < FALL_FRESH) {
+        f = { x: at[0], y: at[1], z: at[2], t0: time };
+        this.sim.landAt(g, at[0], at[2]);
+      } else f = { x: p.x, y: p.y + FALL_UNSEEN, z: p.z, t0: time };
+      this.falls.set(g.id, f);
+    } else if (!g.strand && !f) this.fell.delete(g.id);
+    if (f) {
+      const k = (time - f.t0) / FALL_TIME;
+      if (k >= 1 || k < 0) this.falls.delete(g.id);
+      else {
+        const ground = p.y;
+        p.x = f.x + (p.x - f.x) * k;
+        p.z = f.z + (p.z - f.z) * k;
+        p.y = ground + Math.max(0, f.y - ground) * (1 - k * k) + FALL_HOP * 4 * k * (1 - k);
+        p.bob = 0;
+        p.visible = true;
+        this.setLimbs(p, 0.35, -0.35, -2.5, -2.5);
+      }
+    }
+    if (p.visible) {
+      if (this.lastAt.size > this.sim.guests.length + 200) this.lastAt.clear();
+      const at = this.lastAt.get(g.id);
+      if (at) {
+        at[0] = p.x;
+        at[1] = p.y;
+        at[2] = p.z;
+        at[3] = time;
+      } else this.lastAt.set(g.id, [p.x, p.y, p.z, time]);
+    }
+    return p;
+  }
+
+  private easedPose(g: Guest, time: number): Pose {
     const p = this.rawPose(g, time);
     let e = this.ease.get(g.id);
     if (!p.visible || !EASED_STATES.has(g.state)) {
