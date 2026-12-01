@@ -9,10 +9,10 @@ import { INSPECT_TIME, needsInspection, NEW_RELIABILITY, planStop, REPAIR_TIME, 
 import { computeParkValue, type ParkValueParts } from './parkValue';
 import { computeParkRating, visitChance, type ParkRatingParts } from './parkRating';
 import { DARK, darkness } from './daynight';
-import { findPath } from './pathfinding';
+import { findPath, strandRoute } from './pathfinding';
 import { RAIN_VISITORS } from './weather';
 import { SEASON_THIRST, SEASON_VISITORS } from './seasons';
-import { PATH, PATH_ITEMS, QUEUE, RATING_HISTORY, STAFF_KINDS, type Building, type PathItem, type StaffKind, type World } from './World';
+import { BUILDING, PATH, PATH_ITEMS, QUEUE, RATING_HISTORY, STAFF_KINDS, type Building, type PathItem, type StaffKind, type World } from './World';
 
 /**
  * arriving (road → ticket booth → gate) → idle → walking → queuing → entering → inside → exiting → idle;
@@ -42,6 +42,8 @@ export type GuestState =
 
 export interface Guest {
   id: number;
+  /** Off the paths (the ground was lifted from under them): walking over the grass to a path (`strandStep`). */
+  strand?: boolean;
   /** Cell the guest stands on or is leaving. */
   cell: number;
   /** Cell the guest walks to; equals `cell` while standing. */
@@ -471,6 +473,8 @@ export interface SimSave {
 }
 
 export interface Worker {
+  /** Off the paths, walking over the grass to one (as guests do, `strandStep`). */
+  strand?: boolean;
   id: number;
   kind: StaffKind;
   cell: number;
@@ -788,12 +792,14 @@ export class Simulation {
         g.bench = g.seat = -1;
         this.toIdle(g);
       } else if (g.seat >= 0) g.seat = -1;
-      // A guest standing off the paths (a path was removed) walks on from the park gate.
+      // A guest standing off the paths (a path was removed): finds the way over the grass again (`strandStep`).
       const c = world.cells[g.cell];
       if (g.state !== 'arriving' && g.state !== 'departing' && !busy.includes(g.state) && c !== PATH && c !== QUEUE) {
-        g.cell = g.next = g.prevCell = world.entrance;
+        g.next = g.prevCell = g.cell;
         g.route = [];
         g.progress = 0;
+        g.strand = false;
+        g.state = 'idle';
       }
     }
     // Groups whose leader is gone go on alone.
@@ -1433,19 +1439,42 @@ export class Simulation {
 
     if (busy) {
       const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
-      // The building was demolished or moved (moving frees all seats): the guest is back on the path.
-      if (!b || b.slots[g.slot] !== g.id) return this.toIdle(g);
+      // The building was demolished or moved (moving frees all seats): one inside lands where it stood (RCT drops
+      // them on the grass) and walks to a path; one at the door is back on the path.
+      if (!b || b.slots[g.slot] !== g.id) {
+        const spot = g.state === 'inside' && g.target !== null ? this.world.vacated.get(g.target) : undefined;
+        const free = spot?.filter((c) => this.world.cells[c] !== BUILDING);
+        if (free?.length) {
+          g.cell = g.next = g.prevCell = pick(free);
+          g.progress = 0;
+          g.offX = (Math.random() - 0.5) * 0.5;
+          g.offY = (Math.random() - 0.5) * 0.5;
+        }
+        return this.toIdle(g);
+      }
       if (g.state === 'entering') this.entering(g, b, dt);
       else if (g.state === 'inside') this.inside(g, b, dt);
       else this.exiting(g, b, dt);
       return;
     }
 
-    // The path under the guest was demolished: they leave the park.
-    if (this.world.cells[g.cell] !== PATH) {
-      this.toIdle(g);
-      g.state = 'gone';
-      return;
+    // Off the paths (a path tile or a building lifted from under them, or landed from a moved ride): walk over the
+    // grass to the nearest path joined to the gate (RCT). With no such path at all, they leave the park.
+    if (g.strand || this.world.cells[g.cell] !== PATH) {
+      if (!g.strand) {
+        this.toIdle(g);
+        g.route.length = 0;
+      }
+      const on = this.strandStep(g, g.speed, dt);
+      if (on === null) g.state = 'gone';
+      else if (on) {
+        g.state = 'walking';
+        this.relaxOffset(g, dt);
+        return;
+      } else {
+        g.state = 'idle';
+        g.route.length = 0;
+      }
     }
     this.trashAndDirt(g, dt);
     this.carry(g, dt);
@@ -1628,12 +1657,7 @@ export class Simulation {
    */
   private updateGuard(w: Worker, dt: number): void {
     const world = this.world;
-    if (world.cells[w.cell] !== PATH) {
-      w.cell = w.next = w.prevCell = world.entrance;
-      w.route = [];
-      w.work = 0;
-      w.job = -1;
-    }
+    if (this.workerStranded(w, dt)) return;
     const target = w.job >= 0 ? this.byId.get(w.job) : undefined;
     // Talking someone down.
     if (w.work > 0) {
@@ -2119,14 +2143,7 @@ export class Simulation {
     const world = this.world;
     if (w.kind === 'entertainer') return this.updateEntertainer(w, dt);
     if (w.kind === 'guard') return this.updateGuard(w, dt);
-    if (world.cells[w.cell] !== PATH) {
-      // The path was removed under them: back to the gate.
-      w.cell = w.next = w.prevCell = world.entrance;
-      w.route = [];
-      w.task = -1;
-      w.job = -1;
-      w.work = 0;
-    }
+    if (this.workerStranded(w, dt)) return;
     if (w.work > 0) {
       w.work -= dt;
       if (w.work <= 0) this.finishWork(w);
@@ -2188,12 +2205,7 @@ export class Simulation {
    * around; while performing, cheers up everyone within ENTERTAIN_RADIUS and calms the waiting in lines nearby.
    */
   private updateEntertainer(w: Worker, dt: number): void {
-    const world = this.world;
-    if (world.cells[w.cell] !== PATH) {
-      w.cell = w.next = w.prevCell = world.entrance;
-      w.route = [];
-      w.work = 0;
-    }
+    if (this.workerStranded(w, dt)) return;
     if (w.work > 0) {
       w.work -= dt;
       // Invite passers-by now and then (not all at once: one by one, as they come up).
@@ -3266,6 +3278,69 @@ export class Simulation {
     g.state = 'walking';
     g.target = null;
     g.steer = -1;
+  }
+
+  /**
+   * Someone off the paths (RCT: a path or ride lifted from under them drops them on the grass): one step of the walk
+   * over the grass to the nearest path joined to the gate. True while still on the way, false once on that path,
+   * null when there is no such path in the park.
+   */
+  private strandStep(p: Guest | Worker, speed: number, dt: number): boolean | null {
+    const cells = this.world.cells;
+    if (!p.strand) {
+      const route = strandRoute(this.world, p.cell);
+      if (!route) return null;
+      p.strand = true;
+      p.route = route;
+      p.next = p.cell;
+      p.progress = 0;
+    }
+    if (p.next === p.cell) {
+      const n = p.route.pop();
+      if (n === undefined) {
+        p.strand = false;
+        return cells[p.cell] === PATH ? false : this.strandStep(p, speed, dt);
+      }
+      // Something was built in the way: find another way.
+      if (cells[n] === BUILDING) {
+        p.strand = false;
+        return this.strandStep(p, speed, dt);
+      }
+      p.next = n;
+      p.progress = 0;
+    }
+    p.progress += speed * dt;
+    if (p.progress >= 1) {
+      p.prevCell = p.cell;
+      p.cell = p.next;
+      p.progress = 0;
+      if (!p.route.length && cells[p.cell] === PATH) {
+        p.strand = false;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** A worker off the paths walks to one first (true while on the way); with no path left, back to the gate. */
+  private workerStranded(w: Worker, dt: number): boolean {
+    if (!w.strand && this.world.cells[w.cell] === PATH) return false;
+    if (!w.strand) {
+      w.route = [];
+      w.work = 0;
+      w.job = -1;
+      w.task = -1;
+    }
+    const on = this.strandStep(w, w.speed, dt);
+    if (on === null) {
+      w.strand = false;
+      w.cell = w.next = w.prevCell = this.world.entrance;
+      w.progress = 0;
+      w.route = [];
+      return false;
+    }
+    if (!on) w.route = [];
+    return on;
   }
 
   private leave(g: Guest): void {

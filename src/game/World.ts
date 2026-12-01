@@ -259,6 +259,11 @@ export class World {
   readonly owner = new Int32Array(GRID_SIZE * GRID_SIZE).fill(-1);
   readonly buildings = new Map<number, Building>();
   readonly entrance = ENTRANCE_Y * GRID_SIZE + ENTRANCE_X;
+  /**
+   * Where a building last stood before it was moved or demolished (its cells): guests who were inside land there,
+   * on the grass, and walk to a path (not saved).
+   */
+  readonly vacated = new Map<number, number[]>();
   money = START_MONEY;
   /** Bank loan; interest is charged monthly. */
   loan = START_LOAN;
@@ -967,13 +972,16 @@ export class World {
 
   private fill(b: Building, cell: number, owner: number): void {
     const { w, h } = footprint(b.def, b.rot);
+    const left: number[] = [];
     for (let cy = b.y; cy < b.y + h; cy++) {
       for (let cx = b.x; cx < b.x + w; cx++) {
         const i = this.idx(cx, cy);
         this.cells[i] = cell;
         this.owner[i] = owner;
+        left.push(i);
       }
     }
+    if (cell === EMPTY) this.vacated.set(b.id, left);
   }
 
   /** Removes a path (full refund) or the item / building on the cell (part of the cost back). */

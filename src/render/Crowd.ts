@@ -25,9 +25,9 @@ import { toonMaterial, walkU, type Model } from './models';
 
 const MAX = 3000;
 /** Adult body measures (world units, feet at 0). A sitting person's hips are at the seat anchor. */
-const HIP = 0.22;
-const SHOULDER = 0.405;
-const NECK = 0.42;
+const HIP = 0.25;
+const SHOULDER = 0.43;
+const NECK = 0.445;
 const PATH_TOP = 0.05;
 /** Children: smaller body, relatively bigger head. */
 const KID_SCALE = 0.64;
@@ -39,8 +39,11 @@ const KID_HEAD = 1.22;
  * next to people (was 1, ~0.7 of a cell — people looked a bit too big). The measures above are scaled by it.
  */
 const PERSON_SCALE = 0.85;
-/** Width and depth of the body against its height (1 — as built; people looked stout). */
-const SLIM = 0.82;
+/**
+ * Width and depth of the body against its height (1 — as built). v0.55.4: thinner (0.82 → 0.68) with longer legs and
+ * a smaller head — slim tycoon-game people rather than chubby chibis.
+ */
+const SLIM = 0.68;
 /** Where on its cell each path item stands (unturned), as ParkView draws them: a vandal faces it. */
 const ITEM_SPOT: Record<PathItem, [number, number]> = { bin: [0.34, -0.34], lamp: [0.38, 0.38], bench: [BENCH_OFFSET, 0] };
 /** Walking back out of a line: the side of it they pass the others on, and how far (cells) they ease in and out. */
@@ -55,7 +58,7 @@ const EASED_STATES = new Set<GuestState>(['idle', 'walking', 'queuing', 'unqueui
 const EASE_TIME = 0.25;
 const EASE_MAX = 1.2;
 /** Head size of people (hair and caps with it) relative to the body: a little smaller than the old chibi heads. */
-const HEAD_SCALE = 0.85;
+const HEAD_SCALE = 0.72;
 
 /** Overall size of a person: children smaller, everyone scaled by PERSON_SCALE. */
 /** Teenagers: between kids and adults. */
@@ -131,18 +134,18 @@ const MOUTH = 0x8a3b3b;
 
 const PARTS: PartDef[] = [
   // Legs (capsules) and round shoes swing from the hip.
-  { geo: caps(0.036, 0.13, 0, -0.1, 0), color: (l) => l.pants, group: 'body', at: [-0.05, HIP, 0], limb: 'legL' },
-  { geo: caps(0.036, 0.13, 0, -0.1, 0), color: (l) => l.pants, group: 'body', at: [0.05, HIP, 0], limb: 'legR' },
-  { geo: sph(0.045, 0, -0.2, 0.018, 1, 0.6, 1.45), color: (l) => l.shoes, group: 'body', at: [-0.05, HIP, 0], limb: 'legL' },
-  { geo: sph(0.045, 0, -0.2, 0.018, 1, 0.6, 1.45), color: (l) => l.shoes, group: 'body', at: [0.05, HIP, 0], limb: 'legR' },
+  { geo: caps(0.034, 0.16, 0, -0.115, 0), color: (l) => l.pants, group: 'body', at: [-0.048, HIP, 0], limb: 'legL' },
+  { geo: caps(0.034, 0.16, 0, -0.115, 0), color: (l) => l.pants, group: 'body', at: [0.048, HIP, 0], limb: 'legR' },
+  { geo: sph(0.043, 0, -0.232, 0.018, 1, 0.6, 1.45), color: (l) => l.shoes, group: 'body', at: [-0.048, HIP, 0], limb: 'legL' },
+  { geo: sph(0.043, 0, -0.232, 0.018, 1, 0.6, 1.45), color: (l) => l.shoes, group: 'body', at: [0.048, HIP, 0], limb: 'legR' },
   // Soft rounded torso with a waistband in the pants color.
-  { geo: rb(0.21, 0.21, 0.145, 0, 0.1, 0, 0.065), color: (l) => l.shirt, group: 'body', at: [0, HIP, 0] },
-  { geo: rb(0.216, 0.04, 0.152, 0, 0.02, 0, 0.018), color: (l) => l.pants, group: 'body', at: [0, HIP, 0] },
+  { geo: rb(0.2, 0.2, 0.14, 0, 0.095, 0, 0.06), color: (l) => l.shirt, group: 'body', at: [0, HIP, 0] },
+  { geo: rb(0.206, 0.04, 0.146, 0, 0.02, 0, 0.018), color: (l) => l.pants, group: 'body', at: [0, HIP, 0] },
   // Sleeves and round hands swing from the shoulder.
-  { geo: caps(0.032, 0.1, 0, -0.06, 0), color: (l) => l.shirt, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL' },
-  { geo: caps(0.032, 0.1, 0, -0.06, 0), color: (l) => l.shirt, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR' },
-  { geo: sph(0.03, 0, -0.15, 0), color: (l) => l.skin, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL' },
-  { geo: sph(0.03, 0, -0.15, 0), color: (l) => l.skin, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR' },
+  { geo: caps(0.03, 0.13, 0, -0.075, 0), color: (l) => l.shirt, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL' },
+  { geo: caps(0.03, 0.13, 0, -0.075, 0), color: (l) => l.shirt, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR' },
+  { geo: sph(0.028, 0, -0.18, 0), color: (l) => l.skin, group: 'body', at: [-0.13, SHOULDER, 0], limb: 'armL' },
+  { geo: sph(0.028, 0, -0.18, 0), color: (l) => l.skin, group: 'body', at: [0.13, SHOULDER, 0], limb: 'armR' },
   // Round head with a simple friendly face: oval eyes, pink cheeks, a small smile. Scaled around the neck.
   { geo: sph(0.105, 0, 0.1, 0), color: (l) => l.skin, group: 'head', at: [0, NECK, 0] },
   { geo: sph(0.016, -0.038, 0.115, 0.098, 1, 1.35, 0.6), color: () => EYES, group: 'head', at: [0, NECK, 0] },

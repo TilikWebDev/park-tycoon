@@ -1,4 +1,5 @@
 import { SEASON_ICON } from '../game/seasons';
+import { Sheet } from './sheet';
 import {
   categoryOf as researchCategoryOf,
   RESEARCH,
@@ -187,7 +188,7 @@ export class Ui {
   /** Worker window (RCT staff window): opened by tapping a worker or their row in the staff list. */
   private readonly workerPanel: HTMLElement;
   private readonly workerTitle = el('span');
-  private readonly workerBody = el('div');
+  private readonly workerBody = el('div', 'person-body');
   private readonly workerFollowBtn = el('button', 'help-btn');
   private readonly workerFireBtn = el('button', 'help-btn danger');
   private workerId: number | null = null;
@@ -214,6 +215,24 @@ export class Ui {
   private readonly selected: HTMLElement;
   private readonly toastEl: HTMLElement;
   private openMenu: MenuId | null = null;
+  /**
+   * Management hub (one window with tabs instead of finance / staff / research / park windows): the tab shown and
+   * the parts of the old windows moved into its tabs.
+   */
+  private readonly hub: HTMLElement;
+  private hubTab: HubTab = 'money';
+  private readonly hubTabs = new Map<HubTab, HTMLButtonElement>();
+  private readonly hubPanes = new Map<HubTab, HTMLElement>();
+  /** Every window's sheet behaviour on a phone (sheet.ts). */
+  private readonly sheets = new Map<HTMLElement, Sheet>();
+  /** Notices on a phone: a badge over the bottom bar and a sheet with the list. */
+  private readonly noticeBadge: HTMLButtonElement;
+  private readonly noticesPanel: HTMLElement;
+  private readonly noticeList = el('div', 'notice-list');
+  /** The guest window's follow / eyes buttons (they sit right under the guest's state, in the peek). */
+  private readonly guestActions = el('div', 'help-actions mini-keep peek-end');
+  /** Building window tab (rides): overview or how it runs. */
+  private panelTab: 'info' | 'mode' = 'info';
   private toastTimer = 0;
   private shown: Building | null = null;
 
@@ -241,15 +260,16 @@ export class Ui {
     this.rating = this.hudItem(stats, '⭐', t('rating'));
     this.rating.parentElement!.classList.add('clickable');
     this.rating.parentElement!.addEventListener('click', () => this.toggleParkWindow());
-    this.date = this.hudItem(stats, '📅', '');
+    // The date (with the weather and the season) in a chip of its own under the numbers: the pill stays short.
+    const dateBox = el('div', 'hud-date-box');
+    this.date = this.hudItem(dateBox, '📅', '');
     this.date.parentElement!.classList.add('hud-date');
-    // Finance opens from the money in the pill (like the park window from the rating) — no separate button.
-    const researchBtn = hudButton('🔬', t('fin.research'));
-    researchBtn.addEventListener('click', () => this.toggleResearch());
-    const staffBtn = hudButton('👷', t('staff'));
-    staffBtn.addEventListener('click', () => this.toggleStaff());
+    // Finance opens from the money in the pill (like the park window from the rating); everything else to manage
+    // the park is in the hub (one button).
+    const hubBtn = hudButton('📊', t('hub.title'), 'hub-btn');
+    hubBtn.addEventListener('click', () => this.toggleHub(this.hubTab));
     const settingsBtn = hudButton('⚙️', t('settings'));
-    hud.append(el('div', 'hud-spacer'), researchBtn, staffBtn, settingsBtn);
+    hud.append(el('div', 'hud-spacer'), hubBtn, settingsBtn);
 
     // Settings popover under the gear: picture quality and (TEMP) reset.
     const settings = el('div', 'settings');
@@ -379,7 +399,7 @@ export class Ui {
     this.guestPanel = el('div', 'finance guest-win');
     this.guestPanel.hidden = true;
     this.guestTitle = el('span');
-    this.guestBody = el('div');
+    this.guestBody = el('div', 'person-body');
     this.followBtn = el('button', 'help-btn');
     {
       const head = el('div', 'panel-head');
@@ -395,9 +415,8 @@ export class Ui {
         this.firstPerson = !this.firstPerson;
         this.syncGuestView();
       });
-      const actions = el('div', 'help-actions');
-      actions.append(this.followBtn, this.eyesBtn);
-      this.guestPanel.append(head, this.guestBody, actions);
+      this.guestActions.append(this.followBtn, this.eyesBtn);
+      this.guestPanel.append(head, this.guestBody);
       wrapBody(this.guestPanel);
     }
 
@@ -432,7 +451,7 @@ export class Ui {
         if (this.workerId !== null) this.sim.fireWorker(this.workerId);
         this.hideWorker();
       });
-      const actions = el('div', 'help-actions');
+      const actions = el('div', 'help-actions mini-keep');
       actions.append(this.workerZoneBtn, this.workerFollowBtn, this.workerFireBtn);
       this.workerPanel.append(head, this.workerBody, actions);
       wrapBody(this.workerPanel);
@@ -440,8 +459,39 @@ export class Ui {
 
     this.zonesPanel = this.buildZones();
     this.zonesPanel.hidden = true;
+    this.hub = this.buildHub();
+    this.hub.hidden = true;
 
-    root.append(hud, rotate, full, this.hint, this.panel, this.finance, this.staffPanel, this.zonesPanel, this.researchPanel, this.helpPanel, this.parkPanel, this.guestPanel, this.workerPanel, this.moveCtrl, this.holdRing, this.menu, this.selected, this.toastEl, this.buildBar());
+    // Notices on a phone: a badge (how many) over the bottom bar; tap — the list in a sheet.
+    this.noticeBadge = el('button', 'notice-badge');
+    this.noticeBadge.hidden = true;
+    this.noticeBadge.addEventListener('click', () => {
+      const open = this.noticesPanel.hidden;
+      this.closeWindows();
+      if (open) this.openSheet(this.noticesPanel);
+    });
+    this.noticesPanel = el('div', 'finance notices-win');
+    this.noticesPanel.hidden = true;
+    {
+      const head = el('div', 'panel-head', `🔔 ${t('notices.title')}`);
+      const close = el('button', 'panel-close', '✕');
+      close.addEventListener('click', () => (this.noticesPanel.hidden = true));
+      head.append(close);
+      this.noticesPanel.append(head, this.noticeList);
+      wrapBody(this.noticesPanel);
+    }
+
+    root.append(hud, dateBox, rotate, full, this.hint, this.noticeBadge, this.panel, this.hub, this.zonesPanel, this.helpPanel, this.noticesPanel, this.guestPanel, this.workerPanel, this.moveCtrl, this.holdRing, this.menu, this.selected, this.toastEl, this.buildBar());
+    // Windows are sheets on a phone: the hub and lists at half the screen; a building, a guest or a worker peek up
+    // from the bottom with the essentials (drag up for the rest).
+    const sheet = (win: HTMLElement, detents: ('peek' | 'half' | 'full')[], close: () => void) => this.sheets.set(win, new Sheet(win, detents, detents[0], close));
+    sheet(this.hub, ['half', 'full'], () => (this.hub.hidden = true));
+    sheet(this.panel, ['peek', 'half', 'full'], () => this.hidePanel());
+    sheet(this.guestPanel, ['peek', 'half', 'full'], () => this.hideGuest());
+    sheet(this.workerPanel, ['half', 'full'], () => this.hideWorker());
+    sheet(this.zonesPanel, ['half', 'full'], () => (this.zonesPanel.hidden = true));
+    sheet(this.helpPanel, ['half', 'full'], () => (this.helpPanel.hidden = true));
+    sheet(this.noticesPanel, ['half', 'full'], () => (this.noticesPanel.hidden = true));
     this.setTool('pan');
     this.refresh();
     setInterval(() => this.refresh(), 250);
@@ -532,8 +582,10 @@ export class Ui {
   showBuilding(b: Building): void {
     this.closeWindows();
     this.shown = b;
+    this.panelTab = 'info';
     this.panel.hidden = false;
     this.renderPanel();
+    this.sheets.get(this.panel)?.open();
   }
 
   hidePanel(): void {
@@ -643,14 +695,11 @@ export class Ui {
 
   /** Opens the finance window (does nothing if it is already open). */
   openFinance(): void {
-    if (this.finance.hidden) this.toggleFinance();
+    if (this.hub.hidden || this.hubTab !== 'money') this.toggleHub('money');
   }
 
   private toggleFinance(): void {
-    const open = this.finance.hidden;
-    this.closeWindows();
-    this.finance.hidden = !open;
-    if (open) this.refreshFinance();
+    this.toggleHub('money');
   }
 
   // ---------- guest window: what a guest is doing, needs, thoughts, visits ----------
@@ -898,7 +947,7 @@ export class Ui {
     this.workerId = id;
     this.workerFollow = false;
     this.workerFireBtn.classList.remove('armed');
-    this.workerPanel.hidden = false;
+    this.openSheet(this.workerPanel);
     this.syncWorkerView();
     this.refreshWorker();
   }
@@ -916,6 +965,7 @@ export class Ui {
     this.workerFollowBtn.innerHTML = '';
     this.workerFollowBtn.append(el('span', 'icon', this.workerFollow ? '⏹' : '🎥'), el('span', '', t(this.workerFollow ? 'guest.unfollow' : 'guest.follow')));
     this.workerFollowBtn.classList.toggle('active', this.workerFollow);
+    queueMicrotask(() => this.syncViewing());
     this.workerFireBtn.innerHTML = '';
     this.workerFireBtn.append(el('span', 'icon', '👋'), el('span', '', t('staff.fire')));
     this.workerFireBtn.classList.remove('armed');
@@ -949,6 +999,7 @@ export class Ui {
     body.innerHTML = '';
     const line = el('div', 'guest-status');
     line.append(el('span', 'guest-status-icon', w.work > 0 ? '🛠️' : '🚶'), el('span', '', this.workerStatus(w)));
+    line.classList.add('mini-keep');
     body.append(line);
     const facts = el('div', 'guest-facts');
     const fact = (label: string, value: string) => {
@@ -993,6 +1044,7 @@ export class Ui {
     this.guestPanel.hidden = false;
     this.syncGuestView();
     this.refreshGuest();
+    this.sheets.get(this.guestPanel)?.open();
   }
 
   hideGuest(): void {
@@ -1034,6 +1086,24 @@ export class Ui {
     this.eyesBtn.append(el('span', 'icon', this.firstPerson ? '⏹' : '👁️'), el('span', '', t(this.firstPerson ? 'guest.eyesOff' : 'guest.eyes')));
     this.eyesBtn.classList.toggle('active', this.firstPerson);
     this.guestListener(this.guestId, this.following, this.firstPerson);
+    this.syncViewing();
+  }
+
+  /**
+   * Watching a guest (following or from their eyes) or following a worker: the screen is for the view — the bottom
+   * bar, the notices and the map buttons go away, and on a phone the window shrinks to a slim plaque at the top
+   * (name, what they're doing, the buttons). Tapping the plaque's title brings the full window back.
+   */
+  private syncViewing(): void {
+    const guest = this.guestId !== null && (this.following || this.firstPerson);
+    const worker = this.workerId !== null && this.workerFollow;
+    document.body.classList.toggle('viewing', guest || worker);
+    for (const [win, on] of [[this.guestPanel, guest], [this.workerPanel, worker]] as const) {
+      const sh = this.sheets.get(win);
+      if (!sh || win.hidden) continue;
+      if (on && sh.detent !== 'mini') sh.set('mini');
+      else if (!on && sh.detent === 'mini') sh.open();
+    }
   }
 
   private buildingName(id: number): string {
@@ -1100,6 +1170,8 @@ export class Ui {
       body.append(row);
     };
     bar(t('guest.happiness'), g.happiness, true);
+    line.classList.add('mini-keep');
+    body.append(this.guestActions);
     // Needs and nausea: a two-column grid, each with its icon and name over a meter; a full meter is bad.
     const needs = el('div', 'guest-needs');
     const chip = (icon: string, title: string, v: number) => {
@@ -1137,21 +1209,23 @@ export class Ui {
     }
     body.append(facts);
     // The last few thoughts, newest first.
-    if (!g.thoughts.length) body.append(el('div', 'fin-hint', t('guest.noThoughts')));
+    // One block, so the window's even gap between parts doesn't spread the lines apart.
+    const thoughts = el('div', 'guest-thoughts');
+    if (!g.thoughts.length) thoughts.append(el('div', 'fin-hint', t('guest.noThoughts')));
     for (const th of [...g.thoughts].reverse().slice(0, GUEST_THOUGHTS_SHOWN)) {
       const line = el('div', 'guest-thought');
       line.append(el('span', '', EMOTE_ICONS[th.e]), el('span', '', t(`thought.${th.e}`).replace('{b}', th.b >= 0 ? this.buildingName(th.b) : '')));
-      body.append(line);
+      thoughts.append(line);
     }
+    body.append(thoughts);
+    const sh = this.sheets.get(this.guestPanel);
+    if (sh?.detent === 'peek') sh.measurePeek();
   }
 
   // ---------- park window: rating, its history and what lowers it ----------
 
   private toggleParkWindow(): void {
-    const open = this.parkPanel.hidden;
-    this.closeWindows();
-    this.parkPanel.hidden = !open;
-    if (open) this.refreshParkWindow();
+    this.toggleHub('park');
   }
 
   private buildParkWindow(): HTMLElement {
@@ -1254,10 +1328,7 @@ export class Ui {
   // ---------- staff ----------
 
   private toggleStaff(): void {
-    const open = this.staffPanel.hidden;
-    this.closeWindows();
-    this.staffPanel.hidden = !open;
-    if (open) this.refreshStaff();
+    this.toggleHub('staff');
   }
 
   /** Hire / fire staff and see how clean the park is. Built once, numbers refreshed. */
@@ -1492,10 +1563,7 @@ export class Ui {
   // ---------- research window ----------
 
   private toggleResearch(): void {
-    const open = this.researchPanel.hidden;
-    this.closeWindows();
-    this.researchPanel.hidden = !open;
-    if (open) this.refreshResearch();
+    this.toggleHub('research');
   }
 
   /**
@@ -1588,6 +1656,10 @@ export class Ui {
     }
     put('profit:now', totalIncome(now) - totalExpense(now));
     put('profit:prev', prev && totalIncome(prev) - totalExpense(prev));
+    put('sum.in', totalIncome(now));
+    put('sum.out', totalExpense(now), -1);
+    put('sum.profit', totalIncome(now) - totalExpense(now));
+    put('sum.prev', prev && totalIncome(prev) - totalExpense(prev));
     this.finCells.get('loan')!.textContent = `${this.fmt.format(this.world.loan)} / ${this.fmt.format(MAX_LOAN)}`;
     (this.finCells.get('repay') as HTMLButtonElement).disabled = this.world.loan < LOAN_STEP || this.world.money < LOAN_STEP;
     (this.finCells.get('borrow') as HTMLButtonElement).disabled = this.world.loan + LOAN_STEP > MAX_LOAN;
@@ -1648,6 +1720,97 @@ export class Ui {
       b.classList.toggle('on', left && r.categories.has(cat));
       b.title = t(left ? 'fin.research.toggleHint' : 'fin.research.catDone');
     }
+  }
+
+  // ---------- management hub: money, loan, entry, ads, research, staff, park — one window, a tab each ----------
+
+  /**
+   * Built from the old windows: their parts move into the hub's tabs (the cells they fill stay the same, so their
+   * refresh code still works). Money gets a short summary on top and the full table folded under it.
+   */
+  private buildHub(): HTMLElement {
+    const f = el('div', 'finance hub');
+    const head = el('div', 'panel-head', `📊 ${t('hub.title')}`);
+    const close = el('button', 'panel-close', '✕');
+    close.addEventListener('click', () => (f.hidden = true));
+    head.append(close);
+    const tabs = el('div', 'hub-tabs');
+    dragScroll(tabs);
+    for (const tab of HUB_TABS) {
+      const b = el('button', 'hub-tab');
+      b.append(el('span', 'hub-tab-icon', HUB_ICONS[tab]), el('span', '', t(`hub.${tab}`)));
+      b.addEventListener('click', () => this.setHubTab(tab));
+      this.hubTabs.set(tab, b);
+      tabs.append(b);
+    }
+    const body = el('div', 'win-body');
+    const pane = (tab: HubTab, ...nodes: Node[]) => {
+      const p = el('div', 'hub-pane');
+      p.append(...nodes);
+      this.hubPanes.set(tab, p);
+      body.append(p);
+    };
+    const finBody = this.finance.querySelector('.win-body')!;
+    const table = finBody.querySelector('.fin-table')!;
+    const rows = [...finBody.querySelectorAll(':scope > .opts > .opt')];
+    // Money: this month's income, spending and profit, last month's profit; the table by item folded below.
+    const sum = el('div', 'ctx-facts fin-sum');
+    for (const k of ['in', 'out', 'profit', 'prev']) {
+      const tile = el('div', 'ctx-tile');
+      const v = el('b', 'ctx-tile-value');
+      this.finCells.set(`sum.${k}`, v);
+      tile.append(el('span', 'ctx-tile-label', t(`hub.sum.${k}`)), v);
+      sum.append(tile);
+    }
+    const details = el('details', 'fin-details');
+    details.append(el('summary', '', t('hub.byItem')), table);
+    pane('money', sum, details);
+    const box = (...nodes: Element[]) => {
+      const o = el('div', 'opts first');
+      o.append(...nodes);
+      return o;
+    };
+    pane('loan', box(rows[0]));
+    pane('entry', box(rows[1], rows[2]));
+    pane('ads', this.mkBox);
+    const take = (win: HTMLElement) => [...win.querySelector('.win-body')!.childNodes];
+    pane('research', ...take(this.researchPanel));
+    pane('staff', ...take(this.staffPanel));
+    pane('park', ...take(this.parkPanel));
+    f.append(head, tabs, body);
+    return f;
+  }
+
+  /** Opens the hub at a tab; the same tab again closes it. */
+  private toggleHub(tab: HubTab): void {
+    const open = this.hub.hidden || this.hubTab !== tab;
+    this.closeWindows();
+    if (!open) return;
+    this.openSheet(this.hub);
+    this.setHubTab(tab);
+  }
+
+  private setHubTab(tab: HubTab): void {
+    this.hubTab = tab;
+    for (const [k, b] of this.hubTabs) b.classList.toggle('on', k === tab);
+    for (const [k, p] of this.hubPanes) p.hidden = k !== tab;
+    this.hubTabs.get(tab)!.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    this.hub.querySelector('.win-body')!.scrollTop = 0;
+    this.refreshHub();
+  }
+
+  private refreshHub(): void {
+    const tab = this.hubTab;
+    if (tab === 'research') this.refreshResearch();
+    else if (tab === 'staff') this.refreshStaff();
+    else if (tab === 'park') this.refreshParkWindow();
+    else this.refreshFinance();
+  }
+
+  /** Shows a window; on a phone as a sheet at its starting height. */
+  private openSheet(win: HTMLElement): void {
+    win.hidden = false;
+    this.sheets.get(win)?.open();
   }
 
   private hudItem(parent: HTMLElement, icon: string, title: string): HTMLElement {
@@ -1889,8 +2052,9 @@ export class Ui {
 
   private refresh(): void {
     // A window or the build menu is open: on a phone the notices would lie over it (CSS hides them then).
-    const open = [this.finance, this.staffPanel, this.zonesPanel, this.researchPanel, this.helpPanel, this.parkPanel, this.guestPanel, this.workerPanel, this.panel, this.menu].some((p) => !p.hidden);
+    const open = [this.hub, this.zonesPanel, this.helpPanel, this.noticesPanel, this.guestPanel, this.workerPanel, this.panel, this.menu].some((p) => !p.hidden);
     this.hint.classList.toggle('under-window', open);
+    this.noticeBadge.classList.toggle('under-window', open);
     // Newly researched buildings: a toast each, and the open build menu shows them unlocked.
     const done = this.world.researched.splice(0);
     for (const id of done) this.toast(`🔬 ${t('toast.researched').replace('{b}', t(`b.${id}`))}`);
@@ -1915,13 +2079,10 @@ export class Ui {
     const season = el('span', 'hud-season', `${SEASON_ICON[this.world.season]} `);
     season.title = t(`fin.season.${this.world.season}`);
     this.date.append(season, `${this.world.dayOfMonth} ${t(`month.${m % 12}`)}`, el('span', 'hud-year', ` · ${t('year')} ${Math.floor(m / 12) + 1}`));
-    if (!this.finance.hidden) this.refreshFinance();
-    if (!this.staffPanel.hidden) this.refreshStaff();
+    if (!this.hub.hidden) this.refreshHub();
     if (this.tool === 'zone' && !this.editingZone()) this.setTool('pan');
     if (!this.zonesPanel.hidden) this.renderZones();
     this.updateZonesView();
-    if (!this.researchPanel.hidden) this.refreshResearch();
-    if (!this.parkPanel.hidden) this.refreshParkWindow();
     if (this.guestId !== null) this.refreshGuest();
     if (this.workerId !== null) this.refreshWorker();
     this.rating.textContent = this.sim.ratingParts ? String(this.world.parkRating) : '—';
@@ -1994,21 +2155,30 @@ export class Ui {
   private renderNotices(notes: Notice[]): void {
     const key = notes.map((n) => n[0]).join('|');
     if (key === this.noticesKey) {
-      notes.forEach(([, , text], i) => {
-        const span = this.hint.children[i]?.querySelector('.notice-text');
-        if (span && span.textContent !== text) span.textContent = text;
-      });
+      for (const list of [this.hint, this.noticeList]) {
+        notes.forEach(([, , text], i) => {
+          const span = list.children[i]?.querySelector('.notice-text');
+          if (span && span.textContent !== text) span.textContent = text;
+        });
+      }
       return;
     }
     this.noticesKey = key;
     this.hint.innerHTML = '';
-    for (const [id, icon, text] of notes) {
-      const n = el('button', 'notice');
-      n.append(el('span', 'notice-icon', icon), el('span', 'notice-text', text), el('span', 'notice-more', '›'));
-      n.addEventListener('click', () => this.openHelp(id, icon, text.split(' · 👥')[0]));
-      this.hint.append(n);
+    this.noticeList.innerHTML = '';
+    for (const list of [this.hint, this.noticeList]) {
+      for (const [id, icon, text] of notes) {
+        const n = el('button', 'notice');
+        n.append(el('span', 'notice-icon', icon), el('span', 'notice-text', text), el('span', 'notice-more', '›'));
+        n.addEventListener('click', () => this.openHelp(id, icon, text.split(' · 👥')[0]));
+        list.append(n);
+      }
     }
     this.hint.hidden = !notes.length;
+    // The badge: the first notice's icon and how many there are.
+    this.noticeBadge.hidden = !notes.length;
+    this.noticeBadge.textContent = notes.length ? `${notes[0][1]} ${notes.length}` : '';
+    if (!notes.length) this.noticesPanel.hidden = true;
   }
 
   // ---------- help for a notice ----------
@@ -2038,7 +2208,7 @@ export class Ui {
     }
     if (actions.childElementCount) f.append(actions);
     wrapBody(f);
-    f.hidden = false;
+    this.openSheet(f);
   }
 
   private helpActions(id: NoticeId): { icon: string; label: string; run: () => void }[] {
@@ -2113,10 +2283,8 @@ export class Ui {
     this.hideGuest();
     this.hideWorker();
     this.zonesPanel.hidden = true;
-    this.finance.hidden = true;
-    this.parkPanel.hidden = true;
-    this.staffPanel.hidden = true;
-    this.researchPanel.hidden = true;
+    this.hub.hidden = true;
+    this.noticesPanel.hidden = true;
     this.helpPanel.hidden = true;
     this.hidePanel();
     this.toggleMenu(null);
@@ -2166,9 +2334,11 @@ export class Ui {
       const aware = d.category === 'ride' ? this.sim.awareness(b) : null;
       if (aware !== null) chip('👁', t('panel.aware'), `${Math.round(aware * 100)}%`);
       this.panel.append(status);
-      // Ride ratings: three small labeled meters side by side.
+      this.panel.append(...this.panelWarnings(b));
+      // Ride ratings: three small labeled meters side by side (on the overview tab).
+      let ratingsEl: HTMLElement | null = null;
       if (r) {
-        if (!b.tested) this.panel.append(el('div', 'ctx-note', t('rating.untested')));
+        if (!b.tested) ratingsEl = el('div', 'ctx-note', t('rating.untested'));
         else {
           const ratings = el('div', 'ctx-ratings');
           for (const [key, v] of [['excitement', r.excitement], ['intensity', r.intensity], ['nausea', r.nausea]] as const) {
@@ -2182,9 +2352,10 @@ export class Ui {
             c.append(el('span', 'ctx-tile-label', t(`rating.${key}`)), el('b', 'ctx-tile-value', v.toFixed(1)), meter, el('span', 'ctx-tile-sub', t(`rating.${ratingLevel(v)}`)));
             ratings.append(c);
           }
-          this.panel.append(ratings);
+          ratingsEl = ratings;
         }
       }
+      // Price: the last line of the peek (a sheet on a phone shows down to here).
       if (r && this.world.payEntry) {
         // The park charges for entry: rides are free (RCT2), their price can't be set.
         const free = el('div', 'panel-row price-row');
@@ -2217,24 +2388,58 @@ export class Ui {
         facts.push([t('panel.revenue'), this.price(b.revenue)]);
         facts.push([t('panel.refusals'), this.fmt.format(b.refusals)]);
       }
-      this.panel.append(this.facts(facts));
-      if (r) this.panel.append(this.loadRow(b), this.inspectRow(b));
+      this.panel.lastElementChild?.classList.add('peek-end');
+      if (r) {
+        // Rides: two tabs — the overview (ratings, numbers) and how it runs (loading, inspections).
+        const tabs = el('div', 'seg-tabs');
+        for (const [id, label] of [['info', t('panel.tabInfo')], ['mode', t('panel.tabMode')]] as const) {
+          const tb = el('button', `seg-tab${this.panelTab === id ? ' on' : ''}`, label);
+          tb.addEventListener('click', () => {
+            if (this.panelTab === id) return;
+            this.panelTab = id;
+            this.panelKey = '';
+            this.renderPanel();
+          });
+          tabs.append(tb);
+        }
+        this.panel.append(tabs);
+        if (this.panelTab === 'info') {
+          if (ratingsEl) this.panel.append(ratingsEl);
+          this.panel.append(this.facts(facts));
+        } else this.panel.append(this.loadRow(b), this.inspectRow(b));
+      } else this.panel.append(this.facts(facts));
+    } else {
+      this.panel.append(...this.panelWarnings(b));
+      head.classList.add('peek-end');
     }
+    // Moving and demolishing are done by holding the building (turn and trash buttons appear over it): a hint.
+    this.panel.append(el('div', 'ctx-hint', `✋ ${t('ctx.holdHint')}`));
+    wrapBody(this.panel);
+    const sh = this.sheets.get(this.panel);
+    if (sh?.detent === 'peek') sh.measurePeek();
+  }
+
+  /** What's wrong with a building (no entrance, cut off, broken, no exit): shown near the top, in the peek. */
+  private panelWarnings(b: Building): HTMLElement[] {
+    const d = b.def;
+    const out: HTMLElement[] = [];
     if (d.entrance && !this.world.hasEntrance(b)) {
-      this.panel.append(el('div', 'ctx-warn', `⚠️ ${t(needsQueue(d) ? 'warn.needQueue' : 'warn.noEntrance')}`));
-    } else if (!this.world.connected(b)) this.panel.append(el('div', 'ctx-warn', `⚠️ ${t('warn.cutOffOne')}`));
+      out.push(el('div', 'ctx-warn', `⚠️ ${t(needsQueue(d) ? 'warn.needQueue' : 'warn.noEntrance')}`));
+    } else if (!this.world.connected(b)) out.push(el('div', 'ctx-warn', `⚠️ ${t('warn.cutOffOne')}`));
     if (b.phase === 'broken') {
       // What broke, and who is dealing with it (RCT: "mechanic on the way", "fixing").
       const warn = el('div', 'ctx-warn', `🔧 ${t(b.breakdown === 'stop' ? 'warn.rideStopped' : 'warn.rideBroken')}`);
       warn.append(el('div', 'repair-status', t(`repair.${this.sim.repairStatus(b)}`)));
-      this.panel.append(warn);
+      out.push(warn);
     }
-    if (d.exit && !this.world.hasExit(b)) this.panel.append(el('div', 'ctx-warn', `⚠️ ${t('warn.noExit')}`));
-    // Moving and demolishing are done by holding the building (turn and trash buttons appear over it): a hint.
-    this.panel.append(el('div', 'ctx-hint', `✋ ${t('ctx.holdHint')}`));
-    wrapBody(this.panel);
+    if (d.exit && !this.world.hasExit(b)) out.push(el('div', 'ctx-warn', `⚠️ ${t('warn.noExit')}`));
+    return out;
   }
 }
+
+type HubTab = 'money' | 'loan' | 'entry' | 'ads' | 'research' | 'staff' | 'park';
+const HUB_TABS: HubTab[] = ['money', 'loan', 'entry', 'ads', 'research', 'staff', 'park'];
+const HUB_ICONS: Record<HubTab, string> = { money: '💰', loan: '🏦', entry: '🎟️', ads: '📣', research: '🔬', staff: '👷', park: '⭐' };
 
 const DAY_ICONS = { day: '☀️', dusk: '🌇', night: '🌙', dawn: '🌅' } as const;
 

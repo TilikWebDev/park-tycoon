@@ -2255,12 +2255,6 @@ body {
   }
 }
 
-/* The narrowest phones: no date in the top bar (it is in the finance window). */
-@media (max-width: 400px) {
-  .hud-date {
-    display: none !important;
-  }
-}
 
 /* ---------- buttons (v0.53.5) ----------
  * Soft buttons: not the old chunky "3D" (a 3 px dark lower edge, a strong gradient, a stepped shadow) and not flat
@@ -2508,4 +2502,806 @@ body {
   font-weight: 900;
   pointer-events: none;
   white-space: nowrap;
+}
+
+/* =====================================================================================================================
+ * UI v2 (v0.55): calmer surfaces, plain headers, one management hub, sheets on a phone.
+ * Overrides the older look above: thin light edges and a soft shadow instead of the thick wooden edge, a plain dark
+ * title instead of the gold ribbon, a quiet grey close button. The palette stays the cozy cream / gold one.
+ * ===================================================================================================================== */
+
+:root {
+  --r-lg: 18px;
+  --shadow: 0 10px 28px rgba(60, 40, 20, 0.2), 0 2px 6px rgba(60, 40, 20, 0.12);
+}
+
+.hud-stats,
+.hud-btn,
+.map-btn,
+.settings,
+.notice,
+.ctx,
+.menu,
+.selected,
+.finance,
+.notice-badge,
+.hud-date-box {
+  border: 1px solid rgba(143, 93, 51, 0.2);
+  box-shadow: var(--shadow), inset 0 1px 0 #fff;
+}
+
+.panel-head,
+.menu-head {
+  border-radius: calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px) 0 0;
+  background: transparent;
+  border-bottom: 1px solid var(--line);
+  box-shadow: none;
+  color: var(--text);
+  text-shadow: none;
+  font-size: 17px;
+}
+
+#ui .panel-close,
+#ui .menu-close {
+  background: var(--sunken) !important;
+  border: none !important;
+  color: var(--muted) !important;
+  text-shadow: none;
+  box-shadow: none !important;
+}
+
+#ui .panel-close:active,
+#ui .menu-close:active {
+  transform: scale(0.92) !important;
+  box-shadow: none !important;
+}
+
+/* Date under the numbers: a small chip of its own. */
+.hud-date-box {
+  pointer-events: auto;
+  position: absolute;
+  top: calc(var(--gap) + 48px + env(safe-area-inset-top));
+  left: var(--gap);
+  display: flex;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--panel);
+}
+
+.hud-date-box .hud-item {
+  font-size: 12.5px;
+  padding: 0 9px 0 0;
+}
+
+.hud-date-box .hud-icon {
+  width: 22px;
+  height: 22px;
+  font-size: 12px;
+  background: #ffd3c2;
+}
+
+/* The map buttons step down under the date chip. */
+.map-btn {
+  top: calc(var(--gap) + 52px + env(safe-area-inset-top));
+}
+
+/* ---------- management hub ---------- */
+
+/* Tabs: a row of chips under the title; scrolls sideways when they don't fit. */
+.hub-tabs {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 6px;
+  margin: -4px calc(-1 * var(--pad)) 10px;
+  padding: 0 var(--pad) 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+#ui .hub-tab {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: none;
+  background: var(--sunken);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 800;
+  box-shadow: none;
+  white-space: nowrap;
+}
+
+#ui .hub-tab.on {
+  background: var(--text);
+  color: #fff;
+}
+
+.hub-tab-icon {
+  font-size: 15px;
+}
+
+.hub-pane[hidden] {
+  display: none !important;
+}
+
+/* Money: four tiles (this month in / out / profit, last month), the table by item folded under them. */
+.fin-sum {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.fin-sum .ctx-tile {
+  align-items: flex-start;
+  text-align: left;
+}
+
+.fin-sum .ctx-tile-value {
+  font-size: 18px;
+}
+
+.fin-details > summary {
+  cursor: pointer;
+  padding: 10px 2px;
+  font-weight: 850;
+  color: var(--muted);
+  list-style: none;
+}
+
+.fin-details > summary::before {
+  content: '▸ ';
+}
+
+.fin-details[open] > summary::before {
+  content: '▾ ';
+}
+
+/* ---------- segmented tabs (a ride's overview / operation) ---------- */
+
+.seg-tabs {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  margin: 10px 0;
+  border-radius: 12px;
+  background: var(--sunken);
+}
+
+#ui .seg-tab {
+  flex: 1 1 0;
+  min-height: 34px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 850;
+  box-shadow: none;
+}
+
+#ui .seg-tab.on {
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: 0 1px 3px rgba(60, 40, 20, 0.18);
+}
+
+/* ---------- notices on a phone: a badge and a sheet ---------- */
+
+.notice-badge {
+  display: none;
+}
+
+.notices-win .notice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.notices-win .notice:nth-child(n) {
+  display: flex !important;
+  animation: none;
+}
+
+/* ---------- watching a guest or a worker: the screen is for the view ---------- */
+
+body.viewing .toolbar,
+body.viewing .notices,
+body.viewing .notice-badge,
+body.viewing .map-btn,
+body.viewing .hud-btn,
+body.viewing .hud-date-box,
+body.viewing .menu {
+  display: none !important;
+}
+
+/* ---------- phones: sheets ---------- */
+
+@media (max-width: 560px) {
+  /* The floating list gives way to a badge over the bottom bar. */
+  .notices {
+    display: none !important;
+  }
+
+  #ui .notice-badge.under-window {
+    display: none !important;
+  }
+
+  #ui .notice-badge:not([hidden]) {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    position: absolute;
+    right: var(--gap);
+    bottom: calc(var(--bar-h) + env(safe-area-inset-bottom) + var(--gap));
+    min-height: 40px;
+    padding: 0 14px;
+    border-radius: 999px;
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 15px;
+    font-weight: 900;
+  }
+
+  .hud-date-box {
+    top: calc(var(--gap) + 40px + env(safe-area-inset-top));
+  }
+
+  .map-btn {
+    top: calc(var(--gap) + 76px + env(safe-area-inset-top));
+  }
+
+  .map-btn.map-btn-2 {
+    top: calc(var(--gap) + 76px + 46px + env(safe-area-inset-top));
+  }
+
+  /* Bottom sheets: the whole width, flush with the bottom edge, over the bottom bar; heights by detent. */
+  #ui .sheet {
+    left: 0;
+    right: 0;
+    top: auto;
+    bottom: 0;
+    width: auto;
+    max-height: none;
+    z-index: 30;
+    border-width: 1px 0 0;
+    border-radius: 20px 20px 0 0;
+    padding-top: 18px;
+    padding-bottom: calc(var(--pad) + env(safe-area-inset-bottom));
+    transition: height 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: sheet-in 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
+    box-shadow: 0 -8px 30px rgba(60, 40, 20, 0.22);
+  }
+
+  #ui .sheet.dragging {
+    transition: none;
+  }
+
+  #ui .sheet[data-detent='peek'] {
+    height: var(--peek-h, 32%);
+  }
+
+  #ui .sheet[data-detent='half'] {
+    height: 52%;
+  }
+
+  #ui .sheet[data-detent='full'] {
+    height: calc(100% - 64px);
+  }
+
+  /* The grab bar over the title: it's the handle. */
+  #ui .sheet::before {
+    content: '';
+    position: absolute;
+    top: 7px;
+    left: 50%;
+    width: 38px;
+    height: 5px;
+    margin-left: -19px;
+    border-radius: 3px;
+    background: rgba(143, 93, 51, 0.3);
+  }
+
+  #ui .sheet .panel-head {
+    margin-top: -10px;
+    padding-top: 6px;
+    touch-action: none;
+  }
+
+  /* Watching someone: a slim plaque at the top — the name, what they do, the buttons. */
+  #ui .sheet[data-detent='mini'] {
+    top: calc(env(safe-area-inset-top) + 6px);
+    bottom: auto;
+    left: 6px;
+    right: 6px;
+    height: auto;
+    border-width: 1px;
+    border-radius: 16px;
+    padding: 6px 10px 8px;
+    animation: none;
+    box-shadow: var(--shadow);
+  }
+
+  #ui .sheet[data-detent='mini']::before {
+    display: none;
+  }
+
+  #ui .sheet[data-detent='mini'] .panel-head {
+    margin: 0 0 4px;
+    padding: 0;
+    border: none;
+    font-size: 14px;
+  }
+
+  #ui .sheet[data-detent='mini'] .win-body {
+    overflow: hidden;
+  }
+
+  /* Only what's marked .mini-keep stays (it may sit one level down, in the guest's or worker's body). */
+  #ui .sheet[data-detent='mini'] .win-body > :not(.mini-keep):not(:has(.mini-keep)),
+  #ui .sheet[data-detent='mini'] .win-body > :has(.mini-keep) > :not(.mini-keep) {
+    display: none !important;
+  }
+
+  #ui .sheet[data-detent='mini'] .help-actions {
+    margin-top: 6px;
+  }
+
+  #ui .sheet[data-detent='mini'] .help-actions button {
+    min-height: 36px;
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+
+  /* While watching, the HUD stays out of the plaque's way. */
+  body.viewing .hud {
+    display: none;
+  }
+
+  /* Comfortable touch targets. */
+  #ui .panel-close,
+  #ui .menu-close {
+    width: 36px;
+    height: 36px;
+  }
+
+  #ui .hub-tab {
+    min-height: 40px;
+  }
+
+  #ui .seg-tab {
+    min-height: 40px;
+  }
+}
+
+@keyframes sheet-in {
+  from {
+    translate: 0 40%;
+  }
+}
+
+/* Ads in its own hub tab: the tab names it, no heading or divider of its own. */
+.hub-pane > .marketing {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+
+.hub-pane > .marketing > .fin-sub:first-child {
+  display: none;
+}
+
+/* ---------- placing / painting bar (v0.55.1): one height, one radius, one gap for everything in it ---------- */
+
+.selected {
+  --sel-h: 40px;
+  gap: 8px;
+  padding: 8px;
+  padding-left: 14px;
+  border: 1px solid rgba(143, 93, 51, 0.2);
+  border-radius: var(--r-md);
+}
+
+#ui .selected-cancel,
+#ui .selected-turn {
+  height: var(--sel-h);
+  min-width: var(--sel-h);
+  padding: 0 14px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  line-height: 1;
+  font-size: 14px;
+}
+
+#ui .selected-turn {
+  font-size: 17px;
+}
+
+/* Paint / erase: a segmented switch like the tabs — a sunken track, the picked one a raised white chip. */
+#ui .brush-mode {
+  height: var(--sel-h, 40px);
+  box-sizing: border-box;
+  padding: 3px;
+  gap: 3px;
+  border: none;
+  border-radius: 12px;
+  background: var(--sunken);
+  align-items: stretch;
+}
+
+#ui .brush-mode button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 9px;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--muted) !important;
+  font-size: 13.5px;
+  font-weight: 850;
+  line-height: 1;
+}
+
+#ui .brush-mode button.on {
+  background: var(--raised) !important;
+  color: var(--text) !important;
+  box-shadow: 0 1px 3px rgba(60, 40, 20, 0.18) !important;
+}
+
+@media (max-width: 560px) {
+  .selected {
+    --sel-h: 44px;
+  }
+
+  /* Painting zones on a phone: the switch takes its own full row under the title, the buttons stay at the right. */
+  #ui .selected:has(.brush-mode) {
+    row-gap: 8px;
+  }
+}
+
+/* ---------- − value + steppers (v0.55.1): round, no lower edge, glyphs and value on one centre line ---------- */
+
+.stepper {
+  gap: 8px;
+  align-items: center;
+}
+
+#ui .step {
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 0 1px;
+  border: none;
+  background: var(--c) !important;
+  box-shadow: 0 1px 3px rgba(60, 40, 20, 0.2) !important;
+  text-shadow: none;
+  font-size: 20px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+#ui .step:active {
+  transform: scale(0.92) !important;
+  box-shadow: none !important;
+}
+
+.stepper > b {
+  min-width: 56px;
+  line-height: 34px;
+  text-align: center;
+}
+
+@media (max-width: 560px) {
+  #ui .step {
+    width: 38px;
+    height: 38px;
+  }
+
+  .stepper > b {
+    line-height: 38px;
+  }
+}
+
+/* Ride picker in the ads tab (v0.55.2): the same quiet field as the segment tracks — no thick frame, own arrow,
+   the height of the buttons next to it. */
+#ui .mk-pick {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 36px;
+  max-width: 160px;
+  padding: 0 30px 0 12px;
+  border: none;
+  border-radius: 12px;
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238f7258' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+      no-repeat right 12px center,
+    var(--sunken);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 800;
+  text-overflow: ellipsis;
+}
+
+/* Ride «Режим» tab (v0.55.3): departure and inspection choices are segmented switches like the tabs — a sunken
+   track, the picked one a raised white chip; no frames or lower edges, so every label fits («Половина»). */
+#ui .inspect-btns {
+  gap: 3px;
+  padding: 3px;
+  border-radius: 12px;
+  background: var(--sunken);
+}
+
+#ui .inspect-btn {
+  min-height: 34px;
+  padding: 0 2px;
+  border: none !important;
+  border-radius: 9px;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--muted) !important;
+  font-size: 12.5px;
+  font-weight: 850;
+  white-space: nowrap;
+}
+
+#ui .inspect-btn.on {
+  background: var(--raised) !important;
+  color: var(--text) !important;
+  box-shadow: 0 1px 3px rgba(60, 40, 20, 0.18) !important;
+}
+
+.inspect-row > span:first-child {
+  font-weight: 800;
+}
+
+@media (max-width: 560px) {
+  #ui .inspect-btn {
+    min-height: 38px;
+  }
+}
+
+/* The two choice rows: no divider between them (the segment tracks separate them), one even gap. */
+#ui .inspect-row {
+  padding: 0;
+  gap: 6px;
+  min-height: 0;
+}
+
+#ui .inspect-row + .inspect-row {
+  border-top: none;
+  margin-top: 14px;
+}
+
+#ui .seg-tabs + .inspect-row {
+  margin-top: 14px;
+}
+
+#ui .inspect-row + .ctx-hint {
+  margin-top: 14px;
+}
+
+/* Guest and worker windows (v0.55.4): one column with one even gap between its parts (state, mood, buttons, needs,
+   facts, thoughts) — the parts' own margins are dropped, so nothing sits closer or further than the rest. */
+.person-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+#ui .person-body > * {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+}
+
+.person-body > .fin-row {
+  min-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.guest-thoughts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.guest-thoughts > .guest-thought {
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+/* A worker's buttons sit under their body: the same gap. */
+#ui .person-body + .help-actions {
+  margin-top: 12px;
+}
+
+/* =====================================================================================================================
+ * One style everywhere (v0.55.5). The whole UI follows one spacing scale and one kind of surface:
+ *   12 px — between blocks in any window (status, price, tabs, tiles, rows, buttons, hint);
+ *    8 px — between tiles and between buttons side by side;
+ *    6 px — from a label to the control or list it names;
+ *   1 px light lines only, soft shadows only — no thick frames, no dark lower edges, no gold ribbons.
+ * The blocks' own margins are dropped: the column's gap is the only space between them.
+ * ===================================================================================================================== */
+
+#ui .win-body,
+#ui .hub-pane:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+#ui .win-body > *,
+#ui .hub-pane > * {
+  flex: 0 0 auto;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+}
+
+/* The hub's body holds its tab panes: no gap of its own (only one pane shows). */
+#ui .hub > .win-body {
+  gap: 0;
+}
+
+/* Sections of a long tab (the park's parts, visitors, awards): a line and the same 12 px under it. */
+#ui .win-body > .fin-block,
+#ui .hub-pane > .fin-block {
+  padding-top: 12px;
+}
+
+#ui .win-body > .fin-block:first-child,
+#ui .hub-pane > .fin-block:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+
+/* Build menu: a category label 6 px over its cards, 12 px between categories. */
+#ui .menu .win-body {
+  gap: 6px;
+}
+
+#ui .menu .win-body > .menu-grid + .menu-sub {
+  margin-top: 6px !important;
+}
+
+/* Tiles and status chips: 8 px apart. */
+#ui .ctx-facts,
+#ui .ctx-ratings,
+#ui .fin-sum,
+#ui .ctx-chips {
+  gap: 8px;
+}
+
+#ui .help-actions {
+  gap: 8px;
+}
+
+/* ---------- colored buttons: a soft shadow, no dark lower edge; pressed — a little smaller ---------- */
+
+#ui .step,
+#ui .help-btn,
+#ui .chip-btn.act,
+#ui .selected-turn,
+#ui .selected-cancel,
+#ui .refurbish-btn {
+  box-shadow: 0 1px 3px rgba(60, 40, 20, 0.2) !important;
+  text-shadow: none;
+}
+
+#ui .step:active,
+#ui .help-btn:active,
+#ui .chip-btn.act:active,
+#ui .selected-turn:active,
+#ui .selected-cancel:active,
+#ui .refurbish-btn:active {
+  transform: scale(0.97) !important;
+  box-shadow: none !important;
+}
+
+/* ---------- choices (white tiles you pick from): a 1 px line; the picked one gold with a thin gold ring ---------- */
+
+#ui .chip-btn:not(.act),
+#ui .card,
+#ui .res-cat {
+  border: 1px solid rgba(143, 93, 51, 0.2) !important;
+  box-shadow: 0 1px 2px rgba(60, 40, 20, 0.08) !important;
+}
+
+#ui .help-btn.active,
+#ui .res-cat.on,
+#ui .card.active {
+  background: var(--gold-bg) !important;
+  border-color: var(--gold) !important;
+  box-shadow: inset 0 0 0 1px var(--gold) !important;
+}
+
+/* Cards, warnings: 1 px lines like every other surface. */
+#ui .res-card,
+#ui .ctx-warn {
+  border-width: 1px !important;
+  box-shadow: none !important;
+}
+
+/* ---------- bottom bar: a cream shelf like the panels, tiles with a 1 px line, the picked one gold ---------- */
+
+#ui .toolbar {
+  background: var(--panel);
+  border-top: 1px solid rgba(143, 93, 51, 0.2);
+  box-shadow: 0 -4px 18px rgba(60, 40, 20, 0.14);
+  gap: 8px;
+}
+
+#ui .tool {
+  background: var(--raised) !important;
+  border: 1px solid rgba(143, 93, 51, 0.2) !important;
+  box-shadow: 0 1px 2px rgba(60, 40, 20, 0.08) !important;
+  transform: none;
+}
+
+#ui .tool:active {
+  transform: scale(0.96);
+}
+
+#ui .tool.active {
+  background: var(--gold-bg) !important;
+  border-color: var(--gold) !important;
+  box-shadow: inset 0 0 0 1px var(--gold) !important;
+  transform: none;
+}
+
+#ui .tool.active .name {
+  color: var(--text);
+}
+
+#ui .bar-sep {
+  background: rgba(143, 93, 51, 0.2);
+}
+
+@media (max-width: 560px) {
+  #ui .toolbar {
+    gap: 6px;
+  }
+}
+
+/* Scrolling the tab strip to the picked tab keeps the window's side padding (it stopped flush with the edge). */
+#ui .hub-tabs {
+  scroll-padding-inline: var(--pad);
+}
+
+/* Build menu like every other window: icon and title on the left, ✕ on the right; section labels plain and grey
+   like the windows' (no capitals, no line). */
+#ui .menu-head {
+  justify-content: flex-start;
+}
+
+#ui .menu-head > .menu-close {
+  margin-left: auto;
+}
+
+#ui .menu-sub {
+  font-size: 13px;
+  font-weight: 850;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+
+#ui .menu-sub::after {
+  display: none;
 }

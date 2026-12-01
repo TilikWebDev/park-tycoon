@@ -358,6 +358,22 @@ const ru = {
   'fin.goods': 'Продукты',
   'fin.interest': 'Проценты по кредиту',
   'fin.research': 'Исследования',
+  'hub.title': 'Управление',
+  'panel.tabInfo': 'Обзор',
+  'panel.tabMode': 'Режим',
+  'hub.money': 'Деньги',
+  'hub.loan': 'Кредит',
+  'hub.entry': 'Вход',
+  'hub.ads': 'Реклама',
+  'hub.research': 'Наука',
+  'hub.staff': 'Персонал',
+  'hub.park': 'Парк',
+  'hub.sum.in': 'Доход за месяц',
+  'hub.sum.out': 'Расходы за месяц',
+  'hub.sum.profit': 'Прибыль за месяц',
+  'hub.sum.prev': 'Прошлый месяц',
+  'hub.byItem': 'По статьям',
+  'notices.title': 'Что случилось',
   'fin.research.next': '🔬 скоро',
   'fin.research.locked': '🔒 не изучено',
   'fin.research.stageOf': 'Этап {n} из 3 · {s}',
@@ -863,6 +879,22 @@ const en: Record<Key, string> = {
   'fin.goods': 'Stock',
   'fin.interest': 'Loan interest',
   'fin.research': 'Research',
+  'hub.title': 'Manage',
+  'panel.tabInfo': 'Overview',
+  'panel.tabMode': 'Operation',
+  'hub.money': 'Money',
+  'hub.loan': 'Loan',
+  'hub.entry': 'Entry',
+  'hub.ads': 'Ads',
+  'hub.research': 'Research',
+  'hub.staff': 'Staff',
+  'hub.park': 'Park',
+  'hub.sum.in': 'Income this month',
+  'hub.sum.out': 'Spending this month',
+  'hub.sum.profit': 'Profit this month',
+  'hub.sum.prev': 'Last month',
+  'hub.byItem': 'By item',
+  'notices.title': 'What happened',
   'fin.research.next': '🔬 soon',
   'fin.research.locked': '🔒 not researched',
   'fin.research.stageOf': 'Stage {n} of 3 · {s}',
@@ -1017,6 +1049,6 @@ export function setLanguage(lang: string): void {
   document.documentElement.lang = language;
 }
 
-export function t(key: Key | `${'b' | 'err' | 'warn' | 'menu' | 'sub' | 'status' | 'ctx' | 'quality' | 'fin' | 'month' | 'rating' | 'staff' | 'dirt' | 'toast' | 'help' | 'guest' | 'thought'}.${string}`): string {
+export function t(key: Key | `${'b' | 'err' | 'warn' | 'menu' | 'sub' | 'status' | 'ctx' | 'quality' | 'fin' | 'month' | 'rating' | 'staff' | 'dirt' | 'toast' | 'help' | 'guest' | 'thought' | 'hub'}.${string}`): string {
   return current[key as Key] ?? key;
 }
