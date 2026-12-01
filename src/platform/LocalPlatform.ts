@@ -5,6 +5,8 @@ import type { Fullscreen, Platform } from './Platform';
  */
 const SLOT = new URLSearchParams(location.search).get('save')?.replace(/[^\w-]/g, '');
 export const SAVE_KEY = SLOT ? `park-tycoon-save-${SLOT}` : 'park-tycoon-save';
+/** The separate park in use (`?save=name`), or null for the player's own park. */
+export const SAVE_SLOT: string | null = SLOT || null;
 
 /** Development platform: localStorage saves, instant fake ads, page visibility as pause. */
 export class LocalPlatform implements Platform {

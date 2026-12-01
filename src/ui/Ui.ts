@@ -224,6 +224,8 @@ export class Ui {
     private readonly rig: CameraRig,
     onReset: () => void,
     fullscreen: Fullscreen | null = null,
+    /** Development only: is this the admin map (one of every building), and the switch to the other park. */
+    dev: { adminMap: boolean; switchMap: () => void } | null = null,
   ) {
     root.innerHTML = '';
     // Top bar: one compact pill with the park's numbers, then square icon buttons (finance, staff, settings).
@@ -294,6 +296,14 @@ export class Ui {
     settings.append(bubbles);
     // The published site (production build) has no cheats and no reset: those are for local development only.
     if (import.meta.env.DEV) settings.append(researchAll, addMoney, reset);
+    if (dev) {
+      // Between the player's own park and the admin map with every building (development only).
+      const map = el('button', 'help-btn');
+      map.append(el('span', 'icon', dev.adminMap ? '🎮' : '🛠️'), el('span', '', t(dev.adminMap ? 'admin.toGame' : 'admin.toAdmin')));
+      map.addEventListener('click', () => dev.switchMap());
+      settings.prepend(map);
+      if (dev.adminMap) hud.append(el('div', 'admin-badge', `🛠️ ${t('admin.badge')}`));
+    }
     hud.append(settings);
 
     // Map control: turn the view by 45°.

@@ -2492,3 +2492,20 @@ body {
 .park-awards .award > span { display: flex; flex-direction: column; gap: 1px; }
 .park-awards .award small { font-size: 11px; font-weight: 650; color: var(--muted); }
 .park-awards .award b { white-space: nowrap; }
+
+/* Development: a label on the admin map (one of every building), so it isn't taken for the player's own park. */
+.admin-badge {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  margin-top: 6px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--red);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 900;
+  pointer-events: none;
+  white-space: nowrap;
+}

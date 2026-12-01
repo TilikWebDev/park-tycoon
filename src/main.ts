@@ -4,7 +4,7 @@ import { Simulation } from './game/Simulation';
 import { World, type SaveData } from './game/World';
 import { setLanguage } from './i18n';
 import { InputController } from './input/InputController';
-import { LocalPlatform } from './platform/LocalPlatform';
+import { LocalPlatform, SAVE_SLOT } from './platform/LocalPlatform';
 import { ParkView } from './render/ParkView';
 import { Ui } from './ui/Ui';
 
@@ -24,7 +24,7 @@ loadFonts();
 const platform = new LocalPlatform();
 setLanguage(platform.getLanguage());
 
-const world = new World();
+let world = new World();
 const raw = await platform.loadSave();
 let saved: SaveData | null = null;
 if (raw) {
@@ -36,6 +36,25 @@ if (raw) {
     saved = null;
   }
 }
+// Development: the admin map (one of every building, ⚙️ → "Admin map") is built again when something is missing
+// from it — a fresh one, or a building added to the game since.
+const adminMap = import.meta.env.DEV && SAVE_SLOT === 'admin';
+if (adminMap) {
+  const showcase = await import('./dev/showcase');
+  if (!showcase.showcaseComplete(world)) {
+    world = new World();
+    saved = null;
+    const missing = showcase.buildShowcase(world);
+    if (missing.length) console.warn('Admin map: no room for', missing.join(', '));
+  }
+}
+/** Development: between the player's park and the admin map (the page reloads into the other save slot). */
+const switchMap = () => {
+  const url = new URL(location.href);
+  if (adminMap) url.searchParams.delete('save');
+  else url.searchParams.set('save', 'admin');
+  location.href = url.toString();
+};
 
 const sim = new Simulation(world);
 // The guests and staff come back where they were (v6+); a save without them starts with an empty park as before.
@@ -61,6 +80,7 @@ const ui = new Ui(
     location.reload();
   },
   platform.fullscreen,
+  import.meta.env.DEV ? { adminMap, switchMap } : null,
 );
 const input = new InputController(view, world, ui);
 ui.onGuestSelection((id, follow, firstPerson) => {
