@@ -563,7 +563,7 @@ const HAIR = [0x2b1d14, 0x5a3825, 0xc89b52, 0x1b1b1b, 0xa0522d, 0xd8d0c0];
 const SHOES = [0x1b1b1b, 0x5d4037, 0xffffff, 0xc0392b, 0x2c3e50];
 /** Share of guests that are children. */
 /** Who arrives: share of families by day (one or two parents with one or two kids), teenagers by day / at night. */
-type GuestKind = 'adult' | 'kid' | 'teen' | 'elder';
+export type GuestKind = 'adult' | 'kid' | 'teen' | 'elder';
 const FAMILY_SHARE = 0.4;
 const SECOND_PARENT = 0.45;
 const TEEN_SHARE_DAY = 0.12;
@@ -599,6 +599,26 @@ const rand = (min: number, max: number) => min + Math.random() * (max - min);
 const pick = <T>(a: T[]) => a[(Math.random() * a.length) | 0];
 
 /** Guests and ride cycles: spawning at the gate, needs, walking, queues, sessions, leaving. */
+/** A ride more intense than a guest's taste + TOO_SCARY scares them off; one TOO_BORING below it bores them. */
+const TOO_SCARY = 2.2;
+const TOO_BORING = 6;
+
+/** Money a guest brings and their favourite intensity (0–10), by kind: [min, max], uniform. */
+export const GUEST_MONEY: Record<GuestKind, [number, number]> = { kid: [20, 60], teen: [25, 70], elder: [60, 140], adult: [40, 120] };
+// Kids like gentle rides; adults range from calm to thrill seekers.
+export const GUEST_THRILL: Record<GuestKind, [number, number]> = { kid: [0.8, 3.2], teen: [4.5, 9.5], elder: [0.3, 2.8], adult: [1.5, 8.5] };
+
+/**
+ * The tuning numbers the economy model reads (src/dev/economy.ts, `npm run economy`), so its tables always match the
+ * game. Read-only use: changing them here doesn't change the game.
+ */
+export const TUNING = {
+  NEED_RATE, NEED_THRESHOLD, MAX_STAY, RIDE_FUN_BASE, RIDE_FUN_PER_EXCITEMENT, RIDE_JOY_BASE, RIDE_JOY_PER_EXCITEMENT,
+  GUESTS_BASE, GUESTS_PER_SEAT, GUESTS_PER_SHOP, MIN_LOAD, MAX_LOAD, PER_TILE, NO_QUEUE_PLACES, STEP_TURN_TIME,
+  MAX_WAIT_RIDE, MAX_WAIT_SHOP, FAMILY_SHARE, SECOND_PARENT, ELDER_SHARE_DAY, ELDER_COUPLE, TEEN_SHARE_DAY, TEEN_GROUP,
+  VISIT_RIDES, TOO_SCARY, TOO_BORING,
+} as const;
+
 export class Simulation {
   readonly guests: Guest[] = [];
   readonly workers: Worker[] = [];
@@ -1122,7 +1142,7 @@ export class Simulation {
       timer: 0,
       needs: { fun: rand(15, 40), hunger: rand(0, 40), thirst: rand(0, 40), bladder: rand(0, 30), rest: rand(0, 20) },
       happiness: 75,
-      money: Math.round(kid ? rand(20, 60) : teen ? rand(25, 70) : elder ? rand(60, 140) : rand(40, 120)),
+      money: Math.round(rand(...GUEST_MONEY[kind])),
       speed: kid ? rand(...KID_SPEED) : elder ? rand(...ELDER_SPEED) : rand(...ADULT_SPEED),
       kid,
       teen,
@@ -1140,7 +1160,7 @@ export class Simulation {
       paid: false,
       // Kids like gentle rides; adults range from calm to thrill seekers.
       // The elderly like calm rides and have weaker stomachs.
-      thrill: kid ? rand(0.8, 3.2) : teen ? rand(4.5, 9.5) : elder ? rand(0.3, 2.8) : rand(1.5, 8.5),
+      thrill: rand(...GUEST_THRILL[kind]),
       stomach: elder ? rand(0, 0.6) : rand(0, 1),
       nausea: 0,
       qDist: 0,
@@ -3201,10 +3221,10 @@ export class Simulation {
     if (!b.tested) return false;
     // Too scary above taste + 2.2 (was + 1.5: most adults never rode the coaster, the park's top ride stood half
     // empty and took 2+ years to pay back — balance audit).
-    if (r.intensity > g.thrill + 2.2) return false; // too scary
+    if (r.intensity > g.thrill + TOO_SCARY) return false; // too scary
     // Too boring only for real thrill seekers (was −4.5: half the adults never went on a Ferris wheel or a carousel,
     // and the wheel stood almost empty — balance audit).
-    if (r.intensity < g.thrill - 6) return false; // too boring
+    if (r.intensity < g.thrill - TOO_BORING) return false; // too boring
     if (g.nausea > 50 && r.nausea > 1.5) return false;
     return true;
   }

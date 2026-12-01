@@ -8,9 +8,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "typecheck": "tsc",
-    "balance": "node scripts/balance.mjs",
-    "audit": "node scripts/audit.mjs",
-    "visit": "node scripts/visit.mjs"
+    "economy": "node scripts/economy.mjs"
   },
   "devDependencies": {
     "@types/three": "^0.187.0",

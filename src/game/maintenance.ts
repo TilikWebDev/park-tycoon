@@ -41,6 +41,11 @@ const STOP_WINDOW: [number, number] = [0.25, 0.75];
 export const REPAIR_TIME = 6;
 export const INSPECT_TIME = 3;
 
+/** The numbers the economy model reads (src/dev/economy.ts) to work out breakdowns by formula. */
+export const MAINTENANCE = {
+  WEAR_BASE, WEAR_PER_INTENSITY, AGE_WEAR, BREAK_FACTOR, MAX_GRACE_MONTHS, MAX_LOSS_PER_MONTH, MAX_MIN, SERVICE_RESTORE,
+} as const;
+
 /** The best reliability a ride of this age can be serviced to. */
 export function maxReliability(world: World, b: Building): number {
   const m = ageMonths(world, b);
