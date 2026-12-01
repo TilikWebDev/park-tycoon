@@ -493,19 +493,27 @@ export class Crowd {
     }
     if (this.outFrom.size) this.outFrom.delete(g.id);
 
-    // Walking: along a curve through the corners (Simulation.walkPose), facing where the curve goes.
+    // Walking: along a curve through the corners (Simulation.walkPose), facing where the curve goes. Between two
+    // steps (arrived at a tile, the next one not taken yet — one simulation tick) the walker stays on the curve
+    // towards the tile they are about to take: drawing them at the tile centre made them jump to the inside of a
+    // corner and back for a frame (and drop their arms and legs), it looked like a blink.
+    const after = g.next === g.cell ? this.upcoming(g) : -1;
     if (g.next !== g.cell) {
       this.sim.guestWalkPose(g, this.walk);
       p.x = this.walk.x;
       p.z = this.walk.y;
       this.yaws.set(g.id, Math.atan2(this.walk.dx, this.walk.dy));
+    } else if (after >= 0) {
+      this.sim.walkPose(g.prevCell, g.cell, after, -1, 0, this.walk);
+      p.x = this.walk.x + g.offX;
+      p.z = this.walk.y + g.offY;
     } else {
       this.sim.position(g, this.pos);
       p.x = this.pos.x;
       p.z = this.pos.y;
     }
     p.y = PATH_TOP;
-    if (g.next !== g.cell) this.walking(p, g, time);
+    if (g.next !== g.cell || after >= 0) this.walking(p, g, time);
     p.yaw = this.yaws.get(g.id) ?? 0;
     if (g.state === 'dancing') this.dancing(g, p, time);
     if (g.state === 'vandalizing') this.vandalizing(g, p, time);
@@ -913,6 +921,16 @@ export class Crowd {
   };
   private readonly wPos = { x: 0, y: 0 };
 
+  /**
+   * The tile a walker standing between two steps is about to step onto (their route's next tile, or the one they
+   * already picked to wander to), or -1 if they are really stopping there.
+   */
+  private upcoming(g: Guest): number {
+    if (g.state !== 'walking' && g.state !== 'leaving') return -1;
+    const n = g.route.length ? g.route[g.route.length - 1] : (g.ahead ?? -1);
+    return n >= 0 && n !== g.cell ? n : -1;
+  }
+
   /** Worker walking the paths; a janitor sweeping, a mechanic hammering away at a ride, a mascot dancing. */
   private workerPose(w: Worker, time: number): Pose {
     const p = this.pose;
@@ -920,11 +938,16 @@ export class Crowd {
     p.x = this.wPos.x;
     p.y = PATH_TOP;
     p.z = this.wPos.y;
-    // Walking: round the corners like the guests do.
+    // Walking: round the corners like the guests do (between two steps: on the curve towards the next tile).
+    const wAfter = w.next === w.cell && w.route.length ? w.route[w.route.length - 1] : -1;
     if (w.next !== w.cell) {
       this.sim.workerWalkPose(w, this.walk);
       p.x = this.walk.x;
       p.z = this.walk.y;
+    } else if (wAfter >= 0 && wAfter !== w.cell) {
+      this.sim.walkPose(w.prevCell, w.cell, wAfter, -1, 0, this.walk);
+      p.x = this.walk.x + w.offX;
+      p.z = this.walk.y + w.offY;
     }
     p.visible = true;
     p.bob = 0;
