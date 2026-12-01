@@ -58,6 +58,7 @@ try {
     'поломок/мес': r.breakdowns,
     'надёжность': `${r.reliability}%`,
     'механику с/мес': r.mechanicSec,
+    'кап. ремонт': r.refurbish,
   }));
 
   const shops = e.shopRows(o).map((s) => ({
@@ -86,6 +87,38 @@ try {
     'хватает': pct(n.supply / Math.max(1, n.demand)),
   }));
 
+  const spendRides = e.spendPerVisit(o, false, 0);
+  const spendEntry = e.spendPerVisit(o, true, 0);
+  const fee = e.feeRows(o);
+  const fees = fee.rows.map((r) => ({ 'плата за вход': r.fee, 'приходят': pct(r.come), 'денег со 100 желающих': r.per100 }));
+  const campaignName = { park: 'Реклама парка', ride: 'Реклама аттракциона', freeEntry: 'Купон: вход бесплатно', halfEntry: 'Купон: вход за полцены', freeRide: 'Купон: бесплатная поездка', freeFood: 'Купон: бесплатная еда' };
+  const campaigns = e.campaignRows(o).map((c) => ({
+    'кампания': campaignName[c.kind] ?? c.kind,
+    'цена/неделя': c.weekCost,
+    'гостей/неделя': c.visitors,
+    'купон': c.voucher,
+    'чистыми/неделя': c.net,
+  }));
+  const loans = e.loanRows().map((l) => ({ 'кредит': l.loan, 'проценты/мес': l.interest }));
+  const research = e.researchRows();
+  const researchLevels = research.levels.map((r) => ({
+    'финансирование': ['', 'мало', 'средне', 'много'][r.level],
+    'цена/мес': r.costPerMonth,
+    'очков/мес': r.pointsPerMonth,
+    'всё за, мес': r.monthsAll,
+    'всё стоит': r.costAll,
+  }));
+  const researchItems = research.items.map((x) => ({ 'исследование': name(x.id), 'очков': x.points, 'откроется на мало, мес': x.months[0], 'на средне': x.months[1], 'на много': x.months[2] }));
+  const staffName = { janitor: 'Уборщик', mechanic: 'Механик', guard: 'Охранник', entertainer: 'Аниматор' };
+  const staff = e.staffRows(o).map((s) => ({ 'персонал': staffName[s.kind] ?? s.kind, 'зарплата/мес': s.wage, 'сколько нужно': s.need }));
+  const priceName = (w) => (w.startsWith('path.') ? ['Дорожка: брусчатка', 'Дорожка: асфальт', 'Дорожка: кирпич'][Number(w.slice(5))] : w.startsWith('b.') ? t(w) : { queue: 'Очередь (плитка)', bin: 'Урна', bench: 'Скамейка', lamp: 'Фонарь' }[w] ?? w);
+  const prices = e.priceRows().map((p) => ({ 'что': priceName(p.what), 'цена': p.cost, 'содерж./мес': p.upkeep || '—', 'при сносе вернут': p.refund }));
+  const money = [
+    `Гость за визит (аттракционы платные): поездки ${spendRides.rides} $ + еда и напитки ${spendRides.food} $ = ${spendRides.total} $ (в среднем у гостя ${Math.round(e.averageMoney())} $).`,
+    `Гость за визит (платный вход, поездки бесплатно): еда и напитки ${spendEntry.food} $ + вход. Ценность аттракционов для гостя ${fee.worth} $ — до этой платы за вход приходят все.`,
+    `Кредит: стартовый ${e.LOAN.START_LOAN} $, шаг ${e.LOAN.LOAN_STEP} $, до ${e.LOAN.MAX_LOAN} $, ${Math.round(e.LOAN.INTEREST_RATE * 100)} % в месяц.`,
+  ];
+
   const head = `Экономика по формулам игры (без симуляции): аттракционы ${o.age} мес, загрузка ${pct(o.load)}, осмотр ${inspectName}, на лавку ${o.guestsPerStall} гостей.`;
   const summary = [
     `Парк «по одному всего»: до ${park.guestCap} гостей, у гостя в среднем ${park.averageMoney} $, плату за вход до ${park.feeAccepted} $ принимают все.`,
@@ -98,7 +131,15 @@ try {
   console.table(shops);
   console.table(needs);
   console.table(guests);
-  console.log(summary.join('\n'));
+  console.log(summary.join('\n') + '\n');
+  console.log(money.join('\n'));
+  console.table(fees);
+  console.table(campaigns);
+  console.table(loans);
+  console.table(researchLevels);
+  console.table(researchItems);
+  console.table(staff);
+  console.table(prices);
 
   if (argv.includes('--md')) {
     const md = (rows) => {
@@ -130,6 +171,34 @@ try {
       md(guests),
       '',
       ...summary.map((s) => `- ${s}`),
+      '',
+      '## Деньги гостя, плата за вход, кредит',
+      '',
+      ...money.map((s) => `- ${s}`),
+      '',
+      md(fees),
+      '',
+      '## Маркетинг',
+      '',
+      md(campaigns),
+      '',
+      '## Кредит',
+      '',
+      md(loans),
+      '',
+      '## Исследования',
+      '',
+      md(researchLevels),
+      '',
+      md(researchItems),
+      '',
+      '## Персонал',
+      '',
+      md(staff),
+      '',
+      '## Дорожки, предметы на дорожке, декор',
+      '',
+      md(prices),
       '',
     ].join('\n');
     writeFileSync('docs/economy.md', text);

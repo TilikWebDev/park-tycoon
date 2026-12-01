@@ -9,7 +9,11 @@
  * things stand). Such numbers take an assumed load (`load`) and say so.
  */
 import { BUILDINGS, NEEDS, type BuildingDef, type Need } from '../game/buildings';
-import { MONTH_SECONDS, STAFF_WAGE } from '../game/economy';
+import { DAY_SECONDS, feeTolerance, INTEREST_RATE, LOAN_STEP, MAX_ENTRANCE_FEE, MAX_LOAN, MONTH_SECONDS, STAFF_WAGE, START_LOAN } from '../game/economy';
+import { BENCH_COST, BIN_COST, LAMP_COST, LAMP_UPKEEP, PATH_COSTS, QUEUE_COST, REFUND_RATE } from '../game/config';
+import { CAMPAIGN_KINDS, CAMPAIGN_RATE, CAMPAIGN_WEEK_COST, CHEAP_FREE_ENTRY, CHEAP_HALF_ENTRY, DAYS_PER_WEEK, type CampaignKind } from '../game/marketing';
+import { FUNDING_COST, FUNDING_POINTS, RESEARCH } from '../game/research';
+import { STAFF_KINDS } from '../game/World';
 import { INSPECT_INTERVALS, INSPECT_TIME, MAINTENANCE, REPAIR_TIME } from '../game/maintenance';
 import { fairPrice } from '../game/ratings';
 import { ENTER_TIME, GUEST_MONEY, GUEST_THRILL, RIDE_WALK_TIME, STEP_WALK_TIME, TUNING, type GuestKind } from '../game/Simulation';
@@ -162,6 +166,8 @@ export interface RideRow {
   reliability: number;
   /** Seconds a month a mechanic spends on it (inspections + repairs, without walking). */
   mechanicSec: number;
+  /** Refurbishing it (back to new): the price. */
+  refurbish: number;
 }
 
 export function rideRows(o: EconomyOptions = DEFAULT_OPTIONS): RideRow[] {
@@ -195,6 +201,7 @@ export function rideRows(o: EconomyOptions = DEFAULT_OPTIONS): RideRow[] {
       breakdowns: round(bd.perMonth, 2),
       reliability: Math.round(bd.reliability),
       mechanicSec: Math.round((every > 0 ? (M / every) * INSPECT_TIME : 0) + bd.perMonth * REPAIR_TIME),
+      refurbish: refurbishCost(d),
     };
   });
 }
@@ -301,6 +308,156 @@ export function parkSummary(o: EconomyOptions = DEFAULT_OPTIONS): ParkSummary {
     needs,
     mechanics: round(mechanicSec / M, 2),
   };
+}
+
+// ---------- what a guest spends ----------
+
+/**
+ * What one visit brings in, by formula: rides — VISIT_RIDES a visit (TUNING) at the average fair ticket; food and
+ * drinks — what the hunger and thirst built up over a visit (MAX_STAY) take, at the average stall price; never more
+ * than a guest brings. `payEntry`: the park charges `fee` at the gate and rides are free (RCT2: one or the other).
+ */
+export function spendPerVisit(o: EconomyOptions, payEntry: boolean, fee: number): { rides: number; food: number; entry: number; total: number } {
+  const rides = rideRows(o);
+  const shops = shopRows(o);
+  const avgFair = rides.reduce((s, r) => s + r.fairAged, 0) / Math.max(1, rides.length);
+  let food = 0;
+  for (const need of ['hunger', 'thirst'] as Need[]) {
+    const serving = shops.filter((s) => s.need === need);
+    if (!serving.length) continue;
+    const avgAmount = serving.reduce((s, r) => s + r.amount, 0) / serving.length;
+    const avgPrice = serving.reduce((s, r) => s + r.price, 0) / serving.length;
+    food += ((TUNING.NEED_RATE[need] * TUNING.MAX_STAY) / avgAmount) * avgPrice;
+  }
+  const ride = payEntry ? 0 : TUNING.VISIT_RIDES * avgFair;
+  const entry = payEntry ? fee : 0;
+  const total = Math.min(averageMoney(), ride + food + entry);
+  return { rides: Math.round(ride), food: Math.round(food), entry, total: Math.round(total) };
+}
+
+// ---------- entrance fee ----------
+
+export interface FeeRow {
+  fee: number;
+  /** Share of would-be visitors who still come (economy.feeTolerance). */
+  come: number;
+  /** Money from 100 would-be visitors: entry plus what they spend inside. */
+  per100: number;
+}
+
+/** Entrance fee against what the rides are worth to guests (the park with one of each ride, rides free). */
+export function feeRows(o: EconomyOptions = DEFAULT_OPTIONS): { worth: number; rows: FeeRow[] } {
+  const rides = rideRows(o);
+  const worth = Math.round((rides.reduce((s, r) => s + r.fairAged, 0) / Math.max(1, rides.length)) * TUNING.VISIT_RIDES);
+  const rows: FeeRow[] = [];
+  for (let fee = 0; fee <= MAX_ENTRANCE_FEE; fee += 5) {
+    const come = feeTolerance(fee, worth);
+    const spend = spendPerVisit(o, true, fee);
+    rows.push({ fee, come, per100: Math.round(100 * come * spend.total) });
+  }
+  return { worth, rows };
+}
+
+// ---------- marketing ----------
+
+export interface CampaignRow {
+  kind: CampaignKind;
+  weekCost: number;
+  /** Extra visitors a week (rides paid, no entrance fee: entry vouchers draw 8 times fewer). */
+  visitors: number;
+  /** What a voucher costs the park per visitor. */
+  voucher: string;
+  /** Money a week those visitors bring, less the campaign (rides paid for, no entrance fee). */
+  net: number;
+}
+
+export function campaignRows(o: EconomyOptions = DEFAULT_OPTIONS): CampaignRow[] {
+  const spend = spendPerVisit(o, false, 0).total;
+  const avgTicket = rideRows(o).reduce((s, r) => s + r.fairAged, 0) / Math.max(1, rideRows(o).length);
+  const stall = shopRows(o).filter((s) => s.need === 'hunger' || s.need === 'thirst');
+  const avgSnack = stall.reduce((s, r) => s + r.price, 0) / Math.max(1, stall.length);
+  const week = DAY_SECONDS * DAYS_PER_WEEK;
+  const loss: Record<CampaignKind, [number, string]> = {
+    park: [0, '—'],
+    ride: [0, 'все идут на этот аттракцион'],
+    freeEntry: [0, `бесплатный вход (при плате < ${CHEAP_FREE_ENTRY} $ — в 8 раз слабее)`],
+    halfEntry: [0, `полцены за вход (при плате < ${CHEAP_HALF_ENTRY} $ — в 8 раз слабее)`],
+    freeRide: [avgTicket, `−${Math.round(avgTicket)} $ (бесплатная поездка)`],
+    freeFood: [avgSnack, `−${Math.round(avgSnack)} $ (бесплатная еда)`],
+  };
+  return CAMPAIGN_KINDS.map((kind) => {
+    // Rides are paid for here, so there is no entrance fee: entry vouchers are worth little and draw 8 times fewer
+    // (marketing `campaignRate`).
+    const weak = (kind === 'freeEntry' && 0 < CHEAP_FREE_ENTRY) || (kind === 'halfEntry' && 0 < CHEAP_HALF_ENTRY);
+    const visitors = (CAMPAIGN_RATE[kind] * week) / (weak ? 8 : 1);
+    return {
+      kind,
+      weekCost: CAMPAIGN_WEEK_COST[kind],
+      visitors: round(visitors, 1),
+      voucher: loss[kind][1],
+      net: Math.round(visitors * (spend - loss[kind][0]) - CAMPAIGN_WEEK_COST[kind]),
+    };
+  });
+}
+
+// ---------- loan, research, staff, prices ----------
+
+export function loanRows(): { loan: number; interest: number }[] {
+  const rows: { loan: number; interest: number }[] = [];
+  for (let loan = START_LOAN; loan <= MAX_LOAN; loan += loan < 10_000 ? LOAN_STEP * 5 : 10_000) rows.push({ loan, interest: Math.round(loan * INTEREST_RATE) });
+  return rows;
+}
+
+export const LOAN = { START_LOAN, LOAN_STEP, MAX_LOAN, INTEREST_RATE };
+
+export interface ResearchRow {
+  level: number;
+  costPerMonth: number;
+  pointsPerMonth: number;
+  /** Months to research everything, and what it costs. */
+  monthsAll: number;
+  costAll: number;
+}
+
+export function researchRows(): { levels: ResearchRow[]; items: { id: string; points: number; months: number[] }[] } {
+  const total = RESEARCH.reduce((s, x) => s + x.points, 0);
+  const levels: ResearchRow[] = [];
+  for (let lv = 1; lv < FUNDING_COST.length; lv++) {
+    const months = total / FUNDING_POINTS[lv];
+    levels.push({ level: lv, costPerMonth: FUNDING_COST[lv], pointsPerMonth: FUNDING_POINTS[lv], monthsAll: round(months, 1), costAll: Math.round(months * FUNDING_COST[lv]) });
+  }
+  let acc = 0;
+  const items = RESEARCH.map((x) => {
+    acc += x.points;
+    return { id: x.id, points: x.points, months: [1, 2, 3].map((lv) => round(acc / FUNDING_POINTS[lv], 1)) };
+  });
+  return { levels, items };
+}
+
+export function staffRows(o: EconomyOptions = DEFAULT_OPTIONS): { kind: string; wage: number; need: string }[] {
+  const mechanics = parkSummary(o).mechanics;
+  return STAFF_KINDS.map((kind) => ({
+    kind,
+    wage: STAFF_WAGE,
+    need: kind === 'mechanic' ? `~${mechanics} на все аттракционы по времени работы (без ходьбы)` : 'по формуле не считается (зависит от гостей и планировки)',
+  }));
+}
+
+export function priceRows(): { what: string; cost: number; upkeep: number; refund: number }[] {
+  const rows = [
+    ...PATH_COSTS.map((c, i) => ({ what: `path.${i}`, cost: c, upkeep: 0 })),
+    { what: 'queue', cost: QUEUE_COST, upkeep: 0 },
+    { what: 'bin', cost: BIN_COST, upkeep: 0 },
+    { what: 'bench', cost: BENCH_COST, upkeep: 0 },
+    { what: 'lamp', cost: LAMP_COST, upkeep: LAMP_UPKEEP },
+    ...BUILDINGS.filter((d) => d.category === 'decor' && !d.hidden).map((d) => ({ what: `b.${d.id}`, cost: d.cost, upkeep: d.upkeep })),
+  ];
+  return rows.map((r) => ({ ...r, refund: Math.floor(r.cost * REFUND_RATE) }));
+}
+
+/** Refurbishing a ride: what demolishing wouldn't give back (World `refurbishCost`). */
+export function refurbishCost(def: BuildingDef): number {
+  return def.cost - Math.floor(def.cost * REFUND_RATE);
 }
 
 export { STAFF_WAGE };

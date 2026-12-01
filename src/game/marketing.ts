@@ -40,7 +40,7 @@ export const CAMPAIGN_WEEK_COST: Record<CampaignKind, number> = { freeEntry: 15,
  * Extra visitors a second. RCT2 rolls each tick (40 a second) against 400, 300, 200, 200, 250, 200 out of 65 536 —
  * e.g. park advertising ≈ 0.15 visitors a second (+30 % for a park drawing ~0.5 a second).
  */
-const RATE: Record<CampaignKind, number> = {
+export const CAMPAIGN_RATE: Record<CampaignKind, number> = {
   freeEntry: (400 * 40) / 65536,
   freeRide: (300 * 40) / 65536,
   halfEntry: (200 * 40) / 65536,
@@ -52,13 +52,13 @@ const RATE: Record<CampaignKind, number> = {
  * A voucher worth little draws 8 times fewer visitors (RCT2: free entry with a fee under £4, half price under £6, a
  * free ride under £0.30 — about three times that here, where prices are about three times RCT's).
  */
-const CHEAP_FREE_ENTRY = 12;
-const CHEAP_HALF_ENTRY = 18;
-const CHEAP_RIDE = 1;
+export const CHEAP_FREE_ENTRY = 12;
+export const CHEAP_HALF_ENTRY = 18;
+export const CHEAP_RIDE = 1;
 
 /** Visitors a second this campaign brings now. */
 export function campaignRate(c: Campaign, fee: number, ride: Building | undefined, ridePrice: number): number {
-  const r = RATE[c.k];
+  const r = CAMPAIGN_RATE[c.k];
   if (c.k === 'freeEntry' && fee < CHEAP_FREE_ENTRY) return r / 8;
   if (c.k === 'halfEntry' && fee < CHEAP_HALF_ENTRY) return r / 8;
   if (c.k === 'freeRide' && (!ride || ridePrice < CHEAP_RIDE)) return r / 8;
