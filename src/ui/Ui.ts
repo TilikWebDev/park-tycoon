@@ -36,6 +36,8 @@ import { LEVEL_XP, mechanicSpeed, staffLevel, type Emote, type Guest, type Simul
 import type { Fullscreen } from '../platform/Platform';
 import { BUBBLE_MODES, needsQueue, STAFF_KINDS, ZONE_COLORS, type Building, type PathSurface, type StaffKind, type World } from '../game/World';
 import { language, t } from '../i18n';
+import { PIECES, type TrackBuilder } from '../input/TrackBuilder';
+import type { PieceKind } from '../game/track';
 import { INSPECT_INTERVALS, needsInspection } from '../game/maintenance';
 import { AWARD_GOOD, AWARD_ICON, AWARD_MONTHS } from '../game/awards';
 import { CAMPAIGN_KINDS, CAMPAIGN_WEEK_COST, campaignAllowed, campaignTarget, DAYS_PER_WEEK, MAX_WEEKS, type CampaignKind } from '../game/marketing';
@@ -50,6 +52,11 @@ import type { CameraRig } from '../render/CameraRig';
  * (lamp on a path), 'bulldoze' or a building id.
  */
 export type Tool = string;
+
+/** The coaster builder's tool (not a building id: the base "track" definition is one, and that would place it). */
+export const COASTER_TOOL = 'coasterBuild';
+/** Icons of the track pieces on the builder's panel. */
+const PIECE_ICON: Record<PieceKind, string> = { station: '🚉', straight: '⬆️', left: '↰', right: '↱', up: '⤴️', down: '⤵️', lift: '⛓️' };
 
 /** Path tools and the surface each lays (World `PathSurface`). */
 export const PATH_TOOLS: Record<string, PathSurface> = { path: 0, asphalt: 1, bricks: 2 };
@@ -559,8 +566,17 @@ export class Ui {
     if (moveAnchor) place(this.moveCtrl, moveAnchor);
   }
 
+  /** The coaster builder (InputController makes it); its panel shows while the tool is COASTER_TOOL. */
+  private builder: TrackBuilder | null = null;
+  set trackBuilder(b: TrackBuilder) {
+    this.builder = b;
+    b.onChange(() => this.tool === COASTER_TOOL && this.renderSelected());
+  }
+
   setTool(tool: Tool): void {
     if (tool !== this.tool) this.manualRot = false;
+    // Leaving the builder drops the track being built (nothing was paid for yet).
+    if (tool !== COASTER_TOOL) this.builder?.cancel();
     if (tool !== 'zone') this.zoneEditing = null;
     this.tool = tool;
     for (const [id, b] of this.toolButtons) b.classList.toggle('active', id === tool);
@@ -1903,7 +1919,10 @@ export class Ui {
     const groups = MENU[id].filter((sub) => BUILDINGS.some((d) => d.menu === id && d.sub === sub && this.listed(d)));
     for (const sub of groups) {
       if (groups.length > 1) this.menu.append(el('div', 'menu-sub', t(`sub.${sub}`)));
-      addRow(BUILDINGS.filter((d) => d.menu === id && d.sub === sub && this.listed(d)).map((d) => this.card(d)));
+      const cards = BUILDINGS.filter((d) => d.menu === id && d.sub === sub && this.listed(d)).map((d) => this.card(d));
+      // Coasters: the ready-made one and "build your own" (RCT: designs and the track builder side by side).
+      if (id === 'rides' && sub === 'coaster') cards.push(this.builderCard());
+      addRow(cards);
     }
     wrapBody(this.menu);
     this.refreshAffordability();
@@ -1925,8 +1944,100 @@ export class Ui {
   }
 
   /** Whether the build menu lists a building: all of them (not yet researched ones greyed, see `card`). */
+  /**
+   * The coaster builder's panel (RCT style, piece by piece): before the station — a hint to tap a tile; then the
+   * station's length and heading (while it is all there is), the pieces (greyed where they can't go), take the last
+   * one back, the gates' side, the price so far and — once the track is back in the station — the test run's ratings
+   * and "open".
+   */
+  private renderBuilder(): void {
+    const b = this.builder;
+    const st = b?.status() ?? null;
+    this.selected.hidden = false;
+    this.selected.innerHTML = '';
+    this.selected.classList.add('builder');
+    const text = el('div', 'builder-text');
+    const info = el('div', 'selected-info');
+    info.append(el('b', '', `🛠️ ${t('b.track')}`));
+    if (st) info.append(el('span', 'cost', ` ${this.price(st.cost)}`));
+    text.append(info);
+    let hint = t('track.hint.station');
+    if (st?.closed) {
+      hint = st.ratings
+        ? t('track.ratings').replace('{e}', st.ratings.excitement.toFixed(1)).replace('{i}', st.ratings.intensity.toFixed(1)).replace('{n}', st.ratings.nausea.toFixed(1))
+        : t('track.stalls');
+    } else if (st) hint = t(st.onlyStation ? 'track.hint.first' : 'track.hint.build');
+    text.append(el('div', 'selected-hint', hint));
+    const cancel = el('button', 'selected-cancel', '✕');
+    cancel.title = t('cancel');
+    cancel.addEventListener('click', () => this.setTool('pan'));
+    if (!b || !st) {
+      this.selected.append(text, cancel);
+      return;
+    }
+    const pieces = el('div', 'track-pieces');
+    // The station: shorter / longer (the train has one car fewer than the station has pieces), turned — only while it
+    // is all there is; the buttons stay in place after that (greyed), so the pieces never move under the finger.
+    const minus = el('button', 'track-btn', '−');
+    minus.addEventListener('click', () => b.resizeStation(-1));
+    const len = el('span', 'track-len', t('track.station').replace('{n}', String(st.stationLength)));
+    const plus = el('button', 'track-btn', '+');
+    plus.addEventListener('click', () => b.resizeStation(1));
+    const turn = el('button', 'track-btn', '⟳');
+    turn.title = t('turn.building');
+    turn.addEventListener('click', () => b.rotate());
+    for (const x of [minus, plus, turn]) x.disabled = !st.onlyStation;
+    pieces.append(minus, len, plus, turn);
+    for (const k of PIECES) {
+      const btn = el('button', 'track-btn piece');
+      btn.append(el('span', 'icon', PIECE_ICON[k]), el('span', 'label', t(`track.piece.${k}`)));
+      btn.disabled = !!st.blocked[k];
+      btn.title = st.blocked[k] ? t(`track.err.${st.blocked[k]}`) : t(`track.piece.${k}`);
+      btn.addEventListener('click', () => {
+        const err = b.add(k);
+        if (err) this.toast(t(`track.err.${err}`));
+      });
+      pieces.append(btn);
+    }
+    const undo = el('button', 'track-btn', '⌫');
+    undo.title = t('track.undo');
+    undo.addEventListener('click', () => b.undo());
+    const side = el('button', 'track-btn', '⇄');
+    side.title = t('track.side');
+    side.addEventListener('click', () => b.flipSide());
+    pieces.append(undo, side);
+    const open = el('button', 'selected-cancel selected-done', `✓ ${t('track.open')}`);
+    open.disabled = !st.closed || !st.ratings;
+    open.addEventListener('click', () => {
+      const err = b.open();
+      if (err) return this.toast(t(`err.${err}`));
+      this.toast(`🎢 ${t('track.opened')}`);
+      this.setTool('pan');
+    });
+    this.selected.append(text, pieces, open, cancel);
+  }
+
   private listed(d: BuildingDef): boolean {
     return !d.hidden;
+  }
+
+  /** The "own coaster" card: opens the builder (once coasters are researched). */
+  private builderCard(): HTMLButtonElement {
+    const c = el('button', 'card');
+    c.classList.toggle('active', this.tool === COASTER_TOOL);
+    const locked = !isUnlocked(this.world.research, 'coaster');
+    c.classList.toggle('locked', locked);
+    c.append(el('span', 'icon', '🛠️'), el('span', 'name', t('b.track')));
+    const meta = el('span', 'meta');
+    meta.append(el('span', 'size', t(locked ? 'fin.research.locked' : 'track.card')));
+    c.append(meta);
+    c.addEventListener('click', () => {
+      if (locked) return this.toggleResearch();
+      this.setTool(COASTER_TOOL);
+      this.toggleMenu(null);
+    });
+    this.cards.set(COASTER_TOOL, c);
+    return c;
   }
 
   private card(d: BuildingDef): HTMLButtonElement {
@@ -1974,6 +2085,8 @@ export class Ui {
   /** Chip above the bar with the building being placed and a cancel button. */
   private renderSelected(): void {
     this.selectedCost = null;
+    if (this.tool === COASTER_TOOL) return this.renderBuilder();
+    this.selected.classList.remove('builder');
     const d = BUILDING_BY_ID.get(this.tool);
     const item = PATH_ITEMS.find((p) => p.id === this.tool);
     const zone = this.tool === 'zone' ? this.editingZone() : undefined;

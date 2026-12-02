@@ -3,23 +3,13 @@ import * as THREE from 'three';
 import { footprint } from '../game/buildings';
 import { GRID_SIZE } from '../game/config';
 import {
-  ARRIVE_TOTAL,
-  ARRIVE_WALK,
   BOOTH_X,
   BOOTH_Z,
   BOOTH_SIDE,
   boothSide,
-  DEPART_TIME,
-  GATE_Z,
   LANE_X,
-  PAY_TIME,
-  PAY_X,
-  arrivalPath,
-  departurePath,
-  pathLength,
-  type Point3,
 } from '../game/gate';
-import { BENCH_OFFSET, BENCH_SEAT_Y, ENTERTAIN_RADIUS, LOOSE_BALLOON_LIFE, walkInTime, type Guest, type GuestState, type Simulation, type Worker } from '../game/Simulation';
+import { BENCH_OFFSET, BENCH_SEAT_Y, ENTERTAIN_RADIUS, LOOSE_BALLOON_LIFE, type Guest, type Simulation, type Worker } from '../game/Simulation';
 import { turnOffset, type Building, type PathItem, type World } from '../game/World';
 import { toonMaterial, walkU, type Model } from './models';
 
@@ -29,12 +19,6 @@ const HIP = 0.25;
 const SHOULDER = 0.43;
 const NECK = 0.47;
 const PATH_TOP = 0.05;
-/** A fall when the ground is taken away: how long (s) and how high the little hop at its start is. */
-const FALL_TIME = 0.5;
-const FALL_HOP = 0.16;
-/** A last drawn spot older than this (s) is stale (they were hidden since); unseen riders fall from this high. */
-const FALL_FRESH = 0.5;
-const FALL_UNSEEN = 0.5;
 /** A person's forward axis (local): the walking lean turns around it. */
 const FORWARD = new THREE.Vector3(0, 0, 1);
 /** Children: smaller body, relatively bigger head. */
@@ -54,17 +38,6 @@ const PERSON_SCALE = 0.85;
 const SLIM = 0.68;
 /** Where on its cell each path item stands (unturned), as ParkView draws them: a vandal faces it. */
 const ITEM_SPOT: Record<PathItem, [number, number]> = { bin: [0.34, -0.34], lamp: [0.38, 0.38], bench: [BENCH_OFFSET, 0] };
-/** Walking back out of a line: the side of it they pass the others on, and how far (cells) they ease in and out. */
-const OUT_SIDE = 0.26;
-const OUT_BLEND = 0.6;
-/**
- * On the paths a change of state (walking → in line, in line → walking back out, …) can move the drawn guest by a
- * fraction of a cell at once; instead the old spot fades into the new one over EASE_TIME seconds. Bigger moves
- * (EASE_MAX cells and more) are real jumps and are not eased.
- */
-const EASED_STATES = new Set<GuestState>(['idle', 'walking', 'queuing', 'unqueuing', 'leaving', 'dancing']);
-const EASE_TIME = 0.25;
-const EASE_MAX = 1.2;
 /** Head size of people (hair and caps with it) relative to the body: a little smaller than the old chibi heads. */
 const HEAD_SCALE = 0.55;
 
@@ -279,13 +252,7 @@ export class Crowd {
   private readonly q = new THREE.Quaternion();
   private readonly fwd = new THREE.Vector3();
   private readonly pos = { x: 0, y: 0 };
-  /** Scratch: a walker's drawn position and heading (Simulation.walkPose). */
-  private readonly walk = { x: 0, y: 0, dx: 0, dy: 0 };
   private readonly qRoll = new THREE.Quaternion();
-  /** Where each guest was last drawn (a falling guest starts from there), who is falling, and who already fell. */
-  private readonly lastAt = new Map<number, [number, number, number, number]>();
-  private readonly falls = new Map<number, { x: number; y: number; z: number; t0: number }>();
-  private readonly fell = new Set<number>();
   private readonly pose: Pose = { x: 0, y: 0, z: 0, yaw: 0, limbs: { legL: 0, legR: 0, armL: 0, armR: 0 }, bob: 0, sway: 0, visible: true };
   private readonly route = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
   /** Ride operators and vendors: the park uniform — white shirt, red vest with a yellow band, red cap. */
@@ -458,94 +425,11 @@ export class Crowd {
     return p.yaw;
   }
 
-  /** Per guest on the paths: last state and drawn spot, and the offset still fading out after a change of state. */
-  private readonly ease = new Map<number, { state: GuestState; x: number; z: number; time: number; ox: number; oz: number; t0: number }>();
 
   /** The guest's pose, with the jump of a state change on the paths eased out (see EASED_STATES). */
   /** The guest's pose as drawn: eased between states, and falling for a moment when the ground was taken away. */
   private guestPose(g: Guest, time: number): Pose {
-    return this.falling(g, this.easedPose(g, time), time);
-  }
-
-  /**
-   * Lost the ground (a path tile or a ride lifted from under them — `Guest.strand`): from exactly where they were
-   * drawn (a seat up on the ride, mid-step), a short fall with a little hop and the arms thrown up, onto the grass
-   * right below; the simulation lands them there (`landAt`) and they walk on to a path. No physics: a fixed arc.
-   */
-  private falling(g: Guest, p: Pose, time: number): Pose {
-    let f = this.falls.get(g.id);
-    if (g.strand && !f && !this.fell.has(g.id)) {
-      this.fell.add(g.id);
-      // Drawn a moment ago: from there. Not drawn while riding (inside a closed car): from above where they land.
-      const at = this.lastAt.get(g.id);
-      if (at && time - at[3] < FALL_FRESH) {
-        f = { x: at[0], y: at[1], z: at[2], t0: time };
-        this.sim.landAt(g, at[0], at[2]);
-      } else f = { x: p.x, y: p.y + FALL_UNSEEN, z: p.z, t0: time };
-      this.falls.set(g.id, f);
-    } else if (!g.strand && !f) this.fell.delete(g.id);
-    if (f) {
-      const k = (time - f.t0) / FALL_TIME;
-      if (k >= 1 || k < 0) this.falls.delete(g.id);
-      else {
-        const ground = p.y;
-        p.x = f.x + (p.x - f.x) * k;
-        p.z = f.z + (p.z - f.z) * k;
-        p.y = ground + Math.max(0, f.y - ground) * (1 - k * k) + FALL_HOP * 4 * k * (1 - k);
-        p.bob = 0;
-        p.visible = true;
-        this.setLimbs(p, 0.35, -0.35, -2.5, -2.5);
-      }
-    }
-    if (p.visible) {
-      if (this.lastAt.size > this.sim.guests.length + 200) this.lastAt.clear();
-      const at = this.lastAt.get(g.id);
-      if (at) {
-        at[0] = p.x;
-        at[1] = p.y;
-        at[2] = p.z;
-        at[3] = time;
-      } else this.lastAt.set(g.id, [p.x, p.y, p.z, time]);
-    }
-    return p;
-  }
-
-  private easedPose(g: Guest, time: number): Pose {
-    const p = this.rawPose(g, time);
-    let e = this.ease.get(g.id);
-    if (!p.visible || !EASED_STATES.has(g.state)) {
-      if (e) this.ease.delete(g.id);
-      return p;
-    }
-    if (!e) {
-      // Forget guests long gone now and then (they are dropped from the simulation without a last pose).
-      if (this.ease.size > this.sim.guests.length + 100) this.ease.clear();
-      this.ease.set(g.id, (e = { state: g.state, x: p.x, z: p.z, time, ox: 0, oz: 0, t0: time }));
-      return p;
-    }
-    // The pose may be asked several times a frame (drawing, the follow camera): the state is tracked once per time.
-    if (time !== e.time) {
-      if (e.state !== g.state) {
-        const k = Math.exp(-(e.time - e.t0) / EASE_TIME);
-        const dx = e.x + e.ox * k - p.x;
-        const dz = e.z + e.oz * k - p.z;
-        const far = Math.hypot(dx, dz) >= EASE_MAX;
-        e.ox = far ? 0 : dx;
-        e.oz = far ? 0 : dz;
-        e.t0 = time;
-      }
-      e.state = g.state;
-      e.x = p.x;
-      e.z = p.z;
-      e.time = time;
-    }
-    if (e.ox || e.oz) {
-      const k = Math.exp(-(time - e.t0) / EASE_TIME);
-      p.x += e.ox * k;
-      p.z += e.oz * k;
-      if (k < 0.01) e.ox = e.oz = 0;
-    }
-    return p;
+    return this.rawPose(g, time);
   }
 
   private rawPose(g: Guest, time: number): Pose {
@@ -554,65 +438,40 @@ export class Crowd {
     p.bob = 0;
     p.sway = Math.sin(time * 1.7 + g.id) * 0.12;
     this.setLimbs(p, 0, 0, 0, g.balloon ? -0.5 : 0);
-    if (g.state === 'arriving' || g.state === 'departing') {
-      this.outside(g, p, time);
+    const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
+    const model = b ? this.models.get(b.id) : undefined;
+    // Carried by a ride (walking in, on it, walking out): the ride's model has the seat and the walkway — it tells the
+    // simulation where the body is, like a car carries an RCT rider.
+    if (b && model && !g.airborne && (g.state === 'entering' || g.state === 'inside' || g.state === 'exiting')) {
+      this.inBuilding(g, b, model, p, time);
+      this.sim.attach(g, p.x, p.y - PATH_TOP, p.z, p.yaw);
+      return p;
+    }
+    // Everyone else: where the simulation's body is (bodies.ts).
+    p.x = g.px ?? (g.cell % GRID_SIZE) + 0.5;
+    p.z = g.pz ?? Math.floor(g.cell / GRID_SIZE) + 0.5;
+    p.y = PATH_TOP + (g.py ?? 0);
+    p.yaw = g.yaw ?? 0;
+    this.yaws.set(g.id, p.yaw);
+    if (g.airborne) {
+      // Falling: arms thrown up, legs apart.
+      p.sway = 0;
+      this.setLimbs(p, 0.35, -0.35, -2.5, -2.5);
       return p;
     }
     if (g.state === 'sitting') {
-      // On the bench (at the side of the cell its turn puts it), one of two seats, facing the middle of the path.
-      const scale = bodyScale(g.kid, g.teen);
-      const turn = this.world.itemTurn('bench', g.bench);
-      const [ox, oz] = turnOffset(BENCH_OFFSET + 0.02, g.seat ? 0.13 : -0.13, turn);
-      const [fx, fz] = turnOffset(1, 0, turn);
-      p.x = (g.bench % GRID_SIZE) + 0.5 + ox;
-      p.z = Math.floor(g.bench / GRID_SIZE) + 0.5 + oz;
-      p.y = BENCH_SEAT_Y - HIP * scale;
-      p.yaw = Math.atan2(fx, fz);
+      p.y = BENCH_SEAT_Y - HIP * bodyScale(g.kid, g.teen);
       p.sway = 0;
       this.setLimbs(p, -Math.PI / 2, -Math.PI / 2, -0.3, -0.3);
       return p;
     }
-    const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
-    const model = b ? this.models.get(b.id) : undefined;
-
-    if (b && model && (g.state === 'entering' || g.state === 'inside' || g.state === 'exiting')) {
-      this.inBuilding(g, b, model, p, time);
+    if (this.sim.paying(g)) {
+      // At the booth window, handing over the money.
+      this.setLimbs(p, 0, 0, g.balloon ? -0.5 : 0, -1.3 + Math.sin(time * 6 + g.id) * 0.2);
       return p;
     }
-    if (b && g.state === 'queuing') {
-      this.inQueue(g, b, p, time);
-      this.clapAtShow(g, p, time);
-      return p;
-    }
-    // Gave up at the line: walks back out along it, past the people still waiting.
-    if (b && g.state === 'unqueuing') {
-      this.inQueue(g, b, p, time, true);
-      return p;
-    }
-    if (this.outFrom.size) this.outFrom.delete(g.id);
-
-    // Walking: along a curve through the corners (Simulation.walkPose), facing where the curve goes. Between two
-    // steps (arrived at a tile, the next one not taken yet — one simulation tick) the walker stays on the curve
-    // towards the tile they are about to take: drawing them at the tile centre made them jump to the inside of a
-    // corner and back for a frame (and drop their arms and legs), it looked like a blink.
-    const after = g.next === g.cell ? this.upcoming(g) : -1;
-    if (g.next !== g.cell) {
-      this.sim.guestWalkPose(g, this.walk);
-      p.x = this.walk.x;
-      p.z = this.walk.y;
-      this.yaws.set(g.id, Math.atan2(this.walk.dx, this.walk.dy));
-    } else if (after >= 0) {
-      this.sim.walkPose(g.prevCell, g.cell, after, -1, 0, this.walk);
-      p.x = this.walk.x + g.offX;
-      p.z = this.walk.y + g.offY;
-    } else {
-      this.sim.position(g, this.pos);
-      p.x = this.pos.x;
-      p.z = this.pos.y;
-    }
-    p.y = PATH_TOP;
-    if (g.next !== g.cell || after >= 0) this.walking(p, g, time);
-    p.yaw = this.yaws.get(g.id) ?? 0;
+    if (g.moving) this.walking(p, g, time);
+    if (g.state === 'queuing') this.clapAtShow(g, p, time);
     if (g.state === 'dancing') this.dancing(g, p, time);
     if (g.state === 'vandalizing') this.vandalizing(g, p, time);
     if (g.state === 'listening') this.listening(g, p, time);
@@ -693,81 +552,6 @@ export class Crowd {
     }
   }
 
-  private readonly queuePts: THREE.Vector3[] = [];
-  private readonly lastQ = new Map<number, number>();
-  /** Guests walking back out of a line: where along it they started, their side offset there, the easing length. */
-  private readonly outFrom = new Map<number, { q: number; side: number; blend: number }>();
-
-  private cellCenter(i: number, out: THREE.Vector3): THREE.Vector3 {
-    return out.set((i % GRID_SIZE) + 0.5, PATH_TOP, Math.floor(i / GRID_SIZE) + 0.5);
-  }
-
-  /**
-   * Standing in line: the line runs from the entrance cell along the queue tiles to the cell the guest joined from;
-   * `qDist` is how far along it the guest is. Guests face the entrance and step forward as the line moves.
-   */
-  private inQueue(g: Guest, b: Building, p: Pose, time: number, out = false): void {
-    const chain = this.world.queueChain(b);
-    const pts = this.queuePts;
-    while (pts.length < chain.length + 2) pts.push(new THREE.Vector3());
-    let n = 0;
-    for (const c of chain) this.cellCenter(c, pts[n++]);
-    if (!chain.length || chain[chain.length - 1] !== g.cell) this.cellCenter(g.cell, pts[n++]);
-    if (n === 1) {
-      // A bare entrance: the line grows straight out from the building.
-      const f = footprint(b.def, b.rot);
-      const dx = pts[0].x - (b.x + f.w / 2);
-      const dz = pts[0].z - (b.y + f.h / 2);
-      const horizontal = Math.abs(dx) > Math.abs(dz);
-      pts[n++].set(pts[0].x + (horizontal ? Math.sign(dx) : 0), PATH_TOP, pts[0].z + (horizontal ? 0 : Math.sign(dz)));
-    }
-    // Point at distance qDist along the line (past its end: keep going in the last direction).
-    let d = g.qDist;
-    let i = 0;
-    for (; i < n - 2; i++) {
-      const seg = pts[i].distanceTo(pts[i + 1]);
-      if (d <= seg) break;
-      d -= seg;
-    }
-    const a = pts[i];
-    const c = pts[i + 1];
-    const seg = a.distanceTo(c) || 1;
-    const t = d / seg;
-    const ux = (c.x - a.x) / seg;
-    const uz = (c.z - a.z) / seg;
-    // Waiting: a little to the side of the line by the guest's own offset. Walking back out: on one side of it,
-    // past the others, facing away from the entrance — sliding over from where they stood, not jumping.
-    let side = g.offX * 0.35;
-    let len = 0;
-    let from: { q: number; side: number; blend: number } | undefined;
-    if (out) {
-      for (let j = 0; j < n - 1; j++) len += pts[j].distanceTo(pts[j + 1]);
-      from = this.outFrom.get(g.id);
-      // Who stepped out near the end of the line has less room to ease over: the whole way left.
-      if (!from) this.outFrom.set(g.id, (from = { q: g.qDist, side, blend: Math.max(0.05, Math.min(OUT_BLEND, (len - g.qDist) / 2)) }));
-      const k = Math.min(1, Math.max(0, (g.qDist - from.q) / from.blend));
-      side = from.side + (OUT_SIDE - from.side) * k;
-    }
-    p.x = a.x + (c.x - a.x) * t - uz * side;
-    p.y = PATH_TOP;
-    p.z = a.z + (c.z - a.z) * t + ux * side;
-    if (from) {
-      // Near the end of the line: ease into the spot the guest takes on the path once free (cell + own offset).
-      const left = len - g.qDist;
-      if (left < from.blend) {
-        const f = 1 - Math.max(0, left) / from.blend;
-        const end = pts[n - 1];
-        p.x += (end.x + g.offX - p.x) * f;
-        p.z += (end.z + g.offY - p.z) * f;
-      }
-    }
-    p.yaw = out ? Math.atan2(ux, uz) : Math.atan2(-ux, -uz); // towards the entrance (or away from it)
-    this.yaws.set(g.id, p.yaw);
-    const moving = Math.abs((this.lastQ.get(g.id) ?? g.qDist) - g.qDist) > 1e-4;
-    this.lastQ.set(g.id, g.qDist);
-    if (moving) this.walking(p, g, time);
-  }
-
   /** Entering / inside / exiting along the route: path cell → gate → walkway end → seat (or counter). */
   private inBuilding(g: Guest, b: Building, model: Model, p: Pose, time: number): void {
     // In through the entrance; rides with an exit let riders out through the exit gate onto the exit cell.
@@ -789,6 +573,12 @@ export class Crowd {
       walkEnd.y = PATH_TOP;
       const a = model.seats[g.slot % model.seats.length];
       const seat = a.getWorldPosition(this.route[3]);
+      // Out of a wheel's cabin: from where it was when they stepped out (the wheel turns on without them).
+      if (b.def.stepLoad && g.state === 'exiting' && b.slots[g.slot] !== g.id) {
+        const at = this.stepOut.get(g.id);
+        if (at) seat.copy(at);
+        else this.stepOut.set(g.id, seat.clone());
+      } else if (this.stepOut.size) this.stepOut.delete(g.id);
       seat.y -= HIP * bodyScale(g.kid, g.teen);
       a.getWorldQuaternion(this.q);
       this.fwd.set(0, 0, 1).applyQuaternion(this.q);
@@ -860,11 +650,13 @@ export class Crowd {
       return;
     }
 
-    // 0 = on the path cell, 1 = at the end of the route.
-    const walkTime = walkInTime(b.def);
-    const k = g.state === 'entering' ? 1 - Math.max(0, g.timer) / walkTime : Math.max(0, g.timer) / walkTime;
+    // 0 = on the path cell, 1 = at the end of the route. The way is walked at the guest's own pace: the simulation
+    // is told how long it is (`walkWay`).
     let total = 0;
     for (let i = 1; i < route.length; i++) total += route[i].distanceTo(route[i - 1]);
+    this.sim.walkWay(g, b, total);
+    const walkTime = this.sim.walkTimeOf(g, b);
+    const k = g.state === 'entering' ? 1 - Math.max(0, g.timer) / walkTime : Math.max(0, g.timer) / walkTime;
     let d = k * total;
     let i = 1;
     for (; i < route.length - 1; i++) {
@@ -895,6 +687,8 @@ export class Crowd {
   private readonly walkPts: THREE.Vector3[] = [];
   private readonly rimPts: THREE.Vector3[] = [];
   private readonly rimC = new THREE.Vector3();
+  /** Riders getting out of a Ferris wheel: where their cabin was when they stepped out. */
+  private readonly stepOut = new Map<number, THREE.Vector3>();
   private readonly near = new THREE.Vector3();
   private readonly rimE = new THREE.Vector3();
 
@@ -962,50 +756,6 @@ export class Crowd {
    * the gate. Departing: through the gate, down the stairs into the tunnel. Up the stairs on the right half, down on
    * the left, so the two streams don't walk through each other.
    */
-  private outside(g: Guest, p: Pose, time: number): void {
-    const side = boothSide(g.id);
-    const lane = 0.12 + Math.abs(g.offX) * 0.6;
-    if (g.state === 'departing') return this.alongPath(p, g, departurePath(-lane), g.timer / DEPART_TIME, time);
-    if (g.timer < ARRIVE_WALK) return this.alongPath(p, g, arrivalPath(lane), g.timer / ARRIVE_WALK, time);
-    const booth = this.route[1].set(LANE_X + side * PAY_X, PATH_TOP, BOOTH_Z);
-    if (g.timer < ARRIVE_WALK + PAY_TIME) {
-      // At the window: facing the booth, handing over the money.
-      p.x = booth.x;
-      p.y = PATH_TOP;
-      p.z = booth.z;
-      p.yaw = side > 0 ? Math.PI / 2 : -Math.PI / 2;
-      this.setLimbs(p, 0, 0, g.balloon ? -0.5 : 0, -1.3 + Math.sin(time * 6 + g.id) * 0.2);
-      return;
-    }
-    const inside = this.route[2].set(LANE_X + g.offX * 0.5, PATH_TOP, GATE_Z - 0.5);
-    const t = Math.min(1, Math.max(0, (g.timer - ARRIVE_WALK - PAY_TIME) / (ARRIVE_TOTAL - ARRIVE_WALK - PAY_TIME)));
-    p.x = booth.x + (inside.x - booth.x) * t;
-    p.y = PATH_TOP;
-    p.z = booth.z + (inside.z - booth.z) * t;
-    p.yaw = Math.atan2(inside.x - booth.x, inside.z - booth.z);
-    this.walking(p, g, time);
-  }
-
-  /** Walks the guest along a polyline (points in world units, y = height above the path level), t = 0..1. */
-  private alongPath(p: Pose, g: Guest, pts: Point3[], t: number, time: number): void {
-    let d = Math.min(1, Math.max(0, t)) * pathLength(pts);
-    let i = 1;
-    for (; i < pts.length - 1; i++) {
-      const seg = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y, pts[i].z - pts[i - 1].z);
-      if (d <= seg) break;
-      d -= seg;
-    }
-    const a = pts[i - 1];
-    const b = pts[i];
-    const seg = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z) || 1;
-    const k = Math.min(1, d / seg);
-    p.x = a.x + (b.x - a.x) * k;
-    p.y = PATH_TOP + a.y + (b.y - a.y) * k;
-    p.z = a.z + (b.z - a.z) * k;
-    p.yaw = Math.atan2(b.x - a.x, b.z - a.z);
-    this.walking(p, g, time);
-  }
-
   /** Janitors: green work clothes, lime safety vest, green cap. Mechanics: navy overalls, orange vest, yellow hard hat. */
   private readonly janitor: Look = {
     ...PARK_UNIFORM, shirt: 0x2e8b57, pants: 0x1f3a2a, skin: SKINS[1], cap: 0x2e8b57, vest: 0xb5e61d, stripe: 0xe8eef2, tool: 'broom',
@@ -1019,40 +769,25 @@ export class Crowd {
   };
   private readonly wPos = { x: 0, y: 0 };
 
-  /**
-   * The tile a walker standing between two steps is about to step onto (their route's next tile, or the one they
-   * already picked to wander to), or -1 if they are really stopping there.
-   */
-  private upcoming(g: Guest): number {
-    if (g.state !== 'walking' && g.state !== 'leaving') return -1;
-    const n = g.route.length ? g.route[g.route.length - 1] : (g.ahead ?? -1);
-    return n >= 0 && n !== g.cell ? n : -1;
-  }
-
   /** Worker walking the paths; a janitor sweeping, a mechanic hammering away at a ride, a mascot dancing. */
   private workerPose(w: Worker, time: number): Pose {
     const p = this.pose;
+    // The simulation's body (bodies.ts), like a guest's.
     this.sim.workerPosition(w, this.wPos);
     p.x = this.wPos.x;
-    p.y = PATH_TOP;
+    p.y = PATH_TOP + (w.py ?? 0);
     p.z = this.wPos.y;
-    // Walking: round the corners like the guests do (between two steps: on the curve towards the next tile).
-    const wAfter = w.next === w.cell && w.route.length ? w.route[w.route.length - 1] : -1;
-    if (w.next !== w.cell) {
-      this.sim.workerWalkPose(w, this.walk);
-      p.x = this.walk.x;
-      p.z = this.walk.y;
-    } else if (wAfter >= 0 && wAfter !== w.cell) {
-      this.sim.walkPose(w.prevCell, w.cell, wAfter, -1, 0, this.walk);
-      p.x = this.walk.x + w.offX;
-      p.z = this.walk.y + w.offY;
-    }
     p.visible = true;
     p.bob = 0;
     p.sway = 0;
     this.setLimbs(p, 0, 0, 0, -0.35);
-    if (w.next !== w.cell) {
-      this.yaws.set(-w.id, Math.atan2(this.walk.dx, this.walk.dy));
+    if (w.airborne) {
+      p.yaw = w.yaw ?? 0;
+      this.setLimbs(p, 0.35, -0.35, -2.5, -2.5);
+      return p;
+    }
+    if (w.moving) {
+      this.yaws.set(-w.id, w.yaw ?? 0);
       const s = Math.sin(time * 11 * w.speed + w.id) * 0.6;
       this.setLimbs(p, s, -s, -s * 0.8, -0.35);
       p.bob = Math.abs(Math.sin(time * 11 * w.speed + w.id)) * 0.02;
@@ -1124,7 +859,7 @@ export class Crowd {
     p.bob = 0;
     p.sway = 0;
     const serving = this.sim.guests.some(
-      (g) => g.state === 'arriving' && boothSide(g.id) === side && g.timer >= ARRIVE_WALK && g.timer < ARRIVE_WALK + PAY_TIME,
+      (g) => boothSide(g.id) === side && this.sim.paying(g),
     );
     if (serving) {
       const s = Math.sin(time * 6 + side);

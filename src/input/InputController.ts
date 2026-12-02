@@ -4,7 +4,8 @@ import { BENCH_COST, BIN_COST, LAMP_COST, PATH_COSTS, QUEUE_COST, REFUND_RATE } 
 import { BUILDING, EMPTY, PATH, QUEUE, type Building, type PathItem, type World } from '../game/World';
 import { t } from '../i18n';
 import type { Ghost, ParkView } from '../render/ParkView';
-import { PATH_TOOLS, type Ui } from '../ui/Ui';
+import { COASTER_TOOL, PATH_TOOLS, type Ui } from '../ui/Ui';
+import { TrackBuilder } from './TrackBuilder';
 
 /** A second press on the same building within this long (ms) demolishes it (the first one asks). */
 const DEMOLISH_CONFIRM_MS = 3000;
@@ -90,11 +91,16 @@ export class InputController {
   /** Screen offset from the lifted tile / item's cell center to where the finger holds it. */
   private cellGrab = { x: 0, y: 0 };
 
+  /** The coaster builder (its panel is in Ui). */
+  readonly builder: TrackBuilder;
+
   constructor(
     private readonly view: ParkView,
     private readonly world: World,
     private readonly ui: Ui,
   ) {
+    this.builder = new TrackBuilder(world, view);
+    ui.trackBuilder = this.builder;
     const el = view.canvas;
     el.style.touchAction = 'none';
     el.addEventListener('pointerdown', this.onDown);
@@ -627,6 +633,11 @@ export class InputController {
       const zone = this.ui.zoneAt(this.world.idx(cell.x, cell.y));
       if (zone !== null) return this.ui.editZone(zone);
     }
+    // The coaster builder: a tap puts the station down (then the pieces come from the panel).
+    if (this.ui.tool === COASTER_TOOL) {
+      if (!this.builder.design && this.world.inBounds(cell.x, cell.y) && !this.builder.start(cell.x, cell.y)) this.ui.toast(t('track.noRoom'));
+      return;
+    }
     const def = BUILDING_BY_ID.get(this.ui.tool);
     // A quick tap on a bin / lamp / bench does nothing: like buildings, they are selected by holding (the ring).
     const item = this.downItem;
@@ -689,6 +700,12 @@ export class InputController {
     // Off the map the building being bought stays where it was last drawn.
     if (BUILDING_BY_ID.has(tool) && (!cell || !this.world.inBounds(cell.x, cell.y))) return;
     if (!cell || tool === 'pan' || !this.world.inBounds(cell.x, cell.y)) return this.view.setGhost(null);
+    if (tool === COASTER_TOOL) {
+      // Before the station: where it would go; then the track itself shows (ParkView.setTrackPreview).
+      if (this.builder.design) return this.view.setGhost(null);
+      const ok = this.world.cells[this.world.idx(cell.x, cell.y)] === EMPTY;
+      return this.view.setGhost({ ...cell, w: 1, h: 1, state: ok ? 'ok' : 'bad' });
+    }
     if (tool === 'bin' || tool === 'seat' || tool === 'light') {
       const i = this.world.idx(cell.x, cell.y);
       const taken = tool === 'bin' ? this.world.bins : tool === 'seat' ? this.world.benches : this.world.lamps;

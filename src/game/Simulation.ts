@@ -4,7 +4,8 @@ import { awardVisitors, monthlyAwards, type AwardKind, type ParkStats } from './
 import { campaignRate, campaignVoucher, type Voucher } from './marketing';
 import { fairPrice, rideRatings } from './ratings';
 import { GRID_SIZE } from './config';
-import { ARRIVE_TOTAL, ARRIVE_WALK, BOOTH_X, BOOTH_Z, boothSide, DEPART_TIME, LANE_X } from './gate';
+import { arrivalPath, BOOTH_X, BOOTH_Z, boothSide, departurePath, GATE_Z, LANE_X, pathLength, PAY_TIME, PAY_X } from './gate';
+import { along, EASE_KEEP, EASE_MAX, EASE_STEP, GRAVITY, IN_AIR, type Body } from './bodies';
 import { INSPECT_TIME, needsInspection, NEW_RELIABILITY, planStop, REPAIR_TIME, service, wearAndBreak } from './maintenance';
 import { computeParkValue, type ParkValueParts } from './parkValue';
 import { computeParkRating, visitChance, type ParkRatingParts } from './parkRating';
@@ -12,7 +13,7 @@ import { DARK, darkness } from './daynight';
 import { findPath, strandRoute } from './pathfinding';
 import { RAIN_VISITORS } from './weather';
 import { SEASON_THIRST, SEASON_VISITORS } from './seasons';
-import { BUILDING, PATH, PATH_ITEMS, QUEUE, RATING_HISTORY, STAFF_KINDS, type Building, type PathItem, type StaffKind, type World } from './World';
+import { BUILDING, EMPTY, PATH, PATH_ITEMS, QUEUE, RATING_HISTORY, STAFF_KINDS, turnOffset, type Building, type PathItem, type StaffKind, type World } from './World';
 
 /**
  * arriving (road → ticket booth → gate) → idle → walking → queuing → entering → inside → exiting → idle;
@@ -43,10 +44,12 @@ export type GuestState =
 /** Lost the ground on a ride that still stands there (moved by a cell): how far (cells) to look for free ground. */
 const LAND_SEARCH = 6;
 
-export interface Guest {
+export interface Guest extends Body {
   id: number;
   /** Off the paths (the ground was lifted from under them): walking over the grass to a path (`strandStep`). */
   strand?: boolean;
+  /** Walking back out of a line: where along it they started, their side offset there, the easing length. */
+  qOut?: { q: number; side: number; blend: number } | null;
   /** Cell the guest stands on or is leaving. */
   cell: number;
   /** Cell the guest walks to; equals `cell` while standing. */
@@ -133,6 +136,11 @@ export interface Guest {
   headTo?: number | null;
   /** Came because of a marketing campaign (counted on top of the park's usual crowd). */
   ad?: boolean;
+  /**
+   * Walking in to the seat / out of the ride: how long the way is (cells, the ride's model tells — `walkWay`), so it
+   * is walked at the guest's own pace (RCT), not in a fixed time. Null until told (then the building's `way`).
+   */
+  wayLen?: number | null;
   /** What the guest paid for at the counter, given when served (a kiosk sells two things). */
   buy?: Item | null;
   /**
@@ -258,20 +266,14 @@ export interface IncomeEvent {
   amount: number;
 }
 
-/**
- * Seconds to walk from the path to the counter of a shop, and back; into a ride seat and back takes RIDE_WALK_TIME —
- * the way in is longer (round a platform, up to a cabin) and riders board together, so it barely slows a ride down.
- */
-export const ENTER_TIME = 1.5;
-export const EXIT_TIME = 1.5;
-export const RIDE_WALK_TIME = 2.5;
-/** Into the cabin at the bottom of a Ferris wheel: a step from the platform (riders board cabin by cabin). */
-export const STEP_WALK_TIME = 1.2;
+/** The way to a stall's counter and back (cells) when the building has no `way` of its own. */
+export const WAY_SHOP = 0.45;
 
-/** Seconds a guest takes to walk in to their place in this building (and the same back out). */
-export function walkInTime(def: BuildingDef): number {
-  return def.stepLoad ? STEP_WALK_TIME : def.category === 'ride' ? RIDE_WALK_TIME : ENTER_TIME;
+/** The way (cells) in to a place in this building (`out`: back out of it). */
+export function wayOf(def: BuildingDef, out: boolean): number {
+  return def.way?.[out ? 1 : 0] ?? WAY_SHOP;
 }
+
 
 /** Need growth per second (0..100 scale). */
 /**
@@ -475,7 +477,7 @@ export interface SimSave {
   lb: LooseBalloon[];
 }
 
-export interface Worker {
+export interface Worker extends Body {
   /** Off the paths, walking over the grass to one (as guests do, `strandStep`). */
   strand?: boolean;
   id: number;
@@ -547,6 +549,9 @@ const CIRCLE_GAP = 0.85;
 const DANCE_STEP = 0.8;
 /** Offsets inside the cell larger than this slowly come back (after dancing). */
 const OFFSET_MAX = 0.22;
+/** Walking back out of a line: on this side of it (cells), easing over within OUT_BLEND cells of where they started. */
+const OUT_SIDE = 0.26;
+const OUT_BLEND = 0.6;
 
 /** Distance between guests standing in a line, cells; how many fit per queue tile. */
 export const QUEUE_SPACING = 0.28;
@@ -555,6 +560,10 @@ const PER_TILE = 4;
 const NO_QUEUE_PLACES = 8;
 /** Seconds a step-loading wheel takes to turn by one place. */
 const STEP_TURN_TIME = 0.5;
+/** Getting out of a wheel's cabin: this far (cells) from it the rider is off, and the wheel may turn on. */
+export const STEP_OFF = 0.6;
+/** A slowish walking pace (cells/s) a wheel allows for each cabin when it sets its longest loading time. */
+const WHEEL_PACE = 0.5;
 /** A ride starts once at least half the seats are taken and MIN_LOAD passed, or MAX_LOAD after the first rider, or when full. */
 const MIN_LOAD = 4;
 const MAX_LOAD = 12;
@@ -611,6 +620,8 @@ const TOO_SCARY = 2.2;
 const TOO_BORING = 6;
 
 /** Money a guest brings and their favourite intensity (0–10), by kind: [min, max], uniform. */
+/** Walking pace of each kind, cells a second (the economy model averages it). */
+export const GUEST_SPEED: Record<GuestKind, [number, number]> = { kid: KID_SPEED, teen: ADULT_SPEED, elder: ELDER_SPEED, adult: ADULT_SPEED };
 export const GUEST_MONEY: Record<GuestKind, [number, number]> = { kid: [20, 60], teen: [25, 70], elder: [60, 140], adult: [40, 120] };
 // Kids like gentle rides; adults range from calm to thrill seekers.
 export const GUEST_THRILL: Record<GuestKind, [number, number]> = { kid: [0.8, 3.2], teen: [4.5, 9.5], elder: [0.3, 2.8], adult: [1.5, 8.5] };
@@ -784,7 +795,7 @@ export class Simulation {
           g.next = g.cell;
           g.progress = 0;
         }
-      } else if (b && (g.state === 'entering' || g.state === 'inside' || g.state === 'exiting') && b.slots[g.slot] !== g.id) {
+      } else if (b && (g.state === 'entering' || g.state === 'inside') && b.slots[g.slot] !== g.id) {
         this.toIdle(g);
       } else if (b && g.state === 'queuing' && !b.queue.includes(g.id)) {
         this.toIdle(g);
@@ -819,10 +830,24 @@ export class Simulation {
       this.awardMonth = this.world.month;
     }
     this.spawn(dt);
+    // Riders walking out of a ride (their seat already free), by ride.
+    this.walkingOut.clear();
+    for (const g of this.guests) {
+      if (g.state !== 'exiting' || g.target === null) continue;
+      const list = this.walkingOut.get(g.target);
+      if (list) list.push(g);
+      else this.walkingOut.set(g.target, [g]);
+    }
     for (const b of this.world.buildings.values()) if (b.def.category === 'ride') this.updateRide(b, dt);
-    for (const g of this.guests) this.updateGuest(g, dt);
+    for (const g of this.guests) {
+      this.updateGuest(g, dt);
+      this.locateGuest(g);
+    }
     this.syncWorkers();
-    for (const w of this.workers) this.updateWorker(w, dt);
+    for (const w of this.workers) {
+      this.updateWorker(w, dt);
+      this.locateWorker(w);
+    }
     this.updateRating(dt);
     for (const lb of this.looseBalloons) lb.age += dt;
     while (this.looseBalloons.length && this.looseBalloons[0].age > LOOSE_BALLOON_LIFE) this.looseBalloons.shift();
@@ -917,6 +942,16 @@ export class Simulation {
 
   /** Guest position on the path in cell units (x, y = grid column, row; fractional). */
   position(g: Guest, out: { x: number; y: number }): { x: number; y: number } {
+    if (g.px !== undefined) {
+      out.x = g.px;
+      out.y = g.pz!;
+      return out;
+    }
+    return this.cellPos(g, out);
+  }
+
+  /** Where the guest's tile-and-step puts them (cell centres, the step, their own offset). */
+  private cellPos(g: Guest | Worker, out: { x: number; y: number }): { x: number; y: number } {
     const ax = g.cell % GRID_SIZE;
     const ay = (g.cell / GRID_SIZE) | 0;
     const bx = g.next % GRID_SIZE;
@@ -956,22 +991,6 @@ export class Simulation {
     out.y = a * p0y + b * p1y + c * p2y + 0.5;
     out.dx = 2 * (1 - u) * (p1x - p0x) + 2 * u * (p2x - p1x);
     out.dy = 2 * (1 - u) * (p1y - p0y) + 2 * u * (p2y - p1y);
-  }
-
-  /** A guest's drawn position and heading on the path (walkPose), lane offset included. */
-  guestWalkPose(g: Guest, out: { x: number; y: number; dx: number; dy: number }): void {
-    const after = g.route.length ? g.route[g.route.length - 1] : (g.ahead ?? -1);
-    this.walkPose(g.prevCell, g.cell, g.next, after, g.progress, out);
-    out.x += g.offX;
-    out.y += g.offY;
-  }
-
-  /** The same for a worker. */
-  workerWalkPose(w: Worker, out: { x: number; y: number; dx: number; dy: number }): void {
-    const after = w.route.length ? w.route[w.route.length - 1] : -1;
-    this.walkPose(w.prevCell, w.cell, w.next, after, w.progress, out);
-    out.x += w.offX;
-    out.y += w.offY;
   }
 
   private center(b: Building): { x: number; y: number } {
@@ -1252,13 +1271,15 @@ export class Simulation {
       return;
     }
     const bottom = this.bottomSlot(b);
-    const here = riders.filter((g) => this.placeOf(b, g.slot) === bottom);
+    // In the bottom cabin: riders getting in or sitting, and those getting out who haven't stepped off yet (RCT: the
+    // car moves on once they are out on the platform — they walk to the exit on their own).
+    const here = riders.filter((g) => this.placeOf(b, g.slot) === bottom && !this.steppedOff(g, b));
     const free = (p: number) => this.seatsOf(b, p).some((s) => b.slots[s] === 0);
     const taken = (p: number) => this.seatsOf(b, p).some((s) => b.slots[s] !== 0);
     // Riders still waiting up there to get off (the wheel broke at the end of a ride and was repaired meanwhile)
     // come down first, whatever the phase — otherwise they would block the wheel for good.
     // (Riders already sitting in the bottom cabin just ride round with it.)
-    const waiting = riders.filter((g) => g.state === 'exiting' && this.placeOf(b, g.slot) !== bottom);
+    const waiting = riders.filter((g) => g.state === 'exiting' && b.slots[g.slot] === g.id && this.placeOf(b, g.slot) !== bottom);
     const busyHere = here.some((g) => g.state === 'entering' || g.state === 'exiting');
     if (waiting.length) {
       if (!busyHere) this.turnTo(b, (p) => waiting.some((g) => this.placeOf(b, g.slot) === p));
@@ -1274,10 +1295,22 @@ export class Simulation {
     } else if ((b.phase === 'unloading' || b.phase === 'broken') && !here.length) this.turnTo(b, taken);
   }
 
+  /** A rider walking out has stepped off the cabin onto the platform (STEP_OFF cells along their way out). */
+  steppedOff(g: Guest, b: Building): boolean {
+    return g.state === 'exiting' && b.slots[g.slot] !== g.id && (this.walkTimeOf(g, b) - g.timer) * g.speed >= STEP_OFF;
+  }
+
   /** Seconds a loading ride waits at most before it departs with whoever is on (longer when it waits for a full load). */
   private maxLoad(b: Building): number {
-    return b.loadMode === 2 ? FULL_LOAD_MAX : MAX_LOAD;
+    const base = b.loadMode === 2 ? FULL_LOAD_MAX : MAX_LOAD;
+    if (!b.def.stepLoad) return base;
+    // A wheel: long enough to bring every cabin down and let its riders walk in.
+    const cabins = b.def.capacity / Math.max(1, b.def.cabinSeats);
+    return Math.max(base, cabins * (STEP_TURN_TIME + wayOf(b.def, false) / WHEEL_PACE));
   }
+
+  /** Guests walking out of each ride this tick (see updateRide `riders`). */
+  private readonly walkingOut = new Map<number, Guest[]>();
 
   /** Per ride: when it last departed and a running average of the time from one departure to the next. */
   private readonly departures = new Map<number, { at: number; cycle: number }>();
@@ -1304,7 +1337,10 @@ export class Simulation {
       const g = this.byId.get(id);
       if (!g || g.target !== b.id || g.slot !== k || !(g.state === 'entering' || g.state === 'inside' || g.state === 'exiting')) b.slots[k] = 0;
     }
+    // Riders: in their seats, and those walking out (their seat is free already — RCT stations let the next riders in
+    // while the last ones leave; the ride still waits for them before it goes again).
     const riders = b.slots.map((id) => this.byId.get(id)).filter((g): g is Guest => !!g && g.target === b.id);
+    for (const g of this.walkingOut.get(b.id) ?? []) if (!riders.includes(g)) riders.push(g);
     // Refurbishing paid for: as soon as the last rider is off, the ride is like new — full reliability, no age (so
     // its fair price is back too), and a test run as after building.
     if (b.refurbish && !riders.length && b.phase !== 'running') {
@@ -1338,11 +1374,14 @@ export class Simulation {
       case 'loading': {
         const seated = riders.filter((g) => g.state === 'inside').length;
         const boarding = riders.length - seated;
-        if (riders.length === 0) b.phaseTime = 0; // the load timer starts with the first rider
+        // The load timer starts with the first new rider (not the last ones still walking out).
+        if (!riders.some((g) => g.state !== 'exiting')) b.phaseTime = 0;
         const full = seated === b.def.capacity;
         // The player's setting (RCT "wait for … load"): go with anyone / half full / full only.
         const want = b.loadMode === 0 ? 1 : b.loadMode === 2 ? b.def.capacity : Math.ceil(b.def.capacity / 2);
-        const enough = seated >= want && b.phaseTime >= MIN_LOAD;
+        // A wheel boards cabin by cabin: while people are still waiting in line it goes on filling up (all the
+        // others board at once, half a load for them is a matter of seconds).
+        const enough = seated >= want && b.phaseTime >= MIN_LOAD && !(b.def.stepLoad && b.queue.length > 0);
         // A step-loading wheel doesn't start while it is still turning to the next place.
         const still = !b.def.stepLoad || b.turn === b.turnGoal;
         if (seated > 0 && boarding === 0 && still && (full || enough || b.phaseTime >= this.maxLoad(b))) {
@@ -1375,7 +1414,10 @@ export class Simulation {
           for (const g of riders) if (g.state === 'inside' && p >= rel.first + g.slot * rel.gap + rel.time) this.finishVisit(g, b);
         }
         if (b.phaseTime >= b.def.duration) {
-          b.phase = 'unloading';
+          // RCT station: the riders get off and the next ones get on at the same time (a wheel: cabin by cabin) —
+          // straight on to loading; the ride leaves again once the last of the old riders is off (v0.55.11: all got
+          // off first, then the next load walked in — with riders walking at their own pace that halved the rides).
+          b.phase = 'loading';
           b.phaseTime = 0;
           for (const g of riders) if (g.state === 'inside') this.finishVisit(g, b);
           if (b.pending) {
@@ -1405,9 +1447,11 @@ export class Simulation {
     if (g.state === 'arriving') return this.arriving(g, dt);
     if (g.state === 'departing') {
       g.timer += dt;
-      if (g.timer >= DEPART_TIME) g.state = 'gone';
+      if (g.timer >= this.outsideWays(g).depart) g.state = 'gone';
       return;
     }
+    // What is under their feet (or let go by the ride): the one rule for everyone (bodies.ts).
+    if (this.footing(g, dt)) return;
     g.age += dt;
     g.cooldown -= dt;
     const busy = g.state === 'entering' || g.state === 'inside' || g.state === 'exiting';
@@ -1441,37 +1485,17 @@ export class Simulation {
     g.happiness = Math.max(0, Math.min(100, g.happiness));
 
     if (busy) {
-      const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
-      // The building was demolished or moved (moving frees all seats): one inside lands where it stood (RCT drops
-      // them on the grass) and walks to a path; one at the door is back on the path.
-      if (!b || b.slots[g.slot] !== g.id) {
-        const spot = g.state === 'inside' && g.target !== null ? this.world.vacated.get(g.target) : undefined;
-        const free = spot?.filter((c) => this.world.cells[c] !== BUILDING);
-        if (free?.length) {
-          g.cell = g.next = g.prevCell = pick(free);
-          g.progress = 0;
-          g.offX = (Math.random() - 0.5) * 0.5;
-          g.offY = (Math.random() - 0.5) * 0.5;
-        }
-        this.toIdle(g);
-        // Off the paths now: falling from this very tick (a tick as an idle guest on the ride's old cells was drawn
-        // as a jump there before the fall).
-        if (this.world.cells[g.cell] !== PATH && this.strandStep(g, g.speed, 0)) g.state = 'walking';
-        return;
-      }
+      // (A ride that is gone or let go of them was dealt with by `footing`.)
+      const b = this.world.buildings.get(g.target!)!;
       if (g.state === 'entering') this.entering(g, b, dt);
       else if (g.state === 'inside') this.inside(g, b, dt);
       else this.exiting(g, b, dt);
       return;
     }
 
-    // Off the paths (a path tile or a building lifted from under them, or landed from a moved ride): walk over the
-    // grass to the nearest path joined to the gate (RCT). With no such path at all, they leave the park.
-    if (g.strand || this.world.cells[g.cell] !== PATH) {
-      if (!g.strand) {
-        this.toIdle(g);
-        g.route.length = 0;
-      }
+    // Off the paths (`footing` put them on the grass): walk over it to the nearest path joined to the gate (RCT).
+    // With no such path at all, they leave the park.
+    if (g.strand) {
       const on = this.strandStep(g, g.speed, dt);
       if (on === null) g.state = 'gone';
       else if (on) {
@@ -2576,19 +2600,372 @@ export class Simulation {
 
   /** Worker position in cell units, like `position` for guests. */
   workerPosition(w: Worker, out: { x: number; y: number }): { x: number; y: number } {
-    const ax = w.cell % GRID_SIZE;
-    const ay = (w.cell / GRID_SIZE) | 0;
-    const bx = w.next % GRID_SIZE;
-    const by = (w.next / GRID_SIZE) | 0;
-    out.x = ax + (bx - ax) * w.progress + 0.5 + w.offX;
-    out.y = ay + (by - ay) * w.progress + 0.5 + w.offY;
-    return out;
+    if (w.px !== undefined) {
+      out.x = w.px;
+      out.y = w.pz!;
+      return out;
+    }
+    return this.cellPos(w, out);
+  }
+
+  // ---------- bodies (bodies.ts) ----------
+
+  private readonly bodyTmp = { x: 0, y: 0, dx: 0, dy: 0 };
+  private readonly alongTmp = { x: 0, y: 0, z: 0, dx: 0, dz: 0 };
+
+  /**
+   * Moves the body to (x, z), y above the ground; faces `yaw`, or where it moved (staying put: as it was). A change of
+   * state eases the body over from where it was (bodies.ts) — one mechanism for every switch.
+   */
+  private setBody(p: Guest | Worker, x: number, z: number, yaw?: number, y = 0): void {
+    const placedFor = 'needs' in p ? p.state : 'worker';
+    if (p.px !== undefined && p.placedFor !== undefined && p.placedFor !== placedFor) {
+      const dx = p.px - x;
+      const dz = p.pz! - z;
+      if (Math.hypot(dx, dz) < EASE_MAX) {
+        p.ex = dx;
+        p.ez = dz;
+      }
+    }
+    p.placedFor = placedFor;
+    if (p.ex || p.ez) {
+      const gap = Math.hypot(p.ex ?? 0, p.ez ?? 0);
+      const keep = Math.max(EASE_KEEP, 1 - EASE_STEP / gap);
+      p.ex = (p.ex ?? 0) * keep;
+      p.ez = (p.ez ?? 0) * keep;
+      if (Math.abs(p.ex) + Math.abs(p.ez) < 1e-3) p.ex = p.ez = 0;
+      x += p.ex;
+      z += p.ez;
+    }
+    const moved = p.px === undefined ? 0 : Math.hypot(x - p.px, z - p.pz!);
+    p.moving = moved > 1e-4;
+    if (yaw !== undefined) p.yaw = yaw;
+    else if (p.moving) p.yaw = Math.atan2(x - p.px!, z - p.pz!);
+    p.px = x;
+    p.pz = z;
+    p.py = y;
+  }
+
+  /**
+   * A ride carrying a guest (entering, on it, leaving it) says where its seat / walkway puts them — the renderer,
+   * which has the ride's model, each frame. Without it (no view) the body stays where the guest stepped in.
+   */
+  attach(g: Guest, x: number, y: number, z: number, yaw: number): void {
+    if (g.state !== 'entering' && g.state !== 'inside' && g.state !== 'exiting') return;
+    g.px = x;
+    g.py = Math.max(0, y);
+    g.pz = z;
+    g.yaw = yaw;
+  }
+
+  /**
+   * The ride's model tells how long the way in to the seat (or out of the ride) is: from then on it takes as long as
+   * the guest needs at their own walking pace (RCT guests walk to their seat at their normal speed; a fixed 2.5 s
+   * made them run along a long platform). The share already walked is kept. A Ferris wheel waits for it: it turns to
+   * the next cabin only once everyone in the bottom one has sat down / got out (v0.55.11: it had a fixed 1.2 s step
+   * and riders ran to their cabin).
+   */
+  walkWay(g: Guest, b: Building, len: number): void {
+    if (g.wayLen != null || len <= 0) return;
+    // A wheel rider waiting up there to get off: the way counts from the bottom (their cabin isn't there yet).
+    if (b.def.stepLoad && g.state === 'exiting' && this.bottomSlot(b) !== this.placeOf(b, g.slot)) return;
+    const before = this.walkTimeOf(g, b);
+    g.wayLen = len;
+    g.timer *= this.walkTimeOf(g, b) / before;
+  }
+
+  /** Seconds this guest takes to walk in to their place here (or back out, while exiting), at their own pace. */
+  walkTimeOf(g: Guest, b: Building): number {
+    return Math.max(0.3, (g.wayLen ?? wayOf(b.def, g.state === 'exiting')) / g.speed);
+  }
+
+  /** Can a person stand at (x, z)? On a path — anyone; on a queue tile — only someone in its line. */
+  private standable(x: number, z: number, inLine = false): boolean {
+    const cx = Math.floor(x);
+    const cz = Math.floor(z);
+    if (cx < 0 || cz < 0 || cx >= GRID_SIZE || cz >= GRID_SIZE) return false;
+    const c = this.world.cells[cz * GRID_SIZE + cx];
+    return c === PATH || (inLine && c === QUEUE);
+  }
+
+  /** The tile under the body becomes the guest's tile (the offset keeps the body where it is). */
+  private settleAtBody(g: Guest): void {
+    const cx = Math.max(0, Math.min(GRID_SIZE - 1, Math.floor(g.px!)));
+    const cz = Math.max(0, Math.min(GRID_SIZE - 1, Math.floor(g.pz!)));
+    const c = cz * GRID_SIZE + cx;
+    g.cell = g.next = g.prevCell = c;
+    g.progress = 0;
+    g.route.length = 0;
+    g.offX = g.px! - cx - 0.5;
+    g.offY = g.pz! - cz - 0.5;
+    g.rest = c;
+  }
+
+  /**
+   * The footing rule (bodies.ts), every tick, for a guest not carried by a ride: nothing to stand on — they drop what
+   * they were doing, fall if in the air, and walk over the grass to a path. A ride that is gone or let go of them
+   * (moved: all seats freed) drops them right where its seat had them. True while falling (nothing else this tick).
+   */
+  private footing(g: Guest, dt: number): boolean {
+    if (g.px === undefined) return false; // no body yet (the first tick after loading)
+    if (g.airborne) {
+      this.fall(g, dt);
+      return true;
+    }
+    if (g.state === 'entering' || g.state === 'inside' || g.state === 'exiting') {
+      const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
+      // (Walking out, the seat is already the next rider's: the ride itself is what they need.)
+      if (b && (b.slots[g.slot] === g.id || g.state === 'exiting')) return false;
+      this.letGo(g);
+      return Boolean((g as Body).airborne);
+    }
+    const inLine = g.state === 'queuing' || g.state === 'unqueuing';
+    if (g.strand || this.standable(g.px, g.pz!, inLine)) return false;
+    // A line at a bare entrance (no queue tiles) grows out over the grass: standing there is fine.
+    if (inLine && g.target !== null) {
+      const b = this.world.buildings.get(g.target);
+      const cx = Math.floor(g.px);
+      const cz = Math.floor(g.pz!);
+      const under = cx >= 0 && cz >= 0 && cx < GRID_SIZE && cz < GRID_SIZE ? this.world.cells[cz * GRID_SIZE + cx] : EMPTY;
+      if (b && under === EMPTY && !this.world.queueChain(b).length) return false;
+    }
+    this.letGo(g);
+    return Boolean((g as Body).airborne);
+  }
+
+  /** Drops whatever the guest was doing (line, seat, bench, walk) where their body is: falling, or on the grass. */
+  private letGo(g: Guest): void {
+    this.toIdle(g);
+    g.ex = g.ez = 0;
+    g.route.length = 0;
+    g.qOut = null;
+    if ((g.py ?? 0) > IN_AIR) {
+      g.airborne = true;
+      g.vy = 0;
+      g.moving = false;
+      return;
+    }
+    g.py = 0;
+    if (!this.landOn(g)) g.state = 'gone';
+  }
+
+  /** One tick of a fall: straight down, faster and faster; on the ground, the walk to a path starts. */
+  private fall(p: Guest | Worker, dt: number): void {
+    p.vy = (p.vy ?? 0) + GRAVITY * dt;
+    p.py = Math.max(0, (p.py ?? 0) - p.vy * dt);
+    p.moving = false;
+    if (p.py > 0) return;
+    p.airborne = false;
+    p.vy = 0;
+    const ok = this.landOn(p);
+    if (!ok && 'needs' in p) p.state = 'gone';
+  }
+
+  /**
+   * On the ground somewhere not a path: the tile under the body becomes their tile (on a building — the nearest free
+   * one: they step off its edge), their offset keeps the body where it is, and the walk over the grass to the nearest
+   * path starts (`strandStep`). False if no path joins the gate (a guest then leaves).
+   */
+  private landOn(p: Guest | Worker): boolean {
+    const x = p.px!;
+    const z = p.pz!;
+    const cx = Math.floor(x);
+    const cz = Math.floor(z);
+    let c = -1;
+    let best = Infinity;
+    for (let r = 0; r <= LAND_SEARCH && c < 0; r++) {
+      for (let dz = -r; dz <= r; dz++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+          const nx = cx + dx;
+          const nz = cz + dz;
+          if (nx < 0 || nz < 0 || nx >= GRID_SIZE || nz >= GRID_SIZE) continue;
+          const n = nz * GRID_SIZE + nx;
+          if (this.world.cells[n] === BUILDING) continue;
+          const d = Math.hypot(nx + 0.5 - x, nz + 0.5 - z);
+          if (d < best) {
+            best = d;
+            c = n;
+          }
+        }
+      }
+    }
+    if (c < 0) return false;
+    p.cell = p.next = p.prevCell = c;
+    p.progress = 0;
+    p.route = [];
+    p.offX = x - (c % GRID_SIZE) - 0.5;
+    p.offY = z - ((c / GRID_SIZE) | 0) - 0.5;
+    p.strand = false;
+    p.rest = c;
+    if (this.world.cells[c] === PATH) return true;
+    const on = this.strandStep(p, p.speed, 0);
+    if (on === null) return false;
+    if ('needs' in p) p.state = 'walking';
+    return true;
+  }
+
+  /** Where the guest's state puts the body this tick (a falling body moves itself; one on a ride is carried). */
+  private locateGuest(g: Guest): void {
+    if (g.airborne || g.state === 'gone') return;
+    if (g.state === 'entering' || g.state === 'inside' || g.state === 'exiting') {
+      // Carried: a body is needed in case the ride lets go before the renderer reports one.
+      if (g.px === undefined) this.locateOnPath(g);
+      return;
+    }
+    if (g.state === 'arriving' || g.state === 'departing') return this.locateOutside(g);
+    if (g.state === 'sitting' && g.bench >= 0) {
+      // On the bench, one of its two seats, facing the middle of the path.
+      const turn = this.world.itemTurn('bench', g.bench);
+      const [ox, oz] = turnOffset(BENCH_OFFSET + 0.02, g.seat ? 0.13 : -0.13, turn);
+      const [fx, fz] = turnOffset(1, 0, turn);
+      return this.setBody(g, (g.bench % GRID_SIZE) + 0.5 + ox, Math.floor(g.bench / GRID_SIZE) + 0.5 + oz, Math.atan2(fx, fz));
+    }
+    if (g.state === 'queuing' || g.state === 'unqueuing') {
+      const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
+      if (b) return this.locateInLine(g, b);
+    }
+    if (g.state !== 'unqueuing') g.qOut = null;
+    this.locateOnPath(g);
+  }
+
+  /** On the paths: along the curve through the corners (walkPose), or standing on the tile (own offset). */
+  private locateOnPath(g: Guest): void {
+    const after = g.route.length ? g.route[g.route.length - 1] : (g.ahead ?? -1);
+    const walking = g.state === 'walking' || g.state === 'leaving';
+    this.locateWalker(g, after, walking);
+  }
+
+  /**
+   * A walker on the paths (guest or worker): mid-step along the curve through the corners; between two steps (one
+   * tick: arrived, the next tile not taken yet) on the curve towards the tile they are about to take; standing — on
+   * the tile, own offset. A walk from standing starts straight from where they stood (`rest`).
+   */
+  private locateWalker(p: Guest | Worker, after: number, walking: boolean): void {
+    const w = this.bodyTmp;
+    // Left the tile they stood on: from now on corners are rounded as usual.
+    if (p.rest !== undefined && p.rest !== p.cell) p.rest = -1;
+    const prev = p.rest === p.cell ? -1 : p.prevCell;
+    if (p.next !== p.cell) {
+      this.walkPose(prev, p.cell, p.next, after, p.progress, w);
+      return this.setBody(p, w.x + p.offX, w.y + p.offY, Math.atan2(w.dx, w.dy));
+    }
+    if (walking && after >= 0 && after !== p.cell) {
+      this.walkPose(prev, p.cell, after, -1, 0, w);
+      return this.setBody(p, w.x + p.offX, w.y + p.offY, Math.atan2(w.dx, w.dy));
+    }
+    p.rest = p.cell;
+    this.cellPos(p, this.gpos);
+    this.setBody(p, this.gpos.x, this.gpos.y);
+  }
+
+  /**
+   * In a line: the line runs from the entrance cell along the queue tiles to the cell the guest joined from; `qDist`
+   * is how far along it they are. Waiting: a little to the side by their own offset, facing the entrance. Walking back
+   * out: on one side, past the others, facing away, easing into their spot on the path at the end.
+   */
+  private locateInLine(g: Guest, b: Building): void {
+    const chain = this.world.queueChain(b);
+    const pts: { x: number; z: number }[] = chain.map((c) => ({ x: (c % GRID_SIZE) + 0.5, z: Math.floor(c / GRID_SIZE) + 0.5 }));
+    if (!chain.length || chain[chain.length - 1] !== g.cell) pts.push({ x: (g.cell % GRID_SIZE) + 0.5, z: Math.floor(g.cell / GRID_SIZE) + 0.5 });
+    if (pts.length === 1) {
+      // A bare entrance: the line grows straight out from the building.
+      const f = footprint(b.def, b.rot);
+      const dx = pts[0].x - (b.x + f.w / 2);
+      const dz = pts[0].z - (b.y + f.h / 2);
+      const horizontal = Math.abs(dx) > Math.abs(dz);
+      pts.push({ x: pts[0].x + (horizontal ? Math.sign(dx) : 0), z: pts[0].z + (horizontal ? 0 : Math.sign(dz)) });
+    }
+    let d = g.qDist;
+    let i = 0;
+    for (; i < pts.length - 2; i++) {
+      const seg = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].z - pts[i].z);
+      if (d <= seg) break;
+      d -= seg;
+    }
+    const a = pts[i];
+    const c = pts[i + 1];
+    const seg = Math.hypot(c.x - a.x, c.z - a.z) || 1;
+    const t = d / seg;
+    const ux = (c.x - a.x) / seg;
+    const uz = (c.z - a.z) / seg;
+    const out = g.state === 'unqueuing';
+    let side = g.offX * 0.35;
+    let len = 0;
+    if (out) {
+      for (let j = 0; j < pts.length - 1; j++) len += Math.hypot(pts[j + 1].x - pts[j].x, pts[j + 1].z - pts[j].z);
+      // Who stepped out near the end of the line has less room to ease over: the whole way left.
+      if (!g.qOut) g.qOut = { q: g.qDist, side, blend: Math.max(0.05, Math.min(OUT_BLEND, (len - g.qDist) / 2)) };
+      const k = Math.min(1, Math.max(0, (g.qDist - g.qOut.q) / g.qOut.blend));
+      side = g.qOut.side + (OUT_SIDE - g.qOut.side) * k;
+    } else g.qOut = null;
+    let x = a.x + (c.x - a.x) * t - uz * side;
+    let z = a.z + (c.z - a.z) * t + ux * side;
+    if (out && g.qOut) {
+      const left = len - g.qDist;
+      if (left < g.qOut.blend) {
+        const f = 1 - Math.max(0, left) / g.qOut.blend;
+        const end = pts[pts.length - 1];
+        x += (end.x + g.offX - x) * f;
+        z += (end.z + g.offY - z) * f;
+      }
+    }
+    this.setBody(g, x, z, out ? Math.atan2(ux, uz) : Math.atan2(-ux, -uz));
+  }
+
+  /**
+   * Outside the gate, at the guest's own walking pace like everywhere (v0.55.10: a fixed 1.2 cells/s there, and the
+   * last bit through the gate in 0.9 s — guests ran in and out of the park): seconds to come up to the booth, the
+   * whole arrival (booth, paying, through the gate), and the way out down into the passage.
+   */
+  outsideWays(g: Guest): { walk: number; total: number; depart: number } {
+    const lane = 0.12 + Math.abs(g.offX) * 0.6;
+    const bx = LANE_X + boothSide(g.id) * PAY_X;
+    const enter = Math.hypot(LANE_X + g.offX * 0.5 - bx, GATE_Z - 0.5 - BOOTH_Z);
+    const walk = pathLength(arrivalPath(lane)) / g.speed;
+    return { walk, total: walk + PAY_TIME + enter / g.speed, depart: pathLength(departurePath(-lane)) / g.speed };
+  }
+
+  /** At the booth window, handing over the entry money (for drawing). */
+  paying(g: Guest): boolean {
+    if (g.state !== 'arriving') return false;
+    const w = this.outsideWays(g).walk;
+    return g.timer >= w && g.timer < w + PAY_TIME;
+  }
+
+  /** Outside the gate: up from the passage to the booth, paying, through the gate; leaving, down into the passage. */
+  private locateOutside(g: Guest): void {
+    const lane = 0.12 + Math.abs(g.offX) * 0.6;
+    const a = this.alongTmp;
+    const ways = this.outsideWays(g);
+    if (g.state === 'departing') {
+      along(departurePath(-lane), g.timer / ways.depart, a);
+      return this.setBody(g, a.x, a.z, Math.atan2(a.dx, a.dz), a.y);
+    }
+    if (g.timer < ways.walk) {
+      along(arrivalPath(lane), g.timer / ways.walk, a);
+      return this.setBody(g, a.x, a.z, Math.atan2(a.dx, a.dz), a.y);
+    }
+    const side = boothSide(g.id);
+    const bx = LANE_X + side * PAY_X;
+    if (g.timer < ways.walk + PAY_TIME) return this.setBody(g, bx, BOOTH_Z, side > 0 ? Math.PI / 2 : -Math.PI / 2);
+    const ix = LANE_X + g.offX * 0.5;
+    const iz = GATE_Z - 0.5;
+    const t = Math.min(1, Math.max(0, (g.timer - ways.walk - PAY_TIME) / (ways.total - ways.walk - PAY_TIME)));
+    this.setBody(g, bx + (ix - bx) * t, BOOTH_Z + (iz - BOOTH_Z) * t, Math.atan2(ix - bx, iz - BOOTH_Z));
+  }
+
+  /** A worker's body: on the paths like a guest's (a falling one moves itself). */
+  private locateWorker(w: Worker): void {
+    if (w.airborne) return;
+    this.locateWalker(w, w.route.length ? w.route[w.route.length - 1] : -1, true);
   }
 
   /** Road → ticket booth (pays the entrance fee there) → through the gate onto the first path cell. */
   private arriving(g: Guest, dt: number): void {
     g.timer += dt;
-    if (!g.paid && g.timer >= ARRIVE_WALK) {
+    const ways = this.outsideWays(g);
+    if (!g.paid && g.timer >= ways.walk) {
       g.paid = true;
       let fee = this.world.payEntry ? this.world.entranceFee : 0;
       // Entry vouchers (marketing): free or half price.
@@ -2607,7 +2984,7 @@ export class Simulation {
         this.income.push({ x: LANE_X + boothSide(g.id) * BOOTH_X, y: BOOTH_Z, amount: fee });
       }
     }
-    if (g.timer >= ARRIVE_TOTAL) {
+    if (g.timer >= ways.total) {
       g.state = 'idle';
       g.timer = 0;
     }
@@ -2777,7 +3154,8 @@ export class Simulation {
       b.slots[slot] = g.id;
       g.slot = slot;
       g.state = 'entering';
-      g.timer = walkInTime(b.def);
+      g.wayLen = null;
+      g.timer = this.walkTimeOf(g, b);
       return;
     }
     g.timer += dt;
@@ -2863,13 +3241,16 @@ export class Simulation {
     g.lastVisited = b.id;
     g.cooldown = 0;
     g.state = 'exiting';
-    g.timer = walkInTime(b.def);
+    g.wayLen = null;
+    g.timer = this.walkTimeOf(g, b);
   }
 
   /** Walking out; rides let guests out at their exit, onto the path there. */
   private exiting(g: Guest, b: Building, dt: number): void {
     // On a Ferris wheel a rider gets off only when their place is at the bottom.
-    if (b.def.stepLoad && g.timer >= walkInTime(b.def) && this.bottomSlot(b) !== this.placeOf(b, g.slot)) return;
+    if (b.def.stepLoad && g.timer >= this.walkTimeOf(g, b) - 1e-6 && this.bottomSlot(b) !== this.placeOf(b, g.slot)) return;
+    // Walking out: the seat is free for the next rider already (they walk in while this one walks out).
+    if (b.slots[g.slot] === g.id) b.slots[g.slot] = 0;
     g.timer -= dt;
     if (g.timer > 0) return;
     const ex = this.world.exitAt(b.def, b.x, b.y, b.rot);
@@ -2902,6 +3283,9 @@ export class Simulation {
 
   private toIdle(g: Guest): void {
     g.ahead = -1;
+    // Out of a line (it was cut, the ride is gone, they gave up): they are where their body is along it, not back at
+    // the cell they joined from — no jump. A queue tile isn't a path: the footing rule walks them off it.
+    if ((g.state === 'queuing' || g.state === 'unqueuing') && g.px !== undefined) this.settleAtBody(g);
     const b = g.target !== null ? this.world.buildings.get(g.target) : undefined;
     if (b) {
       if (g.slot >= 0 && b.slots[g.slot] === g.id) b.slots[g.slot] = 0;
@@ -3328,62 +3712,30 @@ export class Simulation {
       p.cell = p.next;
       p.progress = 0;
       if (!p.route.length && cells[p.cell] === PATH) {
+        // On a path: the walk over the grass ends here, and the next walk starts from standing (bodies.ts `rest`).
         p.strand = false;
+        p.rest = p.cell;
         return false;
       }
     }
     return true;
   }
 
-  /**
-   * The renderer saw exactly where a guest who just lost the ground was drawn (on a lifted ride's seat, mid-step on a
-   * lifted tile): they land right there — that cell, offset to the spot — and walk to a path from it.
-   */
-  landAt(g: Guest, x: number, z: number): void {
-    if (!g.strand) return;
-    const cx = Math.floor(x);
-    const cz = Math.floor(z);
-    if (cx < 0 || cz < 0 || cx >= GRID_SIZE || cz >= GRID_SIZE) return;
-    // Right under them, or (a ride moved by a cell still stands there) the nearest free cell: they drop off its edge.
-    let c = -1;
-    let best = Infinity;
-    for (let r = 0; r <= LAND_SEARCH && c < 0; r++) {
-      for (let dz = -r; dz <= r; dz++) {
-        for (let dx = -r; dx <= r; dx++) {
-          if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
-          const nx = cx + dx;
-          const nz = cz + dz;
-          if (nx < 0 || nz < 0 || nx >= GRID_SIZE || nz >= GRID_SIZE) continue;
-          const n = nz * GRID_SIZE + nx;
-          if (this.world.cells[n] === BUILDING) continue;
-          const d = Math.hypot(nx + 0.5 - x, nz + 0.5 - z);
-          if (d < best) {
-            best = d;
-            c = n;
-          }
-        }
-      }
-    }
-    if (c < 0) return;
-    const route = this.world.cells[c] === PATH ? [] : strandRoute(this.world, c);
-    if (!route) return;
-    const lx = c % GRID_SIZE;
-    const lz = (c / GRID_SIZE) | 0;
-    g.cell = g.next = g.prevCell = c;
-    g.progress = 0;
-    g.offX = Math.max(-0.45, Math.min(0.45, x - lx - 0.5));
-    g.offY = Math.max(-0.45, Math.min(0.45, z - lz - 0.5));
-    g.route = route;
-  }
-
   /** A worker off the paths walks to one first (true while on the way); with no path left, back to the gate. */
   private workerStranded(w: Worker, dt: number): boolean {
-    if (!w.strand && this.world.cells[w.cell] === PATH) return false;
+    // In the air: falling (bodies.ts). On the ground: the footing rule — off the paths, they stop working and walk
+    // over the grass to one.
+    if (w.airborne) {
+      this.fall(w, dt);
+      return true;
+    }
+    if (!w.strand && (w.px === undefined || this.standable(w.px, w.pz!))) return false;
     if (!w.strand) {
       w.route = [];
       w.work = 0;
       w.job = -1;
       w.task = -1;
+      if (!this.landOn(w)) return false;
     }
     const on = this.strandStep(w, w.speed, dt);
     if (on === null) {

@@ -38,6 +38,8 @@ import {
   type MonthReport,
 } from './economy';
 import { AWARD_KINDS, type Award } from './awards';
+import { isClosed, loadTrack, saveTrack, trackCells, type TrackDesign, type TrackSave } from './track';
+import { trackRide } from './trackRide';
 import { CAMPAIGN_KINDS, CAMPAIGN_WEEK_COST, campaignAllowed, DAYS_PER_WEEK, MAX_WEEKS, type Campaign, type CampaignKind } from './marketing';
 
 export const EMPTY = 0;
@@ -113,7 +115,7 @@ export type Breakdown = '' | 'stop' | 'worn';
 export type Bubbles = 'important' | 'all' | 'off';
 export const BUBBLE_MODES: Bubbles[] = ['important', 'all', 'off'];
 
-export type PlaceError = 'outOfBounds' | 'occupied' | 'noMoney' | 'locked';
+export type PlaceError = 'outOfBounds' | 'occupied' | 'noMoney' | 'locked' | 'notClosed' | 'stalls';
 
 /**
  * Things that stand on a path cell (not buildings). Their arrays (`bins`, `lamps`, `benches`) hold 0 = none, or
@@ -142,7 +144,7 @@ export interface SaveData {
   v: number;
   money: number;
   paths: number[];
-  buildings: { d: string; x: number; y: number; r?: number; n: number; m: number; p?: number; p2?: number; bt?: number; rl?: number; ins?: number; bd?: number; brk?: 1; i?: number; st?: BuildingLive }[];
+  buildings: { d: string; x: number; y: number; r?: number; n: number; m: number; p?: number; p2?: number; bt?: number; rl?: number; ins?: number; bd?: number; brk?: 1; i?: number; st?: BuildingLive; tk?: TrackSave }[];
   /** Queue path cells (v3+). */
   q?: number[];
   /** Dirt and bins: [cell, amount] pairs; hired staff counts. */
@@ -259,11 +261,6 @@ export class World {
   readonly owner = new Int32Array(GRID_SIZE * GRID_SIZE).fill(-1);
   readonly buildings = new Map<number, Building>();
   readonly entrance = ENTRANCE_Y * GRID_SIZE + ENTRANCE_X;
-  /**
-   * Where a building last stood before it was moved or demolished (its cells): guests who were inside land there,
-   * on the grass, and walk to a path (not saved).
-   */
-  readonly vacated = new Map<number, number[]>();
   money = START_MONEY;
   /** Bank loan; interest is charged monthly. */
   loan = START_LOAN;
@@ -911,8 +908,32 @@ export class World {
     return null;
   }
 
+  /** Every tile of the track is free to build on (and in the park). */
+  trackFits(design: TrackDesign): boolean {
+    return trackCells(design).every((i) => i >= 0 && i < this.cells.length && this.cells[i] === EMPTY);
+  }
+
+  /**
+   * Opens a coaster the player built (track.ts): the track must come back round into its station and the train
+   * must get round it; its tiles must be free and there must be money for it. Built — like any new ride — it makes
+   * a test run first (its ratings then show).
+   */
+  placeTrack(design: TrackDesign): PlaceError | null {
+    if (!isClosed(design)) return 'notClosed';
+    const ride = trackRide(design);
+    if (!ride) return 'stalls';
+    if (!this.trackFits(design)) return 'occupied';
+    if (this.money < ride.def.cost) return 'noMoney';
+    this.spend('construction', ride.def.cost);
+    this.addBuilding(ride.def, ride.x, ride.y, 0);
+    this.changed();
+    return null;
+  }
+
   /** Moves/turns a building for free. Guests inside are let out; a running session is paid out. */
   moveBuilding(b: Building, x: number, y: number, rot: Rotation): PlaceError | null {
+    // A built track stays where it was built (RCT: a coaster is rebuilt, not moved).
+    if (b.def.track) return 'occupied';
     const err = this.checkBuilding(b.def, x, y, rot, b);
     if (err) return err;
     this.fill(b, EMPTY, -1);
@@ -971,17 +992,22 @@ export class World {
   }
 
   private fill(b: Building, cell: number, owner: number): void {
+    // A coaster the player built takes its track's tiles, not the whole box round it.
+    if (b.def.track) {
+      for (const i of trackCells(b.def.track)) {
+        this.cells[i] = cell;
+        this.owner[i] = owner;
+      }
+      return;
+    }
     const { w, h } = footprint(b.def, b.rot);
-    const left: number[] = [];
     for (let cy = b.y; cy < b.y + h; cy++) {
       for (let cx = b.x; cx < b.x + w; cx++) {
         const i = this.idx(cx, cy);
         this.cells[i] = cell;
         this.owner[i] = owner;
-        left.push(i);
       }
     }
-    if (cell === EMPTY) this.vacated.set(b.id, left);
   }
 
   /** Removes a path (full refund) or the item / building on the cell (part of the cost back). */
@@ -1225,7 +1251,7 @@ export class World {
       money: this.money,
       paths,
       q,
-      buildings: [...this.buildings.values()].map((b) => ({ d: b.def.id, x: b.x, y: b.y, r: b.rot, n: b.visits, m: b.revenue, p: b.price, ...(b.def.item2 ? { p2: b.price2 } : {}), bt: b.built,
+      buildings: [...this.buildings.values()].map((b) => ({ d: b.def.id, x: b.x, y: b.y, r: b.rot, n: b.visits, m: b.revenue, p: b.price, ...(b.def.item2 ? { p2: b.price2 } : {}), ...(b.def.track ? { tk: saveTrack(b.def.track) } : {}), bt: b.built,
         ...(b.def.category === 'ride' ? { rl: Math.round(b.reliability * 10) / 10, ins: b.inspected, bd: b.breakdowns, ...(b.phase === 'broken' ? { brk: 1 as const } : {}) } : {}),
         i: b.id,
         st: { ph: b.phase, pt: b.phaseTime, q: b.queue, s: b.slots, pd: b.pending, rf: b.refusals, tn: b.turn, tg: b.turnGoal, dt: b.downtime, ok: b.tested, iv: b.inspectEvery, bk: b.breakdown, sa: b.stopAt, ...(b.refurbish ? { rb: 1 as const } : {}), lm: b.loadMode },
@@ -1327,11 +1353,14 @@ export class World {
     }));
     this.nextZoneId = Math.max(data.zi ?? 1, ...this.zones.map((z) => z.id + 1));
     for (const s of data.buildings) {
-      const def = BUILDING_BY_ID.get(s.d);
-      if (!def) continue;
+      // The player's own coaster: its definition is made again from the saved track (v14).
+      const design = s.d === 'track' && s.tk ? loadTrack(s.tk) : null;
+      const ride = design ? trackRide(design) : null;
+      const def = ride ? ride.def : BUILDING_BY_ID.get(s.d);
+      if (!def || (s.d === 'track' && !ride)) continue;
       const rot = (data.v === 1 ? 0 : (s.r ?? 0) & 3) as Rotation;
       // Sizes can change between versions: a building that no longer fits is refunded instead of overlapping.
-      if (this.checkBuilding(def, s.x, s.y, rot, { id: -2 } as Building)) {
+      if (design ? !this.trackFits(design) : this.checkBuilding(def, s.x, s.y, rot, { id: -2 } as Building)) {
         this.money += def.cost;
         continue;
       }

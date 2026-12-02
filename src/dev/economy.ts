@@ -16,7 +16,7 @@ import { FUNDING_COST, FUNDING_POINTS, RESEARCH } from '../game/research';
 import { STAFF_KINDS } from '../game/World';
 import { INSPECT_INTERVALS, INSPECT_TIME, MAINTENANCE, REPAIR_TIME } from '../game/maintenance';
 import { fairPrice } from '../game/ratings';
-import { ENTER_TIME, GUEST_MONEY, GUEST_THRILL, RIDE_WALK_TIME, STEP_WALK_TIME, TUNING, type GuestKind } from '../game/Simulation';
+import { GUEST_MONEY, GUEST_SPEED, GUEST_THRILL, QUEUE_SPACING, STEP_OFF, TUNING, wayOf, type GuestKind } from '../game/Simulation';
 import type { Building, World } from '../game/World';
 
 export interface EconomyOptions {
@@ -101,15 +101,48 @@ export function fair(def: BuildingDef, age: number): number {
   return fairPrice(world, b);
 }
 
-/** Seconds from one departure of a ride to the next when there is always a line (loading, ride, getting off). */
+/**
+ * Guests' walking pace (cells a second) for the walks in and out: a ride leaves only when its last rider is seated,
+ * so not the average guest but a slow one of a carload counts — the slower quarter of the park's guests.
+ */
+export function boardingSpeed(): number {
+  const shares = guestShares();
+  const avg = (Object.keys(shares) as GuestKind[]).reduce((s, k) => s + shares[k] * (GUEST_SPEED[k][0] + GUEST_SPEED[k][1]) / 2, 0);
+  const slow = (Object.keys(shares) as GuestKind[]).reduce((s, k) => s + shares[k] * GUEST_SPEED[k][0], 0);
+  return (avg + slow) / 2;
+}
+
+/** Seconds to walk in to a place here, and back out (the ways measured from the models, at the boarding pace). */
+export function walkTimes(def: BuildingDef): { in: number; out: number } {
+  const v = boardingSpeed();
+  return { in: wayOf(def, false) / v, out: wayOf(def, true) / v };
+}
+
+/**
+ * Seconds from one departure of a ride to the next when there is always a line (loading, ride, getting off).
+ * v0.55.10: riders walk to their seats at their own pace (was a fixed 2.5 s each way, a run along a long platform).
+ */
 export function rideCycle(def: BuildingDef): number {
   if (def.stepLoad) {
-    // A wheel loads and unloads one cabin at a time at the bottom place.
+    // A wheel loads and unloads one cabin at a time at the bottom place: a turn, the walk in (later: a turn, the walk
+    // out) for each cabin.
+    // (At each stop the riders step off and the next ones get on at the same time, RCT; the cabin moves on once the
+    // old riders are out on the platform — they walk to the exit on their own.)
+    // Each cabin waits for its pair: the next ones step up the line (at 0.8 of their pace) and walk in — the slower of
+    // the two counts (the slow pace, not the boarding one). Measured in the game: ~54 s, this gives ~49 s.
     const cabins = def.capacity / Math.max(1, def.cabinSeats);
-    return def.duration + cabins * (TUNING.STEP_TURN_TIME + STEP_WALK_TIME) * 2;
+    const shares = guestShares();
+    const slow = (Object.keys(shares) as GuestKind[]).reduce((sum, k) => sum + shares[k] * GUEST_SPEED[k][0], 0);
+    const walkIn = wayOf(def, false) / slow + QUEUE_SPACING / (0.8 * slow);
+    return def.duration + cabins * (TUNING.STEP_TURN_TIME + Math.max(walkIn, STEP_OFF / slow));
   }
-  // Riders who leave one by one during the run (spiral slide) don't hold up the next loading.
-  return def.duration + TUNING.MIN_LOAD + RIDE_WALK_TIME * (def.release ? 1 : 2);
+  // With a line all the time the ride fills up and leaves once the last rider is seated: loading takes the walk in
+  // (the minimum wait MIN_LOAD runs from the first rider, at the same time — it only matters for a part load; it was
+  // added on top before, which undercounted every ride). Riders who leave one by one during the run (spiral slide)
+  // don't hold up the next loading.
+  // The last riders walk out while the next ones walk in (RCT stations): the slower of the two.
+  const w = walkTimes(def);
+  return def.duration + Math.max(w.in, def.release ? 0 : w.out);
 }
 
 /** Fun a ride takes off a guest's "fun" need (Simulation `finishVisit`). */
@@ -239,7 +272,8 @@ export interface ShopRow {
 
 export function shopRows(o: EconomyOptions = DEFAULT_OPTIONS): ShopRow[] {
   return BUILDINGS.filter((d) => (d.category === 'shop' || d.category === 'facility') && !d.hidden).map((d) => {
-    const salesMax = (d.capacity * M) / (d.duration + ENTER_TIME * 2);
+    const w = walkTimes(d);
+    const salesMax = (d.capacity * M) / (d.duration + w.in + w.out);
     const main = mainNeed(d);
     const perGuest = main ? needPerMonth(main.need) / main.amount : null;
     const sales = perGuest ? Math.min(salesMax, perGuest * o.guestsPerStall) : salesMax * o.load;

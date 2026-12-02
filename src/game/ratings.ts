@@ -71,7 +71,11 @@ export function ageFactor(world: World, b: Building): number {
 export function fairPrice(world: World, b: Building): number {
   const r = rideRatings(world, b);
   if (!r) return b.def.price;
-  // Very intense rides are a little less "worth it" for most people.
+  return Math.max(1, Math.round(fairNew(r) * ageFactor(world, b)));
+}
+
+/** Fair price of a new ride with these ratings (very intense rides are a little less "worth it" for most people). */
+export function fairNew(r: Ratings): number {
   const thrillPenalty = r.intensity > 8 ? 0.85 : 1;
-  return Math.max(1, Math.round((FAIR_BASE + r.excitement * FAIR_PER_EXCITEMENT) * thrillPenalty * ageFactor(world, b)));
+  return (FAIR_BASE + r.excitement * FAIR_PER_EXCITEMENT) * thrillPenalty;
 }

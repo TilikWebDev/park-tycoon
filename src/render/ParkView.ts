@@ -32,7 +32,9 @@ import {
   toonMaterial,
   wood,
   type Model,
+  trackPreview,
 } from './models';
+import type { Cursor, TrackDesign } from '../game/track';
 
 const BACKGROUND = 0x3f7a3a;
 /** Day / dusk / night light colors (see updateDaylight). */
@@ -428,6 +430,23 @@ export class ParkView {
   pickCell(clientX: number, clientY: number): { x: number; y: number } | null {
     const p = this.groundPoint(clientX, clientY);
     return p ? { x: Math.floor(p.x), y: Math.floor(p.z) } : null;
+  }
+
+  private trackGroup: THREE.Group | null = null;
+
+  /** The coaster being built (TrackBuilder), or null to clear it. */
+  setTrackPreview(d: TrackDesign | null, next: Cursor | null): void {
+    if (this.trackGroup) {
+      this.scene.remove(this.trackGroup);
+      this.trackGroup.traverse((o) => {
+        if (o instanceof THREE.Mesh) o.geometry.dispose();
+      });
+      this.trackGroup = null;
+    }
+    if (!d) return;
+    this.trackGroup = trackPreview(d, next);
+    this.scene.add(this.trackGroup);
+    this.dirty = true;
   }
 
   setGhost(g: Ghost | null): void {

@@ -1,3 +1,4 @@
+import type { TrackDesign } from './track';
 /** Guest needs, 0..100 (higher = needs it more). `rest` = tiredness: satisfied by sitting on a bench (not a building). */
 export type Need = 'fun' | 'hunger' | 'thirst' | 'bladder' | 'rest';
 export const NEEDS: Need[] = ['fun', 'hunger', 'thirst', 'bladder', 'rest'];
@@ -80,6 +81,12 @@ export interface BuildingDef {
    * umbrellas). The guest buys the one they need (Simulation.purchase).
    */
   item2?: { item: Item; price: number; goods: number };
+  /**
+   * The way (cells) from the path to a guest's place here and from it back out: in, out. Walked at the guest's own
+   * pace (RCT). Measured from the models (average over the seats, v0.55.10); the renderer tells the exact way for
+   * each seat (Simulation.walkWay) — these serve without a view and in the economy model. Missing: WAY_SHOP.
+   */
+  way?: [number, number];
   /** First aid: a visit takes the guest's nausea away (queasy guests go there by themselves, see Simulation). */
   heals: boolean;
   color: number;
@@ -102,6 +109,11 @@ export interface BuildingDef {
    * Already placed ones stay (old saves) and still count as scenery.
    */
   hidden: boolean;
+  /**
+   * A coaster the player built (track.ts): its design. Each one has its own definition made from it (trackRide.ts) —
+   * size, seats, ride time and ratings come from the track.
+   */
+  track?: TrackDesign;
 }
 
 /** Things guests buy or get at a building and keep (see BuildingDef.item). */
@@ -131,25 +143,28 @@ type Def = Omit<BuildingDef, Optional> & Partial<Pick<BuildingDef, Optional>>;
 const decor = (d: Omit<Def, 'category' | 'menu'>): Def => ({ ...d, category: 'decor', menu: 'decor', entrance: null });
 
 const DEFS: Def[] = [
-  { id: 'carousel', exit: [3, 1], ratings: { excitement: 1.8, intensity: 0.9, nausea: 0.4 }, upkeep: 30, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 3, h: 3, cost: 1600, price: 5, capacity: 12, duration: 8, satisfies: { fun: 45 }, joy: 8, color: 0xe0457b, icon: '🎠' },
+  { id: 'carousel', way: [3.2, 2.9], exit: [3, 1], ratings: { excitement: 1.8, intensity: 0.9, nausea: 0.4 }, upkeep: 30, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 3, h: 3, cost: 1600, price: 5, capacity: 12, duration: 8, satisfies: { fun: 45 }, joy: 8, color: 0xe0457b, icon: '🎠' },
   // Ferris wheel: 8 cabins of 2 (v0.51.1: was 8 single seats — boarding and getting off one person at a time made it
   // stand still most of the time; the least visited ride in the balance audit).
-  { id: 'ferris', stepLoad: true, cabinSeats: 2, exit: [4, 5], ratings: { excitement: 2.6, intensity: 0.6, nausea: 0.3 }, upkeep: 22, staff: 1, entrance: [2, 5], model: { w: 3, h: 3, scale: 1.6 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 5, h: 5, cost: 1500, price: 6, capacity: 16, duration: 10, satisfies: { fun: 70 }, joy: 14, color: 0xf2c94c, icon: '🎡' },
-  { id: 'bumper', exit: [2, 4], ratings: { excitement: 3.9, intensity: 4.2, nausea: 1.6 }, upkeep: 80, staff: 1, entrance: [2, -1], model: { w: 3, h: 2.6, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 5, h: 4, cost: 3000, price: 8, capacity: 10, duration: 9, satisfies: { fun: 55 }, joy: 10, color: 0x3b82d6, icon: '🏎️' },
+  { id: 'ferris', way: [2.1, 3.8], stepLoad: true, cabinSeats: 2, exit: [4, 5], ratings: { excitement: 2.6, intensity: 0.6, nausea: 0.3 }, upkeep: 22, staff: 1, entrance: [2, 5], model: { w: 3, h: 3, scale: 1.6 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 5, h: 5, cost: 1500, price: 6, capacity: 16, duration: 10, satisfies: { fun: 70 }, joy: 14, color: 0xf2c94c, icon: '🎡' },
+  { id: 'bumper', way: [3.8, 4], exit: [2, 4], ratings: { excitement: 3.9, intensity: 4.2, nausea: 1.6 }, upkeep: 80, staff: 1, entrance: [2, -1], model: { w: 3, h: 2.6, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 5, h: 4, cost: 3000, price: 8, capacity: 10, duration: 9, satisfies: { fun: 55 }, joy: 10, color: 0x3b82d6, icon: '🏎️' },
   // Teacups: big cups on a turning platform, each spinning on its own — gentle and fun for kids, a bit dizzying.
-  { id: 'teacups', exit: [3, 1], ratings: { excitement: 2.2, intensity: 1.5, nausea: 1.6 }, upkeep: 20, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 3, h: 3, cost: 1300, price: 5, capacity: 12, duration: 9, satisfies: { fun: 50 }, joy: 9, color: 0x4fb3c9, icon: '🫖' },
+  { id: 'teacups', way: [2.7, 2.7], exit: [3, 1], ratings: { excitement: 2.2, intensity: 1.5, nausea: 1.6 }, upkeep: 20, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 3, h: 3, cost: 1300, price: 5, capacity: 12, duration: 9, satisfies: { fun: 50 }, joy: 9, color: 0x4fb3c9, icon: '🫖' },
   // Spiral slide: a lift up an open tower, then down a chute round it on a mat. Small and cheap; the way in is at
   // the back (the chute passes high over it), out at the side by the landing mat.
-  { id: 'spiral', exit: [2, 1], ratings: { excitement: 2.6, intensity: 1.8, nausea: 0.5 }, upkeep: 30, staff: 1, entrance: [0, -1], model: { w: 2, h: 2, scale: 1 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 2, h: 2, cost: 1200, price: 5, capacity: 6, duration: 14, release: { first: 0.24, gap: 0.115, time: 0.17 }, satisfies: { fun: 45 }, joy: 8, color: 0xe8553f, icon: '🌀' },
+  { id: 'spiral', way: [1.5, 1.5], exit: [2, 1], ratings: { excitement: 2.6, intensity: 1.8, nausea: 0.5 }, upkeep: 30, staff: 1, entrance: [0, -1], model: { w: 2, h: 2, scale: 1 }, category: 'ride', menu: 'rides', sub: 'gentle', w: 2, h: 2, cost: 1200, price: 5, capacity: 6, duration: 14, release: { first: 0.24, gap: 0.115, time: 0.17 }, satisfies: { fun: 45 }, joy: 8, color: 0xe8553f, icon: '🌀' },
   // Drop tower: a ring of seats round a tall mast goes up slowly (one turn on the way), waits at the top, drops and
   // is caught by the brakes low on the mast. Short and intense: teenagers love it, kids don't ride.
-  { id: 'drop', exit: [3, 1], ratings: { excitement: 5.4, intensity: 7.4, nausea: 2.2 }, upkeep: 90, staff: 1, entrance: [1, 3], model: { w: 3, h: 3, scale: 1 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 3, h: 3, cost: 3000, price: 10, capacity: 12, duration: 13, satisfies: { fun: 75 }, joy: 14, color: 0x2aa89a, icon: '🗼' },
-  { id: 'ghost', exit: [3, 1], ratings: { excitement: 4.6, intensity: 3.3, nausea: 1.1 }, upkeep: 90, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 3, h: 3, cost: 3200, price: 9, capacity: 12, duration: 13, satisfies: { fun: 60 }, joy: 12, color: 0x5b4a8a, icon: '👻' },
-  { id: 'coaster', cabinSeats: 2, exit: [-1, 3], ratings: { excitement: 6.6, intensity: 6.9, nausea: 4.2 }, upkeep: 70, staff: 1, entrance: [-1, 1], model: { w: 5, h: 3, scale: 1.5, oz: -0.22 }, category: 'ride', menu: 'rides', sub: 'coaster', w: 8, h: 5, cost: 5000, price: 13, capacity: 16, duration: 14, satisfies: { fun: 90 }, joy: 20, color: 0xd63c2f, icon: '🎢' },
+  { id: 'drop', way: [2.8, 2.8], exit: [3, 1], ratings: { excitement: 5.4, intensity: 7.4, nausea: 2.2 }, upkeep: 90, staff: 1, entrance: [1, 3], model: { w: 3, h: 3, scale: 1 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 3, h: 3, cost: 3000, price: 10, capacity: 12, duration: 13, satisfies: { fun: 75 }, joy: 14, color: 0x2aa89a, icon: '🗼' },
+  { id: 'ghost', way: [0.9, 0.7], exit: [3, 1], ratings: { excitement: 4.6, intensity: 3.3, nausea: 1.1 }, upkeep: 90, staff: 1, entrance: [1, 3], model: { w: 2, h: 2, scale: 1.5 }, category: 'ride', menu: 'rides', sub: 'thrill', w: 3, h: 3, cost: 3200, price: 9, capacity: 12, duration: 13, satisfies: { fun: 60 }, joy: 12, color: 0x5b4a8a, icon: '👻' },
+  // The player's own coaster (track.ts, trackRide.ts): built piece by piece, not placed like the others; this is the
+  // base its own definition is made from. Not in the build list as a building — the coaster builder opens instead.
+  { id: 'track', hidden: true, category: 'ride', menu: 'rides', sub: 'coaster', w: 1, h: 1, cost: 0, price: 10, capacity: 4, duration: 20, ratings: { excitement: 5, intensity: 6, nausea: 3 }, upkeep: 40, staff: 1, entrance: [0, 1], exit: [0, 1], satisfies: { fun: 90 }, joy: 20, color: 0xd63c2f, icon: '🛠️' },
+  { id: 'coaster', way: [3.4, 4.8], cabinSeats: 2, exit: [-1, 3], ratings: { excitement: 6.6, intensity: 6.9, nausea: 4.2 }, upkeep: 70, staff: 1, entrance: [-1, 1], model: { w: 5, h: 3, scale: 1.5, oz: -0.22 }, category: 'ride', menu: 'rides', sub: 'coaster', w: 8, h: 5, cost: 5000, price: 13, capacity: 16, duration: 14, satisfies: { fun: 90 }, joy: 20, color: 0xd63c2f, icon: '🎢' },
   // Stalls serve almost at once, like in RCT (where stalls have no line at all): six at the counter, a second each —
   // they never fill up. Toilets take four at a time.
   { id: 'burger', upkeep: 15, goods: 2, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'food', w: 1, h: 1, cost: 300, price: 5, capacity: 6, duration: 1, satisfies: { hunger: 60 }, salty: 15, joy: 3, color: 0xe67e22, icon: '🍔' },
-  { id: 'foodcourt', upkeep: 40, goods: 3, staff: 2, entrance: [1, 2], category: 'shop', menu: 'food', sub: 'food', w: 3, h: 2, cost: 1500, price: 7, capacity: 8, duration: 8, satisfies: { hunger: 85, thirst: 60 }, joy: 6, color: 0xf0a04b, icon: '🍽️' },
+  { id: 'foodcourt', way: [2.2, 2.2], upkeep: 40, goods: 3, staff: 2, entrance: [1, 2], category: 'shop', menu: 'food', sub: 'food', w: 3, h: 2, cost: 1500, price: 7, capacity: 8, duration: 8, satisfies: { hunger: 85, thirst: 60 }, joy: 6, color: 0xf0a04b, icon: '🍽️' },
   { id: 'drinks', upkeep: 10, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'drinks', w: 1, h: 1, cost: 250, price: 3, capacity: 6, duration: 1, satisfies: { thirst: 65 }, joy: 2, color: 0x2fa7d6, icon: '🥤' },
   { id: 'icecream', upkeep: 10, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'drinks', w: 1, h: 1, cost: 350, price: 3, capacity: 6, duration: 1, satisfies: { hunger: 20, thirst: 25 }, joy: 6, color: 0xf28bb8, icon: '🍦' },
   // Coffee also perks tired guests up (rest), so a tired guest without a bench nearby can go for a coffee instead.
@@ -157,9 +172,9 @@ const DEFS: Def[] = [
   { id: 'hotdog', upkeep: 5, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'food', w: 1, h: 1, cost: 280, price: 4, capacity: 6, duration: 1, satisfies: { hunger: 50 }, salty: 25, joy: 3, color: 0xd9483b, icon: '🌭' },
   { id: 'popcorn', upkeep: 3, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'food', w: 1, h: 1, cost: 250, price: 3, capacity: 6, duration: 1, satisfies: { hunger: 25 }, salty: 30, joy: 5, color: 0xffc93c, icon: '🍿' },
   { id: 'cottoncandy', upkeep: 4, goods: 1, staff: 1, entrance: [0, 1], category: 'shop', menu: 'food', sub: 'drinks', w: 1, h: 1, cost: 300, price: 3, capacity: 6, duration: 1, satisfies: { hunger: 15 }, joy: 8, color: 0xff8fc8, icon: '🍭' },
-  { id: 'toilet', upkeep: 15, entrance: [0, 1], category: 'facility', menu: 'facilities', sub: 'facilities', w: 1, h: 1, cost: 200, price: 0, capacity: 4, duration: 3, satisfies: { bladder: 100 }, joy: 2, color: 0xa9d2f0, icon: '🚻' },
+  { id: 'toilet', way: [0.6, 0.6], upkeep: 15, entrance: [0, 1], category: 'facility', menu: 'facilities', sub: 'facilities', w: 1, h: 1, cost: 200, price: 0, capacity: 4, duration: 3, satisfies: { bladder: 100 }, joy: 2, color: 0xa9d2f0, icon: '🚻' },
   // First aid (RCT): queasy guests come in to lie down, and leave without nausea (no vomit on the paths). Free.
-  { id: 'firstaid', heals: true, upkeep: 25, entrance: [0, 1], category: 'facility', menu: 'facilities', sub: 'facilities', w: 1, h: 1, cost: 450, price: 0, capacity: 2, duration: 8, joy: 4, color: 0xd9534f, icon: '⛑️' },
+  { id: 'firstaid', way: [0.6, 0.6], heals: true, upkeep: 25, entrance: [0, 1], category: 'facility', menu: 'facilities', sub: 'facilities', w: 1, h: 1, cost: 450, price: 0, capacity: 2, duration: 8, joy: 4, color: 0xd9534f, icon: '⛑️' },
   // ATM: guests short of cash withdraw more instead of going home (no fee: the park earns from what they spend).
   { id: 'atm', item: 'cash', upkeep: 20, entrance: [0, 1], category: 'facility', menu: 'facilities', sub: 'facilities', w: 1, h: 1, cost: 400, price: 0, capacity: 2, duration: 2, color: 0x3a8f6a, icon: '🏧' },
   // Items: bought on impulse when the stall is in sight; the info kiosk is also where lost guests go for a map.

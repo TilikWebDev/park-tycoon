@@ -3305,3 +3305,59 @@ body.viewing .menu {
 #ui .menu-sub::after {
   display: none;
 }
+
+/* Coaster builder (v0.56): the selected bar grows into a panel — text, the pieces, open / cancel; wraps on phones. */
+.selected.builder {
+  flex-wrap: wrap;
+  right: var(--gap);
+  max-width: 640px;
+  gap: 8px;
+}
+
+.selected.builder .builder-text {
+  flex: 1 1 100%;
+}
+
+.track-pieces {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  flex: 1 1 auto;
+  align-items: center;
+}
+
+.track-btn {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 4px 7px;
+  border-radius: var(--r-sm);
+  background: var(--raised);
+  border: 2px solid var(--line);
+  font-weight: 850;
+  font-size: 16px;
+  color: var(--text);
+}
+
+.track-btn.piece {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+}
+
+.track-btn.piece .icon {
+  font-size: 17px;
+  line-height: 1;
+}
+
+.track-btn.piece .label {
+  font-size: 10.5px;
+  font-weight: 800;
+  color: var(--muted);
+}
+
+.track-len {
+  font-weight: 850;
+  font-size: 13px;
+  padding: 0 2px;
+}

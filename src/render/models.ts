@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { GRID_SIZE } from '../game/config';
 import type { BuildingDef } from '../game/buildings';
+import { DX, DZ, gates, layOut, LEVEL, pointAt, previewPoints, SEATS_PER_CAR, stationLength, testRun, TIME_STEP, TRACK_BASE, trackShape, trainCars, type Cursor, type TrackDesign } from '../game/track';
 
 /**
  * Procedural low-poly models, one per building type. A model's origin is the building's top-left cell corner;
@@ -494,11 +495,13 @@ const builders: Record<string, Builder> = {
 
   ferris(g, def) {
     const cx = 1.5;
-    const cz = 1.5;
+    // The wheel stands at the front of its plot, by the entrance and exit (RCT: the station is right at the bottom
+    // car). v0.55.12: it stood in the middle, riders walked 3–4 cells to each cabin and the wheel loaded very slowly.
+    const cz = 2.25;
     const hubY = 2.05;
     const r = 1.3;
     // Cream stone base, wooden loading deck, a little ticket hut.
-    rbox(g, 2.8, 0.14, 1.5, 0xe9dcc2, cx, 0, cz, 0.05);
+    rbox(g, 2.8, 0.14, 1.3, 0xe9dcc2, cx, 0, cz, 0.05);
     rbox(g, 1.0, 0.06, 0.5, wood(0xc98e57), cx, 0.13, cz + 0.45, 0.025);
     rbox(g, 0.36, 0.42, 0.32, wood(def.color), cx + 1.1, 0.13, cz + 0.45, 0.04);
     rbox(g, 0.44, 0.07, 0.4, WHITE, cx + 1.1, 0.55, cz + 0.45, 0.03);
@@ -2396,7 +2399,148 @@ const dropTower: Builder = (g, def) => {
   };
 };
 
+/**
+ * The player's own coaster (track.ts): rails along the track's shape, sleepers, white supports down to the ground,
+ * a station with a platform on the gate side under a striped roof, and the train — cars of two rows, four riders
+ * each, that run the lap timed by the test run. Local coordinates: the box round the track starts at (0, 0).
+ */
+const customTrack: Builder = (g, def) => {
+  const d = def.track as TrackDesign;
+  const { laid } = layOut(d);
+  let x0 = Infinity;
+  let z0 = Infinity;
+  for (const p of laid) for (const [x, z] of p.tiles) {
+    x0 = Math.min(x0, x);
+    z0 = Math.min(z0, z);
+  }
+  const sh = trackShape(d);
+  const stats = testRun(d, sh);
+  const pt = { x: 0, y: 0, z: 0, dx: 0, dy: 0, dz: 0 };
+  const local = (x: number, y: number, z: number) => v(x - x0, y, z - z0);
+  // Rails, a spine under them, sleepers, supports.
+  const center: THREE.Vector3[] = [];
+  const left: THREE.Vector3[] = [];
+  const right: THREE.Vector3[] = [];
+  const side = new THREE.Vector3();
+  const tan = new THREE.Vector3();
+  const N = Math.max(60, Math.round(sh.length * 6));
+  for (let i = 0; i < N; i++) {
+    pointAt(sh, (i / N) * sh.length, pt);
+    const c = local(pt.x, pt.y, pt.z);
+    tan.set(pt.dx, pt.dy, pt.dz);
+    side.crossVectors(tan, UP).normalize().multiplyScalar(0.09);
+    center.push(c);
+    left.push(c.clone().add(side));
+    right.push(c.clone().sub(side));
+  }
+  for (const rail of [left, right]) {
+    add(g, new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(rail, true), N, 0.028, 8, true), mat(def.color)));
+  }
+  add(g, new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(center, true), N, 0.04, 8, true), mat(0xa8412f))).position.y = -0.06;
+  const nS = stationLength(d);
+  for (let i = 0; i < N; i += 2) {
+    const c = center[i];
+    const n = center[(i + 1) % N];
+    const tie = rbox(g, 0.24, 0.028, 0.045, 0x9a6638, 0, 0, 0, 0.01);
+    tie.position.copy(c);
+    tie.position.y -= 0.02;
+    tie.lookAt(n.x, n.y - 0.02, n.z);
+    // A support every few sleepers where the track is up in the air (not on the station).
+    if (i % 4 === 0 && c.y > 0.5) beam(g, v(c.x, 0, c.z), v(c.x, c.y - 0.07, c.z), 0.026, WHITE, 8);
+    if (i % 4 === 0 && c.y > 0.5) puck(g, 0.05, 0.035, 0xd8cdb8, c.x, 0, c.z);
+  }
+  // Station: a platform beside the track on the gate side, a striped roof over both.
+  const sideDir = d.side ? (d.dir + 1) % 4 : (d.dir + 3) % 4;
+  const sx = DX[sideDir];
+  const sz = DZ[sideDir];
+  const along = d.dir % 2 === 0;
+  for (let k = 0; k < nS; k++) {
+    const tx = d.x + DX[d.dir] * k - x0 + 0.5;
+    const tz = d.z + DZ[d.dir] * k - z0 + 0.5;
+    rbox(g, along ? 1 : 0.4, 0.28, along ? 0.4 : 1, wood(0xd9b98a), tx + sx * 0.62, 0, tz + sz * 0.62, 0.03);
+    for (const off of [-0.45, 0.45]) {
+      const px = tx + (along ? off : 0) + sx * 0.8;
+      const pz = tz + (along ? 0 : off) + sz * 0.8;
+      capsule(g, 0.03, 1.05, WHITE, px, 0.28, pz);
+      capsule(g, 0.03, 1.33, WHITE, tx + (along ? off : 0) - sx * 0.3, 0, tz + (along ? 0 : off) - sz * 0.3);
+    }
+    for (let j = 0; j < 4; j++) {
+      const o = -0.375 + j * 0.25;
+      rbox(g, along ? 0.25 : 1.3, 0.06, along ? 1.3 : 0.25, j % 2 ? WHITE : def.color, tx + (along ? o : 0) + sx * 0.25, 1.32, tz + (along ? 0 : o) + sz * 0.25, 0.02);
+    }
+  }
+  // Gates: arches between the entrance / exit tiles and the station, a short walkway onto the platform.
+  const gt = gates(d);
+  const parts: Parts = {};
+  const gateAt = (cell: { x: number; z: number }, out: boolean) => {
+    const gp = { x: cell.x - x0 + 0.5 - sx * 0.5, z: cell.z - z0 + 0.5 - sz * 0.5, nx: sx, nz: sz };
+    arch(g, def, gp, out);
+    const a = anchor(g, gp.x + sx * 0.05, 0, gp.z + sz * 0.05, Math.atan2(-sx, -sz));
+    const end = anchor(g, gp.x - sx * 0.2, 0, gp.z - sz * 0.2);
+    walkway(g, a.position, end.position.clone());
+    return { a, end };
+  };
+  const inG = gateAt(gt.entrance, false);
+  const outG = gateAt(gt.exit, true);
+  parts.gate = inG.a;
+  parts.walkEnd = inG.end;
+  parts.exitGate = outG.a;
+  parts.exitWalkEnd = outG.end;
+  // The train: cars of two rows of two, the first one gold with a lamp.
+  const nCars = trainCars(d);
+  const CAR_GAP = 0.9;
+  const ROW = [0.17, -0.17];
+  const cars: THREE.Group[] = [];
+  const seats: THREE.Object3D[] = [];
+  for (let i = 0; i < nCars; i++) {
+    const car = new THREE.Group();
+    const c = i === 0 ? GOLD : PALETTE[(i + 2) % PALETTE.length];
+    rbox(car, 0.3, 0.09, 0.74, c, 0, -0.01, 0, 0.035);
+    rbox(car, 0.3, 0.12, 0.05, c, 0, 0.04, 0.35, 0.022);
+    for (const z of ROW) rbox(car, 0.28, 0.13, 0.04, 0x4a3a5a, 0, 0.04, z - 0.13, 0.018);
+    if (i === 0) ball(car, 0.03, glow(0xfff2b0), 0, 0.06, 0.39);
+    g.add(car);
+    cars.push(car);
+    for (const z of ROW) for (let k = 0; k < SEATS_PER_CAR / ROW.length; k++) seats.push(anchor(car, k ? 0.07 : -0.07, 0.09, z));
+  }
+  // At rest the front car stands at the end of the station.
+  const rest = nS - 0.45;
+  const FORWARD = new THREE.Vector3(0, 0, 1);
+  const dir = new THREE.Vector3();
+  const place = (front: number) => {
+    cars.forEach((car, i) => {
+      pointAt(sh, front - i * CAR_GAP, pt);
+      car.position.copy(local(pt.x, pt.y + 0.05, pt.z));
+      dir.set(pt.dx, pt.dy, pt.dz);
+      car.quaternion.setFromUnitVectors(FORWARD, dir);
+    });
+  };
+  place(rest);
+  // Where riders step in from: on the platform beside their row.
+  const approach = seats.map((_, i) => {
+    const car = Math.floor(i / SEATS_PER_CAR);
+    const row = Math.floor((i % SEATS_PER_CAR) / 2);
+    pointAt(sh, rest - car * CAR_GAP + ROW[row], pt);
+    return anchor(g, pt.x - x0 + sx * 0.6, 0.28, pt.z - z0 + sz * 0.6);
+  });
+  // The lap as timed by the test run: distance along the track at each TIME_STEP.
+  const lapAt = (time: number) => {
+    const k = time / TIME_STEP;
+    const i = Math.min(stats.at.length - 1, Math.floor(k));
+    const j = Math.min(stats.at.length - 1, i + 1);
+    return stats.at[i] + (stats.at[j] - stats.at[i]) * (k - i);
+  };
+  return {
+    ...parts,
+    seats,
+    approach,
+    sitting: true,
+    update: (_t, prog) => place(rest + (prog === null ? 0 : lapAt(prog * stats.time))),
+  };
+};
+
 Object.assign(builders, {
+  track: customTrack,
   burger: burgerShop,
   drop: dropTower,
   teacups,
@@ -2560,7 +2704,8 @@ const SIGN_ARROW = (() => {
  * gaps at the gates, and an operator by the entrance.
  */
 function addEntrance(g: THREE.Group, def: BuildingDef, parts: Parts): void {
-  if (!def.entrance) return;
+  // A coaster the player built has its gates by its station, inside or outside the box round it (customTrack).
+  if (!def.entrance || def.track) return;
   const { w, h } = def;
   const big = def.category === 'ride' || def.w * def.h > 2;
   // Bigger rides get a longer walkway in.
@@ -2639,6 +2784,46 @@ function addEntrance(g: THREE.Group, def: BuildingDef, parts: Parts): void {
 }
 
 /** Frees the model's geometries (materials are shared and stay). */
+/**
+ * The coaster being built (TrackBuilder): its rails so far with supports, the station's platform tiles, and a marker
+ * where the next piece goes (green). World coordinates (grid cells).
+ */
+export function trackPreview(d: TrackDesign, next: Cursor | null): THREE.Group {
+  const g = new THREE.Group();
+  const pts = previewPoints(d).map((p) => v(p.x, p.y, p.z));
+  if (pts.length >= 2) {
+    const curve = new THREE.CatmullRomCurve3(pts, false);
+    add(g, new THREE.Mesh(new THREE.TubeGeometry(curve, Math.max(8, pts.length * 2), 0.06, 8, false), mat(0xd63c2f)));
+    for (let i = 0; i < pts.length; i += 5) {
+      const c = pts[i];
+      if (c.y > 0.5) beam(g, v(c.x, 0, c.z), v(c.x, c.y - 0.05, c.z), 0.025, WHITE, 6);
+    }
+  }
+  const nS = stationLength(d);
+  const side = d.side ? (d.dir + 1) % 4 : (d.dir + 3) % 4;
+  for (let k = 0; k < nS; k++) {
+    const tx = d.x + DX[d.dir] * k + 0.5 + DX[side] * 0.62;
+    const tz = d.z + DZ[d.dir] * k + 0.5 + DZ[side] * 0.62;
+    rbox(g, d.dir % 2 === 0 ? 1 : 0.4, 0.28, d.dir % 2 === 0 ? 0.4 : 1, wood(0xd9b98a), tx, 0, tz, 0.03);
+  }
+  // The gates' tiles (entrance green, exit red) and where the next piece goes.
+  const gt = gates(d);
+  rbox(g, 0.8, 0.04, 0.8, 0x2ecc71, gt.entrance.x + 0.5, 0, gt.entrance.z + 0.5, 0.02);
+  rbox(g, 0.8, 0.04, 0.8, 0xe74c3c, gt.exit.x + 0.5, 0, gt.exit.z + 0.5, 0.02);
+  if (next) {
+    const y = TRACK_BASE + next.lvl * LEVEL;
+    rbox(g, 0.9, 0.05, 0.9, 0x6cc860, next.x + 0.5, 0, next.z + 0.5, 0.03);
+    const arrow = new THREE.Group();
+    arrow.position.set(next.x + 0.5, y + 0.15, next.z + 0.5);
+    arrow.rotation.y = Math.atan2(DX[next.dir], DZ[next.dir]);
+    g.add(arrow);
+    const cone = add(arrow, new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.36, 12), mat(0x6cc860)));
+    cone.rotation.x = Math.PI / 2;
+    if (y > 0.5) beam(g, v(next.x + 0.5, 0, next.z + 0.5), v(next.x + 0.5, y, next.z + 0.5), 0.02, 0x6cc860, 6);
+  }
+  return g;
+}
+
 export function disposeModel(model: Model): void {
   model.object.traverse((o) => {
     if (o instanceof THREE.Mesh) o.geometry.dispose();
